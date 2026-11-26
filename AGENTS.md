@@ -36,6 +36,8 @@ Context: [docs/plan.md](docs/plan.md) (frozen v12 roadmap — context only; S1 t
 ```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo deny check --locked
+cargo deny --locked check
+cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml --config crates/tomte-core/deny.toml check bans
+scripts/prove-core-bans.sh   # after editing a clippy.toml or deny.toml
 cargo nextest run --workspace --locked
 ```

@@ -1,0 +1,56 @@
+# Pure-core dependency bans (AGENTS.md rule 1). Run with tomte-core as the sole
+# graph root, so the bans cover tomte-core and everything it pulls in, and
+# nothing that only tomted or tomte depend on:
+#
+#   cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml \
+#     check --config crates/tomte-core/deny.toml bans
+#
+# Each `reason` names the fix. Dev-dependencies count too: core tests are pure.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # The other workspace crates: dependency direction is tomted/tomte -> tomte-core.
+    { crate = "tomted", reason = "tomte-core must not depend on the daemon; invert the dependency" },
+    { crate = "tomte", reason = "tomte-core must not depend on the CLI; invert the dependency" },
+    # Async runtimes and executors.
+    { crate = "tokio", reason = "tomte-core is pure: async I/O belongs in tomted" },
+    { crate = "async-std", reason = "tomte-core is pure: async I/O belongs in tomted" },
+    { crate = "smol", reason = "tomte-core is pure: async I/O belongs in tomted" },
+    { crate = "mio", reason = "tomte-core is pure: async I/O belongs in tomted" },
+    { crate = "futures-executor", reason = "tomte-core is pure: executors belong in tomted" },
+    # Storage.
+    { crate = "rusqlite", reason = "tomte-core is pure: SQLite lives in tomted (ADR-0001)" },
+    { crate = "libsqlite3-sys", reason = "tomte-core is pure: SQLite lives in tomted (ADR-0001)" },
+    { crate = "sqlx", reason = "tomte-core is pure: SQLite lives in tomted (ADR-0001)" },
+    { crate = "git2", reason = "tomte-core is pure: Git access lives in tomted (ADR-0001)" },
+    { crate = "gix", reason = "tomte-core is pure: Git access lives in tomted (ADR-0001)" },
+    { crate = "tempfile", reason = "tomte-core is pure: take data, not files" },
+    { crate = "walkdir", reason = "tomte-core is pure: take data, not files" },
+    { crate = "notify", reason = "tomte-core is pure: file watching lives in tomted" },
+    # Network and HTTP.
+    { crate = "reqwest", reason = "tomte-core is pure: Forge HTTP lives in tomted (ADR-0002)" },
+    { crate = "hyper", reason = "tomte-core is pure: HTTP lives in tomted" },
+    { crate = "ureq", reason = "tomte-core is pure: HTTP lives in tomted" },
+    { crate = "socket2", reason = "tomte-core is pure: sockets live in tomted" },
+    { crate = "octocrab", reason = "tomte-core is pure: Forge API lives in tomted (ADR-0002)" },
+    # Processes, OS calls and ambient time or randomness.
+    { crate = "libc", reason = "tomte-core is pure: OS calls live in tomted" },
+    { crate = "nix", reason = "tomte-core is pure: OS calls live in tomted" },
+    { crate = "rustix", reason = "tomte-core is pure: OS calls live in tomted" },
+    { crate = "duct", reason = "tomte-core is pure: processes are spawned only by the Launch supervisor (ADR-0002)" },
+    { crate = "rand", reason = "tomte-core is deterministic: take randomness as an argument" },
+    { crate = "getrandom", reason = "tomte-core is deterministic: take randomness as an argument" },
+    { crate = "tracing-subscriber", reason = "tomte-core is pure: install subscribers in the binaries" },
+]
+
+# chrono's `clock` feature reads the wall clock (`Utc::now`).
+[[bans.features]]
+crate = "chrono"
+deny = ["clock"]
