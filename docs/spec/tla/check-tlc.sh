@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Model-check IntentJournal.tla with a pinned TLC, then prove the safety
+# invariants are not vacuous: removing each MUTATION-POINT guard must make
+# TLC report the named invariant violation. Exits non-zero on any surprise.
+#
+# Usage: docs/spec/tla/check-tlc.sh
+# Needs: java (11+), curl, sha256sum. TLA2TOOLS_JAR overrides the download.
+set -euo pipefail
+
+TLA_VERSION="v1.7.4"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/tomte/tla/${TLA_VERSION}"
+jar="${TLA2TOOLS_JAR:-$cache/tla2tools.jar}"
+
+if [[ -z "${TLA2TOOLS_JAR:-}" && ! -f "$jar" ]]; then
+  mkdir -p "$cache"
+  curl -fsSL -o "$jar.part" "$TLA_URL"
+  mv "$jar.part" "$jar"
+fi
+echo "$TLA_SHA256  $jar" | sha256sum -c --quiet - \
+  || { echo "tla2tools.jar checksum mismatch: $jar" >&2; exit 1; }
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/tomte-tlc.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+# run_tlc <dir>: model-check <dir>/IntentJournal.tla; prints output, returns TLC's exit code.
+run_tlc() {
+  (cd "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+    -workers 1 -cleanup -metadir "$1/states" \
+    -config IntentJournal.cfg IntentJournal.tla 2>&1)
+}
+
+fail=0
+
+echo "== positive: IntentJournal.tla with IntentJournal.cfg"
+mkdir "$work/positive"
+cp "$here/IntentJournal.tla" "$here/IntentJournal.cfg" "$work/positive/"
+set +e; out="$(run_tlc "$work/positive")"; code=$?; set -e
+grep -E '^TLC2 Version|states generated|depth of the complete' <<<"$out"
+if [[ $code -ne 0 ]] || ! grep -q 'Model checking completed. No error has been found.' <<<"$out"; then
+  echo "FAIL: positive check (exit $code)"; echo "$out"; fail=1
+else
+  echo "PASS: 0 invariant violations"
+fi
+
+# mutate <name> <expected invariant> <sed expression applied to the marked line>
+mutate() {
+  local name="$1" expect="$2" expr="$3" dir="$work/$1" hits
+  echo
+  echo "== mutation: $name (expect $expect violated)"
+  mkdir "$dir"
+  cp "$here/IntentJournal.cfg" "$dir/"
+  hits="$(grep -c "MUTATION-POINT: $name\$" "$here/IntentJournal.tla" || true)"
+  if [[ "$hits" != 1 ]]; then
+    echo "FAIL: expected exactly one 'MUTATION-POINT: $name' line, found $hits"; fail=1; return
+  fi
+  sed "/MUTATION-POINT: $name\$/{$expr}" "$here/IntentJournal.tla" >"$dir/IntentJournal.tla"
+  if cmp -s "$here/IntentJournal.tla" "$dir/IntentJournal.tla"; then
+    echo "FAIL: mutation did not change the spec"; fail=1; return
+  fi
+  diff "$here/IntentJournal.tla" "$dir/IntentJournal.tla" || true
+  local code
+  set +e; out="$(run_tlc "$dir")"; code=$?; set -e
+  grep -E '^Error: Invariant|states generated' <<<"$out" || true
+  if [[ $code -ne 0 ]] && grep -q "^Error: Invariant $expect is violated" <<<"$out"; then
+    echo "PASS: TLC failed with $expect (exit $code)"
+  else
+    echo "FAIL: TLC did not report $expect (exit $code)"; echo "$out"; fail=1
+  fi
+}
+
+# Tomte's CAS writes Oid1 without requiring the ref to still be Oid0.
+mutate cas-guard        NoOverwriteExternalRef         'd'
+# Observing OidExt no longer records UnexpectedRefDivergence.
+mutate divergence-write NoSilentOverwriteOnDivergence  "s/divergence' = TRUE/UNCHANGED divergence/"
+# A recorded divergence no longer blocks further automatic reconcile.
+mutate divergence-guard NoSilentOverwriteOnDivergence  'd'
+# Reconcile observes the ref while the local CAS subprocess still runs.
+mutate quiescence-guard NoSettleNotAppliedWhileRunning 'd'
+
+echo
+if [[ $fail -ne 0 ]]; then echo "RESULT: FAIL"; exit 1; fi
+echo "RESULT: OK"

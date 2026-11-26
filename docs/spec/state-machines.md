@@ -9,6 +9,7 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 ## 1. `Intent` (External & Cross-Boundary Effect Lifecycle)
 
 **TLA+ Obligation (Required before S1 persistence code):** [docs/spec/tla/IntentJournal.tla](tla/IntentJournal.tla) + [IntentJournal.cfg](tla/IntentJournal.cfg)
+**Check:** [`docs/spec/tla/check-tlc.sh`](tla/check-tlc.sh) (positive TLC run + mutation checks; results in [tla/README.md](tla/README.md))
 **Per-ref rule:** At most one non-terminal `Intent` per Git ref. Terminal intents are immutable; any authorized retry creates a new `Intent` with `supersedes_op_id`.
 
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
