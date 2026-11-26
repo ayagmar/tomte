@@ -1,0 +1,18 @@
+[package]
+name = "tomte"
+description = "Tomte command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tomte"
+path = "src/main.rs"
+
+[dependencies]
+tomte-core.workspace = true
+
+[lints]
+workspace = true

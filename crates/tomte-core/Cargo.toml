@@ -1,0 +1,11 @@
+[package]
+name = "tomte-core"
+description = "Pure Tomte domain core: zero I/O, zero wall-clock reads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
