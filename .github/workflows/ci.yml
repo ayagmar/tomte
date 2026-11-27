@@ -64,3 +64,20 @@ jobs:
           tool: cargo-deny@0.21.0
       - name: Inject violations into a scratch copy
         run: scripts/prove-core-bans.sh
+
+  release-scaffolding:
+    name: Installers and release versions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Crates and npm wrapper share one version
+        run: scripts/check-release-versions.sh
+      - name: shellcheck
+        run: shellcheck install.sh scripts/test-install.sh scripts/check-release-versions.sh
+      - name: install.sh tests
+        run: scripts/test-install.sh
+      - name: npm wrapper tests
+        working-directory: npm/tomte
+        run: npm test

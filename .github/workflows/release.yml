@@ -1,0 +1,169 @@
+name: release
+
+# A `v*` tag builds, publishes the GitHub Release, then crates.io and npm when
+# their tokens are set. A manual run is a dry run: it builds, checksums and
+# tests the real assets and runs `cargo publish --dry-run` and `npm publish --dry-run`.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+      - name: Versions agree (crates, npm, tag)
+        run: |
+          if [ "$IS_TAG" = "true" ]; then
+            scripts/check-release-versions.sh "$GITHUB_REF_NAME"
+          else
+            scripts/check-release-versions.sh
+          fi
+      - name: Build static release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin tomte --bin tomted
+      - name: Package tarball
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="tomte-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/tomte" "target/$TARGET/release/tomted" README.md "dist/$name/"
+          tar --owner=0 --group=0 --numeric-owner --sort=name \
+            -czf "dist/$name.tar.gz" -C dist "$name"
+      - name: Smoke-test the packaged binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          want="tomte $(cargo metadata --no-deps --locked --format-version 1 \
+            | node -p 'JSON.parse(require("node:fs").readFileSync(0)).packages.find(p => p.name === "tomte").version')"
+          got=$("dist/tomte-$TARGET/tomte" --version)
+          [ "$got" = "$want" ] || { echo "expected '$want', got '$got'"; exit 1; }
+          file "dist/tomte-$TARGET/tomte" "dist/tomte-$TARGET/tomted" | tee /dev/stderr | grep -q 'static' \
+            || { echo "release binaries must be statically linked"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tomte-${{ matrix.target }}
+          path: dist/tomte-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Checksums and GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tomte-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum tomte-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: install.sh installs the real assets and rejects tampered ones
+        run: scripts/test-install.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: env.IS_TAG == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/tomte-*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+
+  crates:
+    name: crates.io
+    needs: release
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # `cargo publish` verifies each crate by building it with .cargo/config.toml (clang + mold).
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - name: cargo publish
+        if: env.IS_TAG == 'true' && env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --workspace --locked
+      - name: cargo publish (dry run)
+        if: env.IS_TAG != 'true' || env.CARGO_REGISTRY_TOKEN == ''
+        run: |
+          if [ "$IS_TAG" = "true" ]; then
+            echo "::warning::CARGO_REGISTRY_TOKEN is not set; crates.io publish skipped"
+          fi
+          cargo publish --workspace --locked --dry-run
+
+  npm:
+    name: npm
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    defaults:
+      run:
+        working-directory: npm/tomte
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Wrapper tests
+        run: npm test
+      - name: npm publish
+        if: env.IS_TAG == 'true' && env.NODE_AUTH_TOKEN != ''
+        run: npm publish --access public --provenance
+      - name: npm publish (dry run)
+        if: env.IS_TAG != 'true' || env.NODE_AUTH_TOKEN == ''
+        run: |
+          if [ "$IS_TAG" = "true" ]; then
+            echo "::warning::NPM_TOKEN is not set; npm publish skipped"
+          fi
+          npm publish --access public --dry-run
