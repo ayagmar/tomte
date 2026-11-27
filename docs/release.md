@@ -24,18 +24,23 @@ excludes prereleases from `latest`, and the default `install.sh` would 404.
 Run the `release` workflow by hand (Actions > release > Run workflow). It builds
 both targets, writes `SHA256SUMS`, runs `scripts/test-install.sh` against the
 real tarballs, and runs `cargo publish --dry-run` and `npm publish --dry-run`.
-Nothing is published.
+Nothing is published, even when the run is started on a tag: the publish jobs
+require a tag `push` event.
+
+These verify jobs run on every trigger with `contents: read` and no secrets. The
+publish jobs (`publish-github`, `publish-crates`, `publish-npm`) start only after
+all of them pass, and each registry token is passed only to the step that uses it.
 
 ## Cutting a release
 
-1. Set the version in `Cargo.toml` and `npm/tomte/package.json`, run
-   `cargo check --locked` to refresh `Cargo.lock` if needed, and merge to `main`.
+1. Set the version in `Cargo.toml` (both places) and `npm/tomte/package.json`,
+   run `cargo update --workspace` to refresh `Cargo.lock`, check that
+   `scripts/check-release-versions.sh` passes, and merge to `main`.
 2. Tag `main` and push the tag: `git tag v0.0.1 && git push origin v0.0.1`.
 3. The workflow creates the GitHub Release, then publishes to crates.io
    (`cargo publish --workspace --locked`, in dependency order) if the
    `CARGO_REGISTRY_TOKEN` secret is set, and to npm (`npm publish --provenance`)
-   if `NPM_TOKEN` is set. A missing token turns that step into a dry run with a
-   warning.
+   if `NPM_TOKEN` is set. A missing token skips that publish with a warning.
 
 crates.io and npm refuse to overwrite a published version. If a publish job
 fails after another one succeeded, fix the cause and re-run only the failed job.
@@ -45,7 +50,7 @@ fails after another one succeeded, fix the cause and re-run only the failed job.
 ```sh
 scripts/check-release-versions.sh
 shellcheck install.sh scripts/*.sh
-scripts/test-install.sh            # fake binaries; pass a dist dir to test real assets
+scripts/test-install.sh            # fake binaries; or: scripts/test-install.sh DIST 0.0.1
 (cd npm/tomte && npm test && npm pack --dry-run)
 cargo package --workspace --locked --list
 ```
