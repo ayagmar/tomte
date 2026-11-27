@@ -2,7 +2,9 @@
 # Black-box tests of install.sh against a local file:// release.
 #
 #   scripts/test-install.sh          # fake binaries built here
-#   scripts/test-install.sh DIST     # real release assets (tarballs + SHA256SUMS) in DIST
+#   scripts/test-install.sh DIST VERSION
+#       real release assets (tarballs + SHA256SUMS) in DIST; VERSION is the
+#       expected `tomte --version` number from the release metadata, e.g. 0.0.1
 #
 # Runs with a temporary HOME; never touches the real ~/.local/bin.
 set -eu
@@ -25,9 +27,9 @@ asset="tomte-$target.tar.gz"
 release="$scratch/release"
 mkdir -p "$release"
 if [ $# -ge 1 ]; then
+  [ $# -eq 2 ] || fail "usage: $0 [DIST VERSION]"
   cp "$1/$asset" "$1/SHA256SUMS" "$release/"
-  expected_version=$(tar -xzOf "$release/$asset" "tomte-$target/tomte" >"$scratch/probe" \
-    && chmod +x "$scratch/probe" && "$scratch/probe" --version)
+  expected_version="tomte $2"
 else
   stage="$scratch/stage/tomte-$target"
   mkdir -p "$stage"
@@ -57,7 +59,7 @@ bin="$scratch/home-ok/.local/bin"
 [ "$(readlink "$bin/tm")" = "tomte" ] || fail "tm is not a symlink to tomte"
 [ "$("$bin/tm" --version)" = "$expected_version" ] || fail "tm --version: $("$bin/tm" --version)"
 grep -q "checksum ok" "$scratch/ok.err" || fail "no checksum confirmation"
-[ -z "$(find "$bin" -name '.*.tmp')" ] || fail "temporary files left in $bin"
+[ -z "$(find "$bin" -name '.*')" ] || fail "staging files left in $bin"
 pass "installs tomte, tomted and tm into ~/.local/bin"
 
 # 2. Reinstalling over an existing install succeeds (tm symlink already present).

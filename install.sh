@@ -18,6 +18,13 @@ die() { say "error: $*"; exit 1; }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not found"; }
 
+tmp=""
+staged=""
+cleanup() {
+  if [ -n "$staged" ]; then rm -f -- "$staged"; fi
+  if [ -n "$tmp" ]; then rm -rf -- "$tmp"; fi
+}
+
 detect_target() {
   os=$(uname -s)
   [ "$os" = "Linux" ] || die "unsupported OS '$os'; Tomte release binaries are Linux only"
@@ -54,10 +61,10 @@ main() {
     install_dir="$HOME/.local/bin"
   fi
 
-  tmp=$(mktemp -d)
-  # shellcheck disable=SC2064 # expand $tmp now, while it is set
-  trap "rm -rf '$tmp'" EXIT
+  trap cleanup EXIT
+  # Exiting runs the EXIT trap, so an interrupt still cleans up and stops.
   trap 'exit 130' INT TERM
+  tmp=$(mktemp -d)
 
   say "downloading $asset ($version)"
   curl -fsSL --proto '=https,file' -o "$tmp/$asset" "$base/$asset" \
@@ -80,11 +87,14 @@ main() {
   done
 
   mkdir -p "$install_dir"
-  # Copy beside the destination, then rename, so a running binary is never half-written.
+  # Stage each binary in a fresh private file beside the destination, then rename,
+  # so a running binary is never half-written and no predictable name is reused.
   for bin in tomte tomted; do
-    cp "$src/$bin" "$install_dir/.$bin.tmp"
-    chmod 755 "$install_dir/.$bin.tmp"
-    mv -f "$install_dir/.$bin.tmp" "$install_dir/$bin"
+    staged=$(mktemp "$install_dir/.$bin.XXXXXX")
+    cat "$src/$bin" >"$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$install_dir/$bin"
+    staged=""
   done
   ln -sf tomte "$install_dir/tm"
 
