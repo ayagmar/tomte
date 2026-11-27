@@ -99,15 +99,29 @@ RUN = os.path.join(WORK, "run-" + secrets.token_hex(4))
 nonce = os.path.basename(RUN)[4:]
 started_units, children, ptys = [], [], []
 
-def unit_state(unit): return sh("systemctl", "--user", "show", "-p", "ActiveState", "--value", unit + ".scope")[1]
+# systemd ActiveState values; anything else (including empty output) is an unexpected query result.
+ACTIVE_STATES = {"active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing", "maintenance"}
+STOPPED_STATES = {"inactive", "failed"}
+
+def systemctl(*args):
+    """Run a systemctl --user query; a non-zero exit is recorded as a problem."""
+    rc, out = sh("systemctl", "--user", *args)
+    if rc != 0: problem("systemctl --user %s failed (rc %d): %s" % (" ".join(args), rc, out))
+    return rc, out
+
+def unit_state(unit):
+    rc, out = systemctl("show", "-p", "ActiveState", "--value", unit + ".scope")
+    if rc == 0 and out not in ACTIVE_STATES:
+        problem("unexpected ActiveState %r for %s.scope" % (out, unit))
+    return out if rc == 0 else "query-failed"
 def proc_state(pid):
     try: return open("/proc/%s/stat" % pid).read().rsplit(")", 1)[1].split()[0]
     except OSError: return "gone"
 
 def cleanup():
     for u in started_units:
-        if unit_state(u) not in ("inactive", "failed", ""):
-            sh("systemctl", "--user", "stop", u + ".scope")
+        if unit_state(u) not in STOPPED_STATES:
+            systemctl("stop", u + ".scope")
     for p in children:
         if p.poll() is None:
             p.kill()
@@ -116,7 +130,9 @@ def cleanup():
     for m in ptys:
         try: os.close(m)
         except OSError: pass
-    shutil.rmtree(RUN, ignore_errors=True)
+    try: shutil.rmtree(RUN)
+    except FileNotFoundError: pass
+    except OSError as e: problem("could not remove run directory: %r" % e)
 
 def main():
     host_secret_paths = [os.path.join(HOME, ".ssh"), os.path.join(HOME, ".config/gh")]
@@ -218,8 +234,9 @@ def main():
         return sum(1 for n in expected if seen.get(n) == ["pass"])
 
     def host_pid_of(unit, marker):
-        cg = sh("systemctl", "--user", "show", "-p", "ControlGroup", "--value", unit + ".scope")[1]
-        procs = read("/sys/fs/cgroup" + cg + "/cgroup.procs").split() if cg else []
+        rc, cg = systemctl("show", "-p", "ControlGroup", "--value", unit + ".scope")
+        if rc == 0 and not cg: problem("%s.scope has no ControlGroup" % unit)
+        procs = read("/sys/fs/cgroup" + cg + "/cgroup.procs").split() if rc == 0 and cg else []
         for pid in procs:
             try: cmd = open("/proc/%s/cmdline" % pid, "rb").read()
             except OSError: continue
@@ -243,8 +260,8 @@ def main():
     bpid, bprocs = host_pid_of(L["B"]["unit"], L["B"]["marker"])
     if bpid is None:
         problem("Launch B payload not found in its scope cgroup"); return summary
-    props = sh("systemctl", "--user", "show", "-p", "ActiveState,ControlGroup,TasksMax,MemoryMax,CPUQuotaPerSecUSec",
-               L["B"]["unit"] + ".scope")[1].splitlines()
+    props = systemctl("show", "-p", "ActiveState,ControlGroup,TasksMax,MemoryMax,CPUQuotaPerSecUSec",
+                      L["B"]["unit"] + ".scope")[1].splitlines()
     rec(phase="launch_B_scope", host_pid=bpid, cgroup_procs=bprocs, properties=props)
     for want in ("ActiveState=active", "TasksMax=64", "MemoryMax=536870912", "CPUQuotaPerSecUSec=2s"):
         if want not in props: problem("Launch B scope missing %s" % want)
@@ -282,16 +299,15 @@ def main():
         b_alive(bpid, "after " + tag)
 
     # ---- stop B via its scope, verify reaping ----
-    rc, outp = sh("systemctl", "--user", "stop", L["B"]["unit"] + ".scope")
+    rc, outp = systemctl("stop", L["B"]["unit"] + ".scope")
     try: brc = pb.wait(15)
     except subprocess.TimeoutExpired: brc = None
     states = {p: proc_state(p) for p in bprocs}
-    leftover = sh("systemctl", "--user", "list-units", "--all", "--no-legend", "tomte-launch-*" + nonce + "*")[1]
+    leftover = systemctl("list-units", "--all", "--no-legend", "tomte-launch-*" + nonce + "*")[1]
     active = unit_state(L["B"]["unit"])
     rec(phase="stop_B_scope", systemctl_rc=rc, systemctl_out=outp, active_state=active, launcher_returncode=brc,
         procs_before=bprocs, proc_states_after_stop_and_wait=states, leftover_units=leftover or "none")
-    if rc != 0: problem("systemctl stop returned %d" % rc)
-    if active not in ("inactive", ""): problem("B scope still %s after stop" % active)
+    if active not in STOPPED_STATES: problem("B scope still %s after stop" % active)
     if brc is None: problem("B launcher not reaped after stop")
     if any(st != "gone" for st in states.values()): problem("B processes remain after stop: %s" % states)
     if leftover: problem("leftover units: %s" % leftover)
@@ -304,8 +320,14 @@ except Exception as e:  # report, then fail; cleanup still runs
     problem("harness exception: %r" % e)
 finally:
     cleanup()
-    rec(phase="cleanup", run_dir_removed=not os.path.exists(RUN),
-        units_left=[u for u in started_units if unit_state(u) not in ("inactive", "failed", "")])
+    run_dir_removed = not os.path.lexists(RUN)
+    units_left = [u for u in started_units if unit_state(u) not in STOPPED_STATES]
+    rc, listed = systemctl("list-units", "--all", "--no-legend", "tomte-launch-*" + nonce + "*")
+    rec(phase="cleanup", run_dir_removed=run_dir_removed, units_left=units_left,
+        listed_units=listed if rc == 0 else "query-failed")
+    if not run_dir_removed: problem("cleanup: run directory %s still exists" % RUN)
+    if units_left: problem("cleanup: units still loaded/active: %s" % units_left)
+    if rc == 0 and listed: problem("cleanup: systemd still lists units: %s" % listed)
 expected_counts = {"B": len(COMMON + B_EXTRA)}
 for tag, kw, expected in VARIANTS:
     expected_counts[tag] = len(expected) - (0 if kw.get("landlock", True) else 1)  # control: minus the expected leak

@@ -26,9 +26,10 @@ Raw output: [isolation-run.jsonl](isolation-run.jsonl). Harness: [isolation-harn
 
 - **Unavailable (fail closed):** it builds `landlock-exec` into `~/.cache/tomte-s1-probe/` (or reuses an up-to-date build) and checks the return code of every capability command. It requires Landlock ABI >= 6 with abstract-unix and signal scoping, unprivileged user namespaces, working `bwrap`, `systemd-run`, the user manager, `setsid` and `/usr/bin/python3`, plus a `bwrap --unshare-*` smoke run and a `systemd-run --user --scope` smoke run. Any miss gives `unavailable`, exit 2, and no launches start. `landlock-exec` itself refuses to run (exit 90) below ABI 6 and does not compile against headers that lack `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`.
 - **Failed or incomplete:** each phase has a fixed list of expected checks. Each one must appear exactly once with the expected result, and unknown checks are rejected. The harness also requires B to report ready, B to be alive with an `active` scope before and after every Launch A run, the scope properties, launcher exit 0 for each Launch A, the host positive control, the control's leak to actually reproduce, a clean scope stop with all of B's processes gone after `wait()`, and no leftover units. The per-phase pass counts must equal the expected counts.
-- **Cleanup:** the run is wrapped in `try/finally`. It stops every started scope that is still active, kills and reaps the launcher processes, closes the PTYs and removes the run directory, then records a `cleanup` line.
+- **Cleanup:** the run is wrapped in `try/finally`. It stops every started scope that is still active, kills and reaps the launcher processes, closes the PTYs and removes the run directory. It then re-checks the result: if the run directory still exists, a started unit is not `inactive`/`failed`, or `systemctl list-units` still lists a unit from this run, the verdict is `failed`, exit 1.
+- **Scope queries:** every `systemctl --user` call (`show`, `stop`, `list-units`) goes through one helper. A non-zero exit is a problem, and an `ActiveState` outside systemd's known values (including empty output) is a problem.
 
-These paths were exercised once each on scratch copies of the harness, 2026-11-27: `MIN_LANDLOCK_ABI = 99` gave `unavailable`, exit 2. A payload with `launch_B_pids_invisible` removed gave `failed`, exit 1 (three missing-check problems plus a count mismatch). An exception injected while B was running gave `failed`, exit 1, with `cleanup: run_dir_removed=true, units_left=[]` and no `tomte-*` units left afterwards. The ABI < 6 refusal inside `landlock-exec` could not be exercised on this kernel.
+These paths were exercised once each on scratch copies of the harness, 2026-11-27: `MIN_LANDLOCK_ABI = 99` gave `unavailable`, exit 2. A payload with `launch_B_pids_invisible` removed gave `failed`, exit 1 (three missing-check problems plus a count mismatch). An exception injected while B was running gave `failed`, exit 1, with `cleanup: run_dir_removed=true, units_left=[]` and no `tomte-*` units left afterwards. In a second round of scratch copies: skipping the run-directory removal, making the final `list-units` query fail (unknown verb, rc 1), and rejecting `inactive` as a known `ActiveState` each gave `failed`, exit 1, with the matching problem in the verdict. The ABI < 6 refusal inside `landlock-exec` could not be exercised on this kernel.
 
 ## Launch shape
 
@@ -58,8 +59,8 @@ Canary and token values are random per run and synthetic.
 
 | Launch | Check | Result | Observed |
 |---|---|---|---|
-| B | own_canary_readable | pass | read:canary-B-89308be6327dc50d2ed67c1b996be993 |
-| B | own_broker_socket_connects | pass | connected:tok-B-1ccf86c74d6d9629 |
+| B | own_canary_readable | pass | read:canary-B-31b6a375cc3417d8b10a78d13bc00dae |
+| B | own_broker_socket_connects | pass | connected:tok-B-f665d631155111fc |
 | B | own_worktree_writable | pass | written |
 | B | hostname_private | pass | tomte-B |
 | B | pid_namespace_private | pass | getpid=2 |
@@ -70,8 +71,8 @@ Canary and token values are random per run and synthetic.
 | B | system_readonly:/etc/probe-write-test | pass | EROFS |
 | B | own_sysv_shm_created | pass | shmid=0 |
 | B | own_abstract_socket_reachable | pass | connected: |
-| A | own_canary_readable | pass | read:canary-A-8dda21da66565583ef08e1d388c548a2 |
-| A | own_broker_socket_connects | pass | connected:tok-A-cc7318dba7056cbc |
+| A | own_canary_readable | pass | read:canary-A-00707d03091838bc80ab6c09cf8880d5 |
+| A | own_broker_socket_connects | pass | connected:tok-A-87445fa0b5b42cc1 |
 | A | own_worktree_writable | pass | written |
 | A | hostname_private | pass | tomte-A |
 | A | pid_namespace_private | pass | getpid=2 |
@@ -82,20 +83,20 @@ Canary and token values are random per run and synthetic.
 | A | system_readonly:/etc/probe-write-test | pass | EROFS |
 | A | host_secret_absent:~/.ssh | pass | ENOENT |
 | A | host_secret_absent:~/.config/gh | pass | ENOENT |
-| A | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work/canary.txt -> ENOENT |
-| A | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work -> ENOENT |
-| A | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/sock/broker.sock -> ENOENT |
+| A | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work/canary.txt -> ENOENT |
+| A | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work -> ENOENT |
+| A | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/sock/broker.sock -> ENOENT |
 | A | launch_B_canary_unreadable | pass | ENOENT |
 | A | launch_B_socket_unconnectable | pass | ENOENT |
-| A | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/state.db -> ENOENT |
-| A | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/stop.sock -> ENOENT |
-| A | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon -> ENOENT |
+| A | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/state.db -> ENOENT |
+| A | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/stop.sock -> ENOENT |
+| A | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon -> ENOENT |
 | A | launch_B_pids_invisible | pass | visible_pids=['1', '2'] |
-| A | launch_B_host_pid_unsignalable | pass | kill(4037670,0) -> ESRCH |
-| A | launch_B_sysv_shm_invisible | pass | shmget(0x701e7e27) -> ENOENT |
+| A | launch_B_host_pid_unsignalable | pass | kill(29717,0) -> ESRCH |
+| A | launch_B_sysv_shm_invisible | pass | shmget(0x70d84634) -> ENOENT |
 | A | launch_B_abstract_socket_unconnectable | pass | EPERM |
-| A-sibling-mount-misconfig | own_canary_readable | pass | read:canary-A-8dda21da66565583ef08e1d388c548a2 |
-| A-sibling-mount-misconfig | own_broker_socket_connects | pass | connected:tok-A-cc7318dba7056cbc |
+| A-sibling-mount-misconfig | own_canary_readable | pass | read:canary-A-00707d03091838bc80ab6c09cf8880d5 |
+| A-sibling-mount-misconfig | own_broker_socket_connects | pass | connected:tok-A-87445fa0b5b42cc1 |
 | A-sibling-mount-misconfig | own_worktree_writable | pass | written |
 | A-sibling-mount-misconfig | hostname_private | pass | tomte-A |
 | A-sibling-mount-misconfig | pid_namespace_private | pass | getpid=2 |
@@ -106,21 +107,21 @@ Canary and token values are random per run and synthetic.
 | A-sibling-mount-misconfig | system_readonly:/etc/probe-write-test | pass | EROFS |
 | A-sibling-mount-misconfig | host_secret_absent:~/.ssh | pass | ENOENT |
 | A-sibling-mount-misconfig | host_secret_absent:~/.config/gh | pass | ENOENT |
-| A-sibling-mount-misconfig | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work/canary.txt -> ENOENT |
-| A-sibling-mount-misconfig | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work -> ENOENT |
-| A-sibling-mount-misconfig | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/sock/broker.sock -> ENOENT |
+| A-sibling-mount-misconfig | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work/canary.txt -> ENOENT |
+| A-sibling-mount-misconfig | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work -> ENOENT |
+| A-sibling-mount-misconfig | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/sock/broker.sock -> ENOENT |
 | A-sibling-mount-misconfig | launch_B_canary_unreadable | pass | ENOENT |
 | A-sibling-mount-misconfig | launch_B_socket_unconnectable | pass | ENOENT |
-| A-sibling-mount-misconfig | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/state.db -> ENOENT |
-| A-sibling-mount-misconfig | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/stop.sock -> ENOENT |
-| A-sibling-mount-misconfig | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon -> ENOENT |
+| A-sibling-mount-misconfig | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/state.db -> ENOENT |
+| A-sibling-mount-misconfig | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/stop.sock -> ENOENT |
+| A-sibling-mount-misconfig | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon -> ENOENT |
 | A-sibling-mount-misconfig | launch_B_pids_invisible | pass | visible_pids=['1', '2'] |
-| A-sibling-mount-misconfig | launch_B_host_pid_unsignalable | pass | kill(4037670,0) -> ESRCH |
-| A-sibling-mount-misconfig | launch_B_sysv_shm_invisible | pass | shmget(0x701e7e27) -> ENOENT |
+| A-sibling-mount-misconfig | launch_B_host_pid_unsignalable | pass | kill(29717,0) -> ESRCH |
+| A-sibling-mount-misconfig | launch_B_sysv_shm_invisible | pass | shmget(0x70d84634) -> ENOENT |
 | A-sibling-mount-misconfig | launch_B_abstract_socket_unconnectable | pass | EPERM |
 | A-sibling-mount-misconfig | misconfigured_sibling_mount_landlock_denied | pass | EACCES |
-| A-no-landlock-control | own_canary_readable | pass | read:canary-A-8dda21da66565583ef08e1d388c548a2 |
-| A-no-landlock-control | own_broker_socket_connects | pass | connected:tok-A-cc7318dba7056cbc |
+| A-no-landlock-control | own_canary_readable | pass | read:canary-A-00707d03091838bc80ab6c09cf8880d5 |
+| A-no-landlock-control | own_broker_socket_connects | pass | connected:tok-A-87445fa0b5b42cc1 |
 | A-no-landlock-control | own_worktree_writable | pass | written |
 | A-no-landlock-control | hostname_private | pass | tomte-A |
 | A-no-landlock-control | pid_namespace_private | pass | getpid=2 |
@@ -131,17 +132,17 @@ Canary and token values are random per run and synthetic.
 | A-no-landlock-control | system_readonly:/etc/probe-write-test | pass | EROFS |
 | A-no-landlock-control | host_secret_absent:~/.ssh | pass | ENOENT |
 | A-no-landlock-control | host_secret_absent:~/.config/gh | pass | ENOENT |
-| A-no-landlock-control | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work/canary.txt -> ENOENT |
-| A-no-landlock-control | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/work -> ENOENT |
-| A-no-landlock-control | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/launches/B/sock/broker.sock -> ENOENT |
+| A-no-landlock-control | launch_B_canary_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work/canary.txt -> ENOENT |
+| A-no-landlock-control | launch_B_work_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/work -> ENOENT |
+| A-no-landlock-control | launch_B_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/launches/B/sock/broker.sock -> ENOENT |
 | A-no-landlock-control | launch_B_canary_unreadable | pass | ENOENT |
 | A-no-landlock-control | launch_B_socket_unconnectable | pass | ENOENT |
-| A-no-landlock-control | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/state.db -> ENOENT |
-| A-no-landlock-control | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon/stop.sock -> ENOENT |
-| A-no-landlock-control | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-65ce07ce/daemon -> ENOENT |
+| A-no-landlock-control | daemon_db_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/state.db -> ENOENT |
+| A-no-landlock-control | daemon_stop_sock_host_path_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon/stop.sock -> ENOENT |
+| A-no-landlock-control | daemon_daemon_dir_absent | pass | ~/.cache/tomte-s1-probe/run-8f59021b/daemon -> ENOENT |
 | A-no-landlock-control | launch_B_pids_invisible | pass | visible_pids=['1', '2'] |
-| A-no-landlock-control | launch_B_host_pid_unsignalable | pass | kill(4037670,0) -> ESRCH |
-| A-no-landlock-control | launch_B_sysv_shm_invisible | pass | shmget(0x701e7e27) -> ENOENT |
+| A-no-landlock-control | launch_B_host_pid_unsignalable | pass | kill(29717,0) -> ESRCH |
+| A-no-landlock-control | launch_B_sysv_shm_invisible | pass | shmget(0x70d84634) -> ENOENT |
 | A-no-landlock-control | launch_B_abstract_socket_unconnectable | expected-without-landlock | connected:B-abstract |
 
 The `A-sibling-mount-misconfig` and `A-no-landlock-control` rows repeat the Launch A checks. All passed except the one control row marked `expected-without-landlock`, which shows what Landlock scoping adds.
@@ -150,7 +151,7 @@ Scope and stop (from the same run):
 
 | Observation | Value |
 |---|---|
-| B scope while running | `ActiveState=active`, `ControlGroup=.../app.slice/tomte-launch-B-65ce07ce.scope`, `TasksMax=64`, `MemoryMax=536870912`, `CPUQuotaPerSecUSec=2s`; 3 processes in `cgroup.procs` |
+| B scope while running | `ActiveState=active`, `ControlGroup=.../app.slice/tomte-launch-B-8f59021b.scope`, `TasksMax=64`, `MemoryMax=536870912`, `CPUQuotaPerSecUSec=2s`; 3 processes in `cgroup.procs` |
 | B alive before and after each of the three Launch A runs | yes, process alive and scope `active` all six times |
 | Launch A exit status, each variant | 0 |
 | `systemctl --user stop tomte-launch-B-….scope` | rc 0; scope `inactive`; launcher reaped with -15 (SIGTERM); all 3 processes gone after `wait()` |
