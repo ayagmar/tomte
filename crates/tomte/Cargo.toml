@@ -1,11 +1,15 @@
 [package]
 name = "tomte"
-description = "Tomte command-line interface"
+description = "Tomte: an evidence-driven change authorization engine for coding agents (CLI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "tomte"
