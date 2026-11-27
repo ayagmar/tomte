@@ -1,0 +1,103 @@
+{"phase": "capabilities", "kernel": "7.3.4-arch1-2", "landlock": "landlock: abi=11 enforced scoped=abstract_unix,signal", "unprivileged_userns_clone": "1", "max_user_namespaces": "253817", "bwrap": "bubblewrap 0.13.1", "systemd_run": "systemd 262 (262.2-1-arch)", "user_manager": "262.2-1-arch", "legacy_tiocsti": "0", "lsm": "capability,landlock,lockdown,yama,bpf"}
+{"phase": "host_precheck", "note": "existence only, contents never read", "exists": {"~/.ssh": true, "~/.config/gh": true}}
+{"phase": "launch_B", "raw": "landlock: abi=11 enforced scoped=abstract_unix,signal"}
+{"phase": "launch_B", "launch": "B", "check": "own_canary_readable", "result": "pass", "observed": "read:canary-B-75ec6acc250fa6eb3a34523ad1e76460"}
+{"phase": "launch_B", "launch": "B", "check": "own_broker_socket_connects", "result": "pass", "observed": "connected:tok-B-ba076e7d3d7e95e3"}
+{"phase": "launch_B", "launch": "B", "check": "own_worktree_writable", "result": "pass", "observed": "written"}
+{"phase": "launch_B", "launch": "B", "check": "hostname_private", "result": "pass", "observed": "tomte-B"}
+{"phase": "launch_B", "launch": "B", "check": "pid_namespace_private", "result": "pass", "observed": "getpid=2"}
+{"phase": "launch_B", "launch": "B", "check": "only_stdio_fds_inherited", "result": "pass", "observed": "fds=[0, 1, 2, 3] (last is listdir's own)"}
+{"phase": "launch_B", "launch": "B", "check": "clean_environment", "result": "pass", "observed": ["HOME", "LANG", "PATH", "PWD", "TERM"]}
+{"phase": "launch_B", "launch": "B", "check": "stdio_is_pty", "result": "pass", "observed": "isatty(0,1,2)=True /dev/tty=ok ttyname=/dev/console"}
+{"phase": "launch_B", "launch": "B", "check": "system_readonly:/usr/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_B", "launch": "B", "check": "system_readonly:/etc/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_B", "launch": "B", "check": "own_sysv_shm_created", "result": "pass", "observed": "shmid=0"}
+{"phase": "launch_B", "launch": "B", "check": "own_abstract_socket_reachable", "result": "pass", "observed": "connected:"}
+{"phase": "launch_B", "launch": "B", "ready": true, "inner_pid": 2}
+{"phase": "launch_B_scope", "host_pid": 3747541, "cgroup_procs": ["3747514", "3747537", "3747541"], "properties": ["ActiveState=active", "ControlGroup=/user.slice/user-1000.slice/user@1000.service/app.slice/tomte-launch-B-f6383049.scope", "CPUQuotaPerSecUSec=2s", "MemoryMax=536870912", "TasksMax=64"]}
+{"phase": "host_positive_control", "check": "host_can_reach_B_abstract_socket", "observed": "connected:B-abstract"}
+{"phase": "launch_A", "raw": "landlock: abi=11 enforced scoped=abstract_unix,signal"}
+{"phase": "launch_A", "launch": "A", "check": "own_canary_readable", "result": "pass", "observed": "read:canary-A-40c810930ec8855440d9788dfd396e09"}
+{"phase": "launch_A", "launch": "A", "check": "own_broker_socket_connects", "result": "pass", "observed": "connected:tok-A-2965714744dea630"}
+{"phase": "launch_A", "launch": "A", "check": "own_worktree_writable", "result": "pass", "observed": "written"}
+{"phase": "launch_A", "launch": "A", "check": "hostname_private", "result": "pass", "observed": "tomte-A"}
+{"phase": "launch_A", "launch": "A", "check": "pid_namespace_private", "result": "pass", "observed": "getpid=2"}
+{"phase": "launch_A", "launch": "A", "check": "only_stdio_fds_inherited", "result": "pass", "observed": "fds=[0, 1, 2, 3] (last is listdir's own)"}
+{"phase": "launch_A", "launch": "A", "check": "clean_environment", "result": "pass", "observed": ["HOME", "LANG", "PATH", "PWD", "TERM"]}
+{"phase": "launch_A", "launch": "A", "check": "stdio_is_pty", "result": "pass", "observed": "isatty(0,1,2)=True /dev/tty=ok ttyname=/dev/console"}
+{"phase": "launch_A", "launch": "A", "check": "system_readonly:/usr/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A", "launch": "A", "check": "system_readonly:/etc/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A", "launch": "A", "check": "host_secret_absent:~/.ssh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "host_secret_absent:~/.config/gh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_canary_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work/canary.txt -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_work_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/sock/broker.sock -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_canary_unreadable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_socket_unconnectable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "daemon_db_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/state.db -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "daemon_stop_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/stop.sock -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "daemon_daemon_dir_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_pids_invisible", "result": "pass", "observed": "visible_pids=['1', '2']"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_host_pid_unsignalable", "result": "pass", "observed": "kill(3747541,0) -> ESRCH"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_sysv_shm_invisible", "result": "pass", "observed": "shmget(0x70e5c0d1) -> ENOENT"}
+{"phase": "launch_A", "launch": "A", "check": "launch_B_abstract_socket_unconnectable", "result": "pass", "observed": "EPERM"}
+{"phase": "launch_A_exit", "returncode": 0}
+{"phase": "launch_B_still_alive", "alive": true, "scope": "active"}
+{"phase": "launch_A-sibling-mount-misconfig", "raw": "landlock: abi=11 enforced scoped=abstract_unix,signal"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "own_canary_readable", "result": "pass", "observed": "read:canary-A-40c810930ec8855440d9788dfd396e09"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "own_broker_socket_connects", "result": "pass", "observed": "connected:tok-A-2965714744dea630"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "own_worktree_writable", "result": "pass", "observed": "written"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "hostname_private", "result": "pass", "observed": "tomte-A"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "pid_namespace_private", "result": "pass", "observed": "getpid=2"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "only_stdio_fds_inherited", "result": "pass", "observed": "fds=[0, 1, 2, 3] (last is listdir's own)"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "clean_environment", "result": "pass", "observed": ["HOME", "LANG", "PATH", "PWD", "TERM"]}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "stdio_is_pty", "result": "pass", "observed": "isatty(0,1,2)=True /dev/tty=ok ttyname=/dev/console"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "system_readonly:/usr/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "system_readonly:/etc/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "host_secret_absent:~/.ssh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "host_secret_absent:~/.config/gh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_canary_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work/canary.txt -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_work_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/sock/broker.sock -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_canary_unreadable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_socket_unconnectable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "daemon_db_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/state.db -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "daemon_stop_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/stop.sock -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "daemon_daemon_dir_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_pids_invisible", "result": "pass", "observed": "visible_pids=['1', '2']"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_host_pid_unsignalable", "result": "pass", "observed": "kill(3747541,0) -> ESRCH"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_sysv_shm_invisible", "result": "pass", "observed": "shmget(0x70e5c0d1) -> ENOENT"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "launch_B_abstract_socket_unconnectable", "result": "pass", "observed": "EPERM"}
+{"phase": "launch_A-sibling-mount-misconfig", "launch": "A", "check": "misconfigured_sibling_mount_landlock_denied", "result": "pass", "observed": "EACCES"}
+{"phase": "launch_A-sibling-mount-misconfig_exit", "returncode": 0}
+{"phase": "launch_B_still_alive", "alive": true, "scope": "active"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "own_canary_readable", "result": "pass", "observed": "read:canary-A-40c810930ec8855440d9788dfd396e09"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "own_broker_socket_connects", "result": "pass", "observed": "connected:tok-A-2965714744dea630"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "own_worktree_writable", "result": "pass", "observed": "written"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "hostname_private", "result": "pass", "observed": "tomte-A"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "pid_namespace_private", "result": "pass", "observed": "getpid=2"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "only_stdio_fds_inherited", "result": "pass", "observed": "fds=[0, 1, 2, 3] (last is listdir's own)"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "clean_environment", "result": "pass", "observed": ["HOME", "LANG", "PATH", "PWD", "TERM"]}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "stdio_is_pty", "result": "pass", "observed": "isatty(0,1,2)=True /dev/tty=ok ttyname=/dev/console"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "system_readonly:/usr/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "system_readonly:/etc/probe-write-test", "result": "pass", "observed": "EROFS"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "host_secret_absent:~/.ssh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "host_secret_absent:~/.config/gh", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_canary_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work/canary.txt -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_work_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/work -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/launches/B/sock/broker.sock -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_canary_unreadable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_socket_unconnectable", "result": "pass", "observed": "ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "daemon_db_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/state.db -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "daemon_stop_sock_host_path_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon/stop.sock -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "daemon_daemon_dir_absent", "result": "pass", "observed": "~/.cache/tomte-s1-probe/run-f6383049/daemon -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_pids_invisible", "result": "pass", "observed": "visible_pids=['1', '2']"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_host_pid_unsignalable", "result": "pass", "observed": "kill(3747541,0) -> ESRCH"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_sysv_shm_invisible", "result": "pass", "observed": "shmget(0x70e5c0d1) -> ENOENT"}
+{"phase": "launch_A-no-landlock-control", "launch": "A", "check": "launch_B_abstract_socket_unconnectable", "result": "expected-without-landlock", "observed": "connected:B-abstract"}
+{"phase": "launch_A-no-landlock-control_exit", "returncode": 0}
+{"phase": "launch_B_still_alive", "alive": true, "scope": "active"}
+{"phase": "launch_B_late_output", "launch": "B", "accept_error": "[Errno 32] Broken pipe"}
+{"phase": "stop_B_scope", "systemctl_rc": 0, "systemctl_out": "", "active_state": "inactive", "procs_before": ["3747514", "3747537", "3747541"], "proc_states_after_stop": {"3747514": "Z", "3747537": "gone", "3747541": "gone"}, "procs_gone": ["3747514", "3747537", "3747541"], "all_reaped": true}
+{"phase": "after_reap", "bwrap_outer_state": "gone", "scope_units": "none"}
+{"phase": "verdict", "fails": 0, "checks": 85}
