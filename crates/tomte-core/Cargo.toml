@@ -13,3 +13,10 @@ categories.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# No default features: the `std` feature seeds from OS randomness, reads
+# PROPTEST_* env vars and writes regression files. Without it the runner uses a
+# fixed seed, so core tests stay pure and deterministic (AGENTS.md rule 1).
+# `no_std` only routes float math through libm, which proptest then needs.
+proptest = { version = "1.12.0", default-features = false, features = ["alloc", "no_std"] }

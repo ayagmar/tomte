@@ -11,6 +11,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# The relocks below run offline; fetch the locked registry crates (proptest
+# and its dependencies) first so a cold CI runner has them.
+(cd "$root" && cargo fetch --locked --quiet)
+
 failures=0
 pass() { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; failures=$((failures + 1)); }
@@ -102,6 +106,24 @@ expect_fail "cargo-deny on tomte-core" "$work/deny-core" \
     "crate 'rusqlite = 1.0.0' is explicitly banned" \
     "crate 'reqwest = 1.0.0' is explicitly banned"
 
+# 1b. cargo-deny: rand is allowed only as proptest's dependency, and getrandom
+#     (OS randomness, reached through proptest's `std` feature) never.
+fresh_copy
+stub_crate rand
+stub_crate getrandom
+add_dep tomte-core dev-dependencies rand
+add_dep tomte-core dev-dependencies getrandom
+relock
+run "$work/deny-core-rand" core_deny
+expect_fail "cargo-deny on tomte-core randomness" "$work/deny-core-rand" \
+    "crate 'rand = 1.0.0' is explicitly banned" \
+    "crate 'getrandom = 1.0.0' is explicitly banned"
+if grep -qF "crate 'rand = 0." "$work/deny-core-rand"; then
+    fail "cargo-deny on tomte-core randomness: proptest's own rand was reported"
+else
+    pass "cargo-deny on tomte-core randomness: proptest's rand stays allowed"
+fi
+
 # 2. cargo-deny scoping: the same crates in tomted are allowed.
 fresh_copy
 stub_crate tokio
@@ -139,6 +161,14 @@ pub fn fs_probes(p: &std::path::Path, m: std::fs::Metadata) -> bool {
 
 pub static CACHE: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
 
+// A `_` arm in a transition table lets a new state or event slip through.
+pub fn wildcard_transition(s: launch::LaunchState) -> bool {
+    match s {
+        launch::LaunchState::Running => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -167,6 +197,7 @@ expect_fail "clippy on tomte-core" "$work/clippy-core" \
     "use of a disallowed type \`std::fs::Metadata\`" \
     "use of a disallowed method \`std::path::Path::is_file\`" \
     "use of a disallowed type \`std::sync::Mutex\`" \
+    "wildcard match will also match any future added variants" \
     "use of \`println!\`" \
     "the \`dbg!\` macro is intended as a debugging tool"
 instant_hits="$(grep -cF "use of a disallowed method \`std::time::Instant::now\`" "$work/clippy-core" || true)"
