@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Proves the pure-core bans fail on real violations and stay scoped to
-# tomte-core. Works on a scratch copy of the workspace; the checkout is not
+# Proves the per-crate bans fail on real violations and stay scoped: the
+# pure-core bans to tomte-core, the stdout ban to tomted. Works on a scratch copy of the workspace; the checkout is not
 # modified. Offline: the banned crates are stand-in path crates named like the
 # real ones, which is what cargo-deny matches on.
 #
@@ -33,14 +33,20 @@ add_dep() { # crate-dir table dep-name
     printf '\n[%s.%s]\npath = "../../stubs/%s"\n' "$2" "$3" "$3" >>"$work/ws/crates/$1/Cargo.toml"
 }
 
+# Re-resolve Cargo.lock after a dependency mutation (offline: stubs are path
+# crates), so the checks below can run with --locked like the real gate.
+relock() {
+    (cd "$work/ws" && cargo update --workspace --offline --quiet)
+}
+
 core_deny() {
-    (cd "$work/ws" && cargo deny --manifest-path crates/tomte-core/Cargo.toml \
+    (cd "$work/ws" && cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml \
         --config crates/tomte-core/deny.toml check bans 2>&1)
 }
 
 clippy() {
     (cd "$work/ws" && CARGO_TARGET_DIR="$work/target" \
-        cargo clippy --workspace --all-targets -- -D warnings 2>&1)
+        cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1)
 }
 
 expect_fail() { # label output-file pattern...
@@ -89,6 +95,7 @@ stub_crate reqwest
 add_dep tomte-core dependencies tokio
 add_dep tomte-core dependencies rusqlite
 add_dep tomte-core dev-dependencies reqwest
+relock
 run "$work/deny-core" core_deny
 expect_fail "cargo-deny on tomte-core" "$work/deny-core" \
     "crate 'tokio = 1.0.0' is explicitly banned" \
@@ -101,6 +108,7 @@ stub_crate tokio
 stub_crate rusqlite
 add_dep tomted dependencies tokio
 add_dep tomted dependencies rusqlite
+relock
 run "$work/deny-daemon" core_deny
 expect_pass "cargo-deny allows tokio and rusqlite in tomted" "$work/deny-daemon"
 
@@ -119,11 +127,29 @@ pub fn violations() -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn elapsed_reads(t: std::time::SystemTime, i: std::time::Instant) {
+    let _ = t.elapsed();
+    let _ = i.elapsed();
+}
+
+pub fn fs_probes(p: &std::path::Path, m: std::fs::Metadata) -> bool {
+    let _ = m;
+    p.is_file()
+}
+
+pub static CACHE: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn test_reads_clock() {
         let _ = std::time::Instant::now();
+    }
+
+    #[test]
+    fn test_prints() {
+        println!("core tests stay pure");
+        dbg!(1);
     }
 }
 RS
@@ -135,11 +161,32 @@ expect_fail "clippy on tomte-core" "$work/clippy-core" \
     "use of a disallowed type \`std::net::TcpStream\`" \
     "use of a disallowed type \`std::process::Command\`" \
     "use of a disallowed method \`std::env::var\`" \
-    "tomte-core reads no clock: take the instant as an argument"
+    "tomte-core reads no clock: take the instant as an argument" \
+    "use of a disallowed method \`std::time::SystemTime::elapsed\`" \
+    "use of a disallowed method \`std::time::Instant::elapsed\`" \
+    "use of a disallowed type \`std::fs::Metadata\`" \
+    "use of a disallowed method \`std::path::Path::is_file\`" \
+    "use of a disallowed type \`std::sync::Mutex\`" \
+    "use of \`println!\`" \
+    "the \`dbg!\` macro is intended as a debugging tool"
 instant_hits="$(grep -cF "use of a disallowed method \`std::time::Instant::now\`" "$work/clippy-core" || true)"
 if [[ "$instant_hits" -ge 2 ]]; then pass "clippy on tomte-core: bans apply in #[cfg(test)] too"; else fail "clippy on tomte-core: Instant::now in test not reported"; fi
 
-# 4. clippy scoping: the same calls in tomted are allowed.
+# 4. clippy: tomted must not write stdout, even without the print macros.
+fresh_copy
+cat >>"$work/ws/crates/tomted/src/main.rs" <<'RS'
+
+#[allow(dead_code)]
+fn pollutes_stdout() -> std::io::Result<()> {
+    use std::io::Write as _;
+    writeln!(std::io::stdout(), "protocol noise")
+}
+RS
+run "$work/clippy-stdout" clippy
+expect_fail "clippy on tomted stdout" "$work/clippy-stdout" \
+    "use of a disallowed method \`std::io::stdout\`"
+
+# 5. clippy scoping: I/O and clock reads in tomted, printing in the tomte CLI, are allowed.
 fresh_copy
 cat >>"$work/ws/crates/tomted/src/main.rs" <<'RS'
 
@@ -150,11 +197,19 @@ fn io_is_fine_here() -> std::io::Result<()> {
     Ok(())
 }
 RS
+cat >>"$work/ws/crates/tomte/src/main.rs" <<'RS'
+
+#[allow(dead_code)]
+fn cli_may_print() {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "for the human");
+}
+RS
 run "$work/clippy-daemon" clippy
-expect_pass "clippy allows std::fs and Instant::now in tomted" "$work/clippy-daemon"
+expect_pass "clippy allows std::fs and Instant::now in tomted, stdout in tomte" "$work/clippy-daemon"
 
 if [[ "$failures" -ne 0 ]]; then
     printf '\n%d check(s) failed\n' "$failures"
     exit 1
 fi
-printf '\nall pure-core ban checks behaved as expected\n'
+printf '\nall ban checks behaved as expected\n'

@@ -1,0 +1,19 @@
+# tomted is a protocol binary: stdout is never written by daemon code.
+# The workspace lints deny println!/print!/eprintln!/dbg!; this file closes the
+# writeln!(std::io::stdout(), ..) route. It replaces the root clippy.toml for
+# this crate, so the test allowances are repeated here.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-types = [
+    { path = "std::io::Stdout", reason = "tomted never writes stdout: log through the daemon's logger or answer on the control socket" },
+    { path = "std::io::StdoutLock", reason = "tomted never writes stdout: log through the daemon's logger or answer on the control socket" },
+]
+
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "tomted never writes stdout: log through the daemon's logger or answer on the control socket" },
+]

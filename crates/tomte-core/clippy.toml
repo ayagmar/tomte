@@ -1,12 +1,11 @@
 # tomte-core is pure: zero I/O and zero wall-clock reads (AGENTS.md rule 1).
-# This file replaces the root clippy.toml for this crate, so the test
-# allowances are repeated here. The bans apply to tests too: core tests take
-# time and data as arguments.
+# This file replaces the root clippy.toml for this crate. Tests may assert and
+# unwrap, but stay pure: no printing, no dbg!, and every ban below applies to
+# them too. Core tests take time and data as arguments.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-allow-print-in-tests = true
-allow-dbg-in-tests = true
+allow-indexing-slicing-in-tests = true
 
 disallowed-types = [
     # std::fs
@@ -15,6 +14,10 @@ disallowed-types = [
     { path = "std::fs::DirBuilder", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     { path = "std::fs::ReadDir", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     { path = "std::fs::DirEntry", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::fs::Metadata", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::fs::FileType", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::fs::FileTimes", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::fs::Permissions", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     # std::net and Unix sockets
     { path = "std::net::TcpStream", reason = "tomte-core is pure: move network I/O to tomted" },
     { path = "std::net::TcpListener", reason = "tomte-core is pure: move network I/O to tomted" },
@@ -25,6 +28,13 @@ disallowed-types = [
     # std::process
     { path = "std::process::Command", reason = "tomte-core is pure: processes are spawned only by the tomted Launch supervisor (ADR-0002)" },
     { path = "std::process::Child", reason = "tomte-core is pure: processes are spawned only by the tomted Launch supervisor (ADR-0002)" },
+    # Shared mutable state: core functions take state in and return new state.
+    { path = "std::sync::Mutex", reason = "tomte-core holds no shared mutable state: take state as an argument and return the new state" },
+    { path = "std::sync::RwLock", reason = "tomte-core holds no shared mutable state: take state as an argument and return the new state" },
+    { path = "std::sync::OnceLock", reason = "tomte-core holds no global state: pass the value in" },
+    { path = "std::sync::LazyLock", reason = "tomte-core holds no global state: pass the value in" },
+    { path = "std::cell::OnceCell", reason = "tomte-core holds no global state: pass the value in" },
+    { path = "std::thread::LocalKey", reason = "tomte-core holds no thread-local state: pass the value in" },
 ]
 
 disallowed-methods = [
@@ -47,10 +57,22 @@ disallowed-methods = [
     { path = "std::fs::exists", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     { path = "std::fs::hard_link", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     { path = "std::fs::set_permissions", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::fs::soft_link", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::os::unix::fs::symlink", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::os::unix::fs::chown", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::os::unix::fs::fchown", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::os::unix::fs::lchown", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
+    { path = "std::os::unix::fs::chroot", reason = "tomte-core is pure: move file I/O to tomted and pass data in" },
     { path = "std::path::Path::exists", reason = "tomte-core is pure: filesystem probes belong in tomted" },
     { path = "std::path::Path::metadata", reason = "tomte-core is pure: filesystem probes belong in tomted" },
     { path = "std::path::Path::read_dir", reason = "tomte-core is pure: filesystem probes belong in tomted" },
     { path = "std::path::Path::canonicalize", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::try_exists", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::is_file", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::is_dir", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::is_symlink", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::read_link", reason = "tomte-core is pure: filesystem probes belong in tomted" },
+    { path = "std::path::Path::symlink_metadata", reason = "tomte-core is pure: filesystem probes belong in tomted" },
     # std::process
     { path = "std::process::exit", reason = "tomte-core is pure: return an error to the caller" },
     { path = "std::process::abort", reason = "tomte-core is pure: return an error to the caller" },
@@ -58,6 +80,8 @@ disallowed-methods = [
     # Wall clock and monotonic clock
     { path = "std::time::SystemTime::now", reason = "tomte-core reads no clock: take the time as an argument" },
     { path = "std::time::Instant::now", reason = "tomte-core reads no clock: take the instant as an argument" },
+    { path = "std::time::SystemTime::elapsed", reason = "tomte-core reads no clock: take `now` as an argument and use duration_since" },
+    { path = "std::time::Instant::elapsed", reason = "tomte-core reads no clock: take `now` as an argument and use duration_since" },
     { path = "std::thread::sleep", reason = "tomte-core reads no clock: express waits as wake conditions" },
     # Ambient environment
     { path = "std::env::var", reason = "tomte-core reads no ambient state: pass configuration in" },

@@ -1,8 +1,9 @@
-# Workspace-wide clippy configuration. crates/tomte-core/clippy.toml replaces
-# this file for tomte-core (clippy does not merge files), so keep the test
-# allowances below identical in both.
+# Workspace-wide clippy configuration. crates/tomte-core/clippy.toml and
+# crates/tomted/clippy.toml replace this file for their crates (clippy does not
+# merge files), so they repeat the test allowances they keep.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
 allow-print-in-tests = true
 allow-dbg-in-tests = true
