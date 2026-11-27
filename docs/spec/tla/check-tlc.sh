@@ -20,6 +20,9 @@ if [[ -z "${TLA2TOOLS_JAR:-}" && ! -f "$jar" ]]; then
   curl -fsSL -o "$jar.part" "$TLA_URL"
   mv "$jar.part" "$jar"
 fi
+[[ -f "$jar" ]] || { echo "tla2tools.jar not found: $jar" >&2; exit 1; }
+# Absolute path: run_tlc changes into scratch directories.
+jar="$(cd "$(dirname "$jar")" && pwd)/$(basename "$jar")"
 echo "$TLA_SHA256  $jar" | sha256sum -c --quiet - \
   || { echo "tla2tools.jar checksum mismatch: $jar" >&2; exit 1; }
 
@@ -46,9 +49,38 @@ else
   echo "PASS: 0 invariant violations"
 fi
 
-# mutate <name> <expected invariant> <sed expression applied to the marked line>
+# Mutation registry: name|expected invariant|sed command applied to the marked line.
+# Every MUTATION-POINT marker in the spec must appear here exactly once, and vice versa.
+MUTATIONS=(
+  # Tomte's CAS writes Oid1 without requiring the ref to still be Oid0.
+  "cas-guard|NoOverwriteExternalRef|d"
+  # Observing OidExt no longer records UnexpectedRefDivergence.
+  "divergence-write|NoSilentOverwriteOnDivergence|s/divergence' = TRUE/UNCHANGED divergence/"
+  # A recorded divergence no longer blocks further automatic reconcile.
+  "divergence-guard|NoSilentOverwriteOnDivergence|d"
+  # Reconcile observes the ref while the local CAS subprocess still runs.
+  "quiescence-guard|NoSettleNotAppliedWhileRunning|d"
+  # Normal settlement records ObservedApplied without a successful CAS.
+  "success-guard|AppliedHasBasis|d"
+  # Normal settlement fires while a reconcile observation (e.g. OidExt) is held.
+  "settle-observation-guard|NoSettlementIgnoresObservation|d"
+)
+
+echo
+echo "== mutation registry matches MUTATION-POINT markers"
+declared="$(grep -o 'MUTATION-POINT: [a-z-]*$' "$here/IntentJournal.tla" | sed 's/^MUTATION-POINT: //' | sort)"
+registered="$(for m in "${MUTATIONS[@]}"; do echo "${m%%|*}"; done | sort)"
+if [[ "$declared" != "$registered" ]]; then
+  echo "FAIL: markers and registry differ (< spec markers, > registry):"
+  diff <(echo "$declared") <(echo "$registered") || true
+  fail=1
+else
+  echo "PASS: $(wc -l <<<"$declared") markers, each registered once"
+fi
+
+# mutate <name> <expected invariant> <sed command applied to the marked line>
 mutate() {
-  local name="$1" expect="$2" expr="$3" dir="$work/$1" hits
+  local name="$1" expect="$2" cmd="$3" dir="$work/$1" hits code
   echo
   echo "== mutation: $name (expect $expect violated)"
   mkdir "$dir"
@@ -57,12 +89,11 @@ mutate() {
   if [[ "$hits" != 1 ]]; then
     echo "FAIL: expected exactly one 'MUTATION-POINT: $name' line, found $hits"; fail=1; return
   fi
-  sed "/MUTATION-POINT: $name\$/{$expr}" "$here/IntentJournal.tla" >"$dir/IntentJournal.tla"
+  sed "/MUTATION-POINT: $name\$/{$cmd}" "$here/IntentJournal.tla" >"$dir/IntentJournal.tla"
   if cmp -s "$here/IntentJournal.tla" "$dir/IntentJournal.tla"; then
     echo "FAIL: mutation did not change the spec"; fail=1; return
   fi
   diff "$here/IntentJournal.tla" "$dir/IntentJournal.tla" || true
-  local code
   set +e; out="$(run_tlc "$dir")"; code=$?; set -e
   grep -E '^Error: Invariant|states generated' <<<"$out" || true
   if [[ $code -ne 0 ]] && grep -q "^Error: Invariant $expect is violated" <<<"$out"; then
@@ -72,14 +103,10 @@ mutate() {
   fi
 }
 
-# Tomte's CAS writes Oid1 without requiring the ref to still be Oid0.
-mutate cas-guard        NoOverwriteExternalRef         'd'
-# Observing OidExt no longer records UnexpectedRefDivergence.
-mutate divergence-write NoSilentOverwriteOnDivergence  "s/divergence' = TRUE/UNCHANGED divergence/"
-# A recorded divergence no longer blocks further automatic reconcile.
-mutate divergence-guard NoSilentOverwriteOnDivergence  'd'
-# Reconcile observes the ref while the local CAS subprocess still runs.
-mutate quiescence-guard NoSettleNotAppliedWhileRunning 'd'
+for m in "${MUTATIONS[@]}"; do
+  IFS='|' read -r name expect cmd <<<"$m"
+  mutate "$name" "$expect" "$cmd"
+done
 
 echo
 if [[ $fail -ne 0 ]]; then echo "RESULT: FAIL"; exit 1; fi

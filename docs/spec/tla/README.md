@@ -12,16 +12,23 @@ docs/spec/tla/check-tlc.sh
 
 The script downloads `tla2tools.jar` (TLA+ `v1.7.4`, SHA-256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`) into
-`${XDG_CACHE_HOME:-~/.cache}/tomte/tla/` and checks the checksum. Set
-`TLA2TOOLS_JAR` to use a jar you already have; it must match the same checksum.
-The script exits non-zero if the positive check finds a violation, or if any
-mutation does not produce its expected violation.
+`${XDG_CACHE_HOME:-~/.cache}/tomte/tla/v1.7.4/` and checks the checksum. Set
+`TLA2TOOLS_JAR` to use a jar you already have (relative paths are fine); it must
+match the same checksum.
+The script exits non-zero if the positive check finds a violation, the registry
+check fails, or any mutation does not produce its expected violation.
 
 It runs:
 
 1. **Positive check:** `IntentJournal.tla` with `IntentJournal.cfg`. It must
-   finish with no error, which includes TLC's default deadlock check.
-2. **Mutation checks:** each `MUTATION-POINT: <name>` line in the spec is
+   finish with no invariant violation and no deadlock. The deadlock check does
+   not prove protocol progress: `ExternalOwnerEdit` is enabled in every state,
+   so no state can deadlock. The model checks safety only; it has no liveness
+   properties or fairness.
+2. **Registry check:** the `MUTATION-POINT` markers in the spec must match the
+   `MUTATIONS` registry in `check-tlc.sh` exactly, so a new marker without a
+   mutation test (or a stale registry entry) fails.
+3. **Mutation checks:** each `MUTATION-POINT: <name>` line in the spec is
    removed (or rewritten) in a scratch copy, and TLC must fail with the named
    invariant. The script also fails if a marker is missing, duplicated, or the
    edit leaves the spec unchanged, so the checks cannot pass by doing nothing.
@@ -32,42 +39,58 @@ It runs:
 | `divergence-write` | `divergence' = TRUE` becomes `UNCHANGED divergence` | `NoSilentOverwriteOnDivergence` |
 | `divergence-guard` | drop `divergence = FALSE` from `ObserveRefForReconcile` | `NoSilentOverwriteOnDivergence` |
 | `quiescence-guard` | drop the `inFlightProc` quiescence guard from `ObserveRefForReconcile` | `NoSettleNotAppliedWhileRunning` |
+| `success-guard` | drop `inFlightProc = "exited_ok"` from `SettleOk` | `AppliedHasBasis` |
+| `settle-observation-guard` | drop `observedRef = "none"` from `SettleOk` | `NoSettlementIgnoresObservation` |
 
-## Recorded results (2026-11-26)
+## Recorded results (2026-11-27)
 
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802), from `tla2tools.jar` v1.7.4,
 1 worker, Temurin JDK 27, Linux x86_64.
 
 | Run | Result | States generated | Distinct states | Depth |
 |---|---|---|---|---|
-| positive | No error found | 345 | 90 | 8 |
+| positive | No error found | 318 | 84 | 8 |
 | `cas-guard` | `Invariant NoOverwriteExternalRef is violated`, exit 12 | 35 | 21 | — |
-| `divergence-write` | `Invariant NoSilentOverwriteOnDivergence is violated`, exit 12 | 344 | 95 | — |
-| `divergence-guard` | `Invariant NoSilentOverwriteOnDivergence is violated`, exit 12 | 369 | 105 | — |
+| `divergence-write` | `Invariant NoSilentOverwriteOnDivergence is violated`, exit 12 | 317 | 89 | — |
+| `divergence-guard` | `Invariant NoSilentOverwriteOnDivergence is violated`, exit 12 | 342 | 99 | — |
 | `quiescence-guard` | `Invariant NoSettleNotAppliedWhileRunning is violated`, exit 12 | 28 | 21 | — |
+| `success-guard` | `Invariant AppliedHasBasis is violated`, exit 12 | 7 | 7 | — |
+| `settle-observation-guard` | `Invariant NoSettlementIgnoresObservation is violated`, exit 12 | 41 | 23 | — |
 
 Counts for the mutation runs are at the point TLC stopped on the first violation.
 
 ## Model changes made for S1-02
 
 The Day-0 model passed TLC, but removing the CAS guard or the divergence flag
-write also passed, so the negative test could not succeed:
+write also passed, so the negative test could not succeed. Review of the first
+fix found two more holes. Changes:
 
-- `overwroteExt` was declared and checked but never assigned. `GitCasSucceed`
-  now sets it when the CAS fires while `gitRef = OidExt`.
-- `NoSilentOverwriteOnDivergence` was stated over `divergence`, so dropping the
-  flag write made it vacuously true. It is now stated over a new ghost,
-  `everObservedExt`, set when a settlement observes `OidExt`. The property is
-  unchanged in meaning: once Tomte has seen an external OID, only the owner may
-  settle the intent.
+- **`overwroteExt` was never assigned.** `GitCasSucceed` now sets it when the
+  CAS fires while `gitRef = OidExt`.
+- **`NoSilentOverwriteOnDivergence` was stated over `divergence`**, so dropping
+  the flag write made it vacuously true. It is now stated over a ghost,
+  `everObservedExt`, set when a settlement observes `OidExt`. Meaning is
+  unchanged: once Tomte has seen an external OID, only the owner may settle.
+- **`AppliedHasBasis` accepted absence of evidence.** Its old
+  `observedRef = "none"` disjunct held on the normal `SettleOk` path, which
+  leaves `observedRef` as it is, so an erroneous failed-CAS to
+  `ObservedApplied` step passed TLC. A ghost, `settleBasis`, now records the
+  evidence read from the real state when a settlement step fires
+  (`<<"cas", inFlightProc>>` or `<<"ref", observedRef>>`), and
+  `ObservedApplied` requires a successful CAS or an observation of `Oid1`.
+- **`SettleOk` could ignore a held observation.** TLC reached: CAS succeeds,
+  owner moves the ref to `OidExt`, reconcile observes `OidExt`, then `SettleOk`
+  records `ObservedApplied` with no divergence. `SettleOk` now requires
+  `observedRef = "none"`, so once an observation is held only
+  `CommitObservedSettlement` can settle, and the new invariant
+  `NoSettlementIgnoresObservation` checks that no automatic settlement leaves an
+  observation unconsumed.
 
-Both changes leave the positive state space at 90 distinct states.
+The positive state space went from 90 to 84 distinct states: the removed
+`SettleOk` interleavings.
 
 ## Known gaps
 
-- `AppliedHasBasis` is vacuous: every settlement resets `observedRef` to
-  `"none"`, so the `observedRef = "none"` disjunct is always true in
-  `ObservedApplied`. It needs a ghost recording what the settlement actually
-  observed before it can catch a bad `ObservedApplied`.
-- These model changes touch an authority boundary and have not yet had the
-  `sol 6.2` + `astra 6.2` challenge round required by `AGENTS.md`.
+- No liveness: the model does not show that an intent eventually settles.
+- These model changes touch an authority boundary. They were reviewed by
+  `sol 6.2`; the `astra 6.2` round required by `AGENTS.md` has not run.

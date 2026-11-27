@@ -29,9 +29,11 @@ VARIABLES
   divergence,     \* TRUE if UnexpectedRefDivergence recorded
   everApplied,    \* Ghost: TRUE iff Tomte's CAS ever transitioned Oid0 -> Oid1
   overwroteExt,   \* Ghost: TRUE iff Tomte's CAS ever overwrote OidExt
-  everObservedExt \* Ghost: TRUE iff a settlement ever observed OidExt (independent of `divergence`)
+  everObservedExt, \* Ghost: TRUE iff a settlement ever observed OidExt (independent of `divergence`)
+  settleBasis     \* Ghost: evidence held when a settlement step fired, read from the real state:
+                  \* <<"none", "none">> | <<"cas", inFlightProc>> | <<"ref", observedRef>>
 
-vars == <<intentState, gitRef, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
+vars == <<intentState, gitRef, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 Init ==
   /\ intentState = "Pending"
@@ -42,6 +44,7 @@ Init ==
   /\ everApplied = FALSE
   /\ overwroteExt = FALSE
   /\ everObservedExt = FALSE
+  /\ settleBasis = <<"none", "none">>
 
 \* Step 1: Journal Executing in SQLite WAL and spawn local Git CAS subprocess
 JournalAndSpawn ==
@@ -49,7 +52,7 @@ JournalAndSpawn ==
   /\ inFlightProc = "idle"
   /\ intentState' = "Executing"
   /\ inFlightProc' = "running"
-  /\ UNCHANGED <<gitRef, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<gitRef, observedRef, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 \* Step 2a: In-flight Git CAS succeeds (atomic CAS: requires gitRef = Oid0).
 \* Notice: can fire even AFTER daemon crashed (intentState = "OutcomeUnknown")!
@@ -61,19 +64,23 @@ GitCasSucceed ==
   /\ gitRef' = Oid1
   /\ inFlightProc' = "exited_ok"
   /\ everApplied' = TRUE
-  /\ UNCHANGED <<intentState, observedRef, divergence, everObservedExt>>
+  /\ UNCHANGED <<intentState, observedRef, divergence, everObservedExt, settleBasis>>
 
 \* Step 2b: In-flight Git CAS fails (transient error or ref != Oid0).
 GitCasFail ==
   /\ inFlightProc = "running"
   /\ inFlightProc' = "exited_fail"
-  /\ UNCHANGED <<intentState, gitRef, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<intentState, gitRef, observedRef, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
-\* Step 3a: Normal settle after CAS returned ok
+\* Step 3a: Normal settle after CAS returned ok.
+\* Mutually exclusive with reconciliation: once a ref observation is held, only
+\* CommitObservedSettlement may settle, so an observed divergence is never dropped.
 SettleOk ==
   /\ intentState = "Executing"
-  /\ inFlightProc = "exited_ok"
+  /\ inFlightProc = "exited_ok"                         \* MUTATION-POINT: success-guard
+  /\ observedRef = "none"                              \* MUTATION-POINT: settle-observation-guard
   /\ intentState' = "ObservedApplied"
+  /\ settleBasis' = <<"cas", inFlightProc>>
   /\ UNCHANGED <<gitRef, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
 
 \* Step 3b: Observe authoritative Git ref (separate step from SQLite commit!).
@@ -84,7 +91,7 @@ ObserveRefForReconcile ==
   /\ observedRef = "none"
   /\ divergence = FALSE                                  \* MUTATION-POINT: divergence-guard
   /\ observedRef' = gitRef
-  /\ UNCHANGED <<intentState, gitRef, inFlightProc, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<intentState, gitRef, inFlightProc, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 \* Step 3c: Commit settlement to SQLite based on previously observedRef.
 \* (External owner may have edited gitRef between Observe and Commit!)
@@ -101,6 +108,7 @@ CommitObservedSettlement ==
        /\ intentState' = "OutcomeUnknown"
        /\ divergence' = TRUE                             \* MUTATION-POINT: divergence-write
        /\ everObservedExt' = TRUE
+  /\ settleBasis' = <<"ref", observedRef>>
   /\ observedRef' = "none"
   /\ UNCHANGED <<gitRef, inFlightProc, everApplied, overwroteExt>>
 
@@ -109,7 +117,7 @@ DaemonCrash ==
   /\ intentState \in {"Executing", "OutcomeUnknown"}
   /\ intentState' = "OutcomeUnknown"
   /\ observedRef' = "none"
-  /\ UNCHANGED <<gitRef, inFlightProc, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<gitRef, inFlightProc, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 \* Owner explicitly resolves a parked divergence / OutcomeUnknown intent
 OwnerResolve ==
@@ -117,14 +125,14 @@ OwnerResolve ==
   /\ inFlightProc # "running"
   /\ divergence = TRUE
   /\ intentState' = "ResolvedByOwner"
-  /\ UNCHANGED <<gitRef, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<gitRef, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 \* External owner edits gitRef at ANY time (including post-CAS or reverting to Oid0)
 ExternalOwnerEdit ==
   /\ \E nextOid \in {Oid0, Oid1, OidExt} :
        /\ nextOid # gitRef
        /\ gitRef' = nextOid
-  /\ UNCHANGED <<intentState, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt>>
+  /\ UNCHANGED <<intentState, inFlightProc, observedRef, divergence, everApplied, overwroteExt, everObservedExt, settleBasis>>
 
 \* Stuttering step once settled so TLC distinguishes legitimate terminal quiescence
 \* from unintended deadlock (with -deadlock or explicit TerminalStutter)
@@ -160,6 +168,9 @@ TypeOK ==
   /\ everApplied \in BOOLEAN
   /\ overwroteExt \in BOOLEAN
   /\ everObservedExt \in BOOLEAN
+  /\ settleBasis \in {<<"none", "none">>}
+                     \cup ({"cas"} \X {"idle", "running", "exited_ok", "exited_fail"})
+                     \cup ({"ref"} \X {Oid0, Oid1, OidExt})
 
 \* 1. Tomte's CAS NEVER overwrites an external owner ref
 NoOverwriteExternalRef ==
@@ -176,8 +187,17 @@ NoSettleNotAppliedWhileRunning ==
 NoSilentOverwriteOnDivergence ==
   everObservedExt => (intentState \in {"OutcomeUnknown", "ResolvedByOwner"})
 
-\* 4. Settling ObservedApplied implies either Tomte applied Oid1 or Oid1 was observed
+\* 4. ObservedApplied rests on authoritative positive evidence held at the settling
+\*    step: the local CAS exited ok (and did write Oid1), or the ref was observed at
+\*    Oid1. Absence of evidence is not a basis.
 AppliedHasBasis ==
-  (intentState = "ObservedApplied") => (everApplied \/ gitRef = Oid1 \/ observedRef = "none")
+  (intentState = "ObservedApplied") =>
+    \/ settleBasis = <<"cas", "exited_ok">> /\ everApplied
+    \/ settleBasis = <<"ref", Oid1>>
+
+\* 5. No automatic settlement leaves a held ref observation unconsumed: every
+\*    observation taken for reconcile is decided by CommitObservedSettlement.
+NoSettlementIgnoresObservation ==
+  (intentState \in {"ObservedApplied", "ObservedNotApplied"}) => (observedRef = "none")
 
 =============================================================================
