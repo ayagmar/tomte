@@ -148,6 +148,55 @@ fn held_observation_blocks_dispatch_settlement() {
     ));
 }
 
+// A timeout or ambiguous error while an observation is held keeps it: the
+// commit still settles from it, so a held divergence is never lost.
+#[test]
+fn timeout_keeps_a_held_observation() {
+    for lost in [IntentEvent::TimedOut, IntentEvent::AmbiguousError] {
+        let holding = step(
+            &executing(git_ref_target()),
+            take(1, ref_obs(at(OID_EXT), Quiescence::Confirmed)),
+        );
+        let unknown = step(&holding, lost);
+        assert!(matches!(
+            phase(&unknown),
+            UnknownPhase::Probing {
+                inconclusive_probes: 0,
+                reconcile: Reconcile::Holding(_)
+            }
+        ));
+        let committed = step(&unknown, IntentEvent::ObservationCommitted);
+        assert!(matches!(
+            phase(&committed),
+            UnknownPhase::ParkedDivergence(_)
+        ));
+    }
+}
+
+// The owner cannot settle over a held observation; it is committed first.
+#[test]
+fn owner_cannot_resolve_over_a_held_observation() {
+    let parked = (0..PROBE_CAP).fold(
+        step(&executing(pr_target()), IntentEvent::TimedOut),
+        |i, _| observe(&i, Observation::Pr(PrLookup::NoMatch)).unwrap(),
+    );
+    let holding = step(&parked, take(9, Observation::Pr(our_pr("op-1", OID_EXT))));
+    assert_eq!(
+        holding.apply(&resolve(OwnerDecision::Applied, OwnerEvidence::Pr(PR))),
+        Err(IntentRefusal::ObservationHeld)
+    );
+    let diverged = step(&holding, IntentEvent::ObservationCommitted);
+    assert!(matches!(
+        phase(&diverged),
+        UnknownPhase::ParkedDivergence(_)
+    ));
+    assert!(
+        diverged
+            .apply(&resolve(OwnerDecision::NotApplied, OwnerEvidence::None))
+            .is_ok()
+    );
+}
+
 #[test]
 fn restart_drops_a_held_observation() {
     let holding = step(
@@ -216,6 +265,7 @@ fn no_op_targets_are_refused_at_admission() {
     };
     let remote = IntentTarget::RemotePush {
         remote: Remote::new("origin"),
+        repo: Repo::new("owner/fixture"),
         branch: BranchName::new("tomte/tm-01"),
         expected_remote_old: at(CANDIDATE),
         candidate: oid(CANDIDATE),

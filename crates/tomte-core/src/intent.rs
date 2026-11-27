@@ -39,6 +39,10 @@ pub enum IntentTarget {
     RemotePush {
         /// The remote pushed to.
         remote: Remote,
+        /// The forge repository behind `remote`, resolved by `tomted` from
+        /// trusted configuration, never from agent output. The Attempt binds
+        /// it to the PR's repository.
+        repo: Repo,
         /// The remote branch.
         branch: BranchName,
         /// The remote branch value the push expects to replace.
@@ -581,10 +585,17 @@ impl Intent {
                 IntentEvent::AuthoritativeRejection(evidence) => self
                     .rejection_basis(*evidence)
                     .map(IntentState::ObservedNotApplied),
-                // Dropping a held observation is always safe: re-observe.
-                IntentEvent::TimedOut => Ok(unknown(UnknownCause::TimedOut)),
-                IntentEvent::AmbiguousError => Ok(unknown(UnknownCause::AmbiguousError)),
-                IntentEvent::DaemonRestarted => Ok(unknown(UnknownCause::DaemonRestarted)),
+                // A held observation survives a timeout or ambiguous error
+                // and is committed from OutcomeUnknown; only a restart loses
+                // it (TLA `DaemonCrash`), after which the reconciler observes
+                // again.
+                IntentEvent::TimedOut => Ok(unknown(UnknownCause::TimedOut, reconcile.clone())),
+                IntentEvent::AmbiguousError => {
+                    Ok(unknown(UnknownCause::AmbiguousError, reconcile.clone()))
+                }
+                IntentEvent::DaemonRestarted => {
+                    Ok(unknown(UnknownCause::DaemonRestarted, Reconcile::Idle))
+                }
                 IntentEvent::ObservationTaken { probe, observation } => {
                     self.take(reconcile, *probe, observation)?;
                     Ok(IntentState::Executing(Reconcile::Holding(
@@ -664,8 +675,17 @@ impl Intent {
                     if *local_child == Quiescence::NotConfirmed {
                         return Err(IntentRefusal::LocalChildNotQuiescent);
                     }
-                    if let UnknownPhase::Probing { .. } = current.phase {
-                        return Err(IntentRefusal::NotParkedForOwner);
+                    match &current.phase {
+                        UnknownPhase::Probing { .. } => {
+                            return Err(IntentRefusal::NotParkedForOwner);
+                        }
+                        // The held observation is committed first; it may
+                        // settle the intent or park it on a divergence.
+                        UnknownPhase::ParkedProbeBudget(Reconcile::Holding(_)) => {
+                            return Err(IntentRefusal::ObservationHeld);
+                        }
+                        UnknownPhase::ParkedProbeBudget(Reconcile::Idle)
+                        | UnknownPhase::ParkedDivergence(_) => {}
                     }
                     let evidence_ok = match (&self.target, decision, evidence) {
                         (
@@ -698,10 +718,7 @@ impl Intent {
                         decision: *decision,
                         rationale: rationale.clone(),
                         evidence: *evidence,
-                        resolved: Unknown {
-                            cause: current.cause,
-                            phase: with_reconcile(&current.phase, Reconcile::Idle),
-                        },
+                        resolved: current.clone(),
                     }))
                 }
                 // A late response after a timeout or restart is not trusted:
@@ -888,12 +905,12 @@ impl Intent {
     }
 }
 
-fn unknown(cause: UnknownCause) -> IntentState {
+fn unknown(cause: UnknownCause, reconcile: Reconcile) -> IntentState {
     IntentState::OutcomeUnknown(Unknown {
         cause,
         phase: UnknownPhase::Probing {
             inconclusive_probes: 0,
-            reconcile: Reconcile::Idle,
+            reconcile,
         },
     })
 }

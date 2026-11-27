@@ -45,6 +45,7 @@ pub const REMOTE_OLD: u8 = 0xb0;
 pub fn push_target() -> IntentTarget {
     IntentTarget::RemotePush {
         remote: Remote::new("origin"),
+        repo: Repo::new("owner/fixture"),
         branch: BranchName::new("tomte/tm-01"),
         expected_remote_old: at(REMOTE_OLD),
         candidate: oid(CANDIDATE),
@@ -82,4 +83,14 @@ pub fn observe(i: &Intent, observation: Observation) -> Result<Intent, IntentRef
     let probe = ProbeSeq(i.last_probe().0 + 1);
     i.apply(&IntentEvent::ObservationTaken { probe, observation })?
         .apply(&IntentEvent::ObservationCommitted)
+}
+
+/// The candidate every fixture binds: pushed, PR head and evaluated.
+pub fn prepared() -> tomte_core::attempt::PreparedCandidate {
+    tomte_core::attempt::PreparedCandidate {
+        candidate: oid(CANDIDATE),
+        branch: BranchName::new("tomte/tm-01"),
+        repo: Repo::new("owner/fixture"),
+        pr: PR,
+    }
 }

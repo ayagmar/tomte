@@ -8,11 +8,13 @@
 //! intent.
 //!
 //! An Attempt prepares exactly one candidate. [`AttemptView::prepared_candidate`]
-//! binds it across the current push intent, the current PR intent, the
-//! Change and (at landing) the merged head: one candidate OID, one branch, one
-//! repository and one PR. Anything else is refused or parks the Attempt.
+//! binds it across the current push intent, the current PR intent and the
+//! Change: one candidate OID, one branch, one repository and one PR. The bound
+//! candidate is stored in `PreparedForHuman`, and the landing is judged
+//! against it, never against a fresh binding of a later view. Anything else is
+//! refused or parks the Attempt.
 
-use crate::change::{Change, ChangeState};
+use crate::change::{CandidateEvaluated, Change, ChangeState};
 use crate::ids::{AttemptId, BranchName, LaunchId, Oid, PrNumber, Repo};
 use crate::intent::{Intent, IntentState, IntentTarget, OwnerDecision};
 use crate::launch::Launch;
@@ -48,7 +50,7 @@ pub enum DrainTarget {
 }
 
 /// The `Attempt` lifecycle states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptState {
     /// Working.
     Active,
@@ -56,8 +58,9 @@ pub enum AttemptState {
     DrainingLaunch(DrainTarget),
     /// Waiting for unresolved intents to settle; blind retry is blocked.
     AwaitingReconciliation,
-    /// The candidate PR is prepared for a human to land.
-    PreparedForHuman,
+    /// The candidate PR is prepared for a human to land. The bound candidate
+    /// is fixed here; a landing is credited only against it.
+    PreparedForHuman(PreparedCandidate),
     /// Waiting for the owner.
     Parked(ParkReason),
     /// Terminal: the evaluated candidate landed.
@@ -74,7 +77,7 @@ impl AttemptState {
             Self::Active
             | Self::DrainingLaunch(_)
             | Self::AwaitingReconciliation
-            | Self::PreparedForHuman
+            | Self::PreparedForHuman(_)
             | Self::Parked(_) => false,
         }
     }
@@ -169,6 +172,16 @@ pub struct PreparedCandidate {
     pub pr: PrNumber,
 }
 
+impl PreparedCandidate {
+    /// Whether the Change's evaluated candidate is this one: same object as
+    /// PR head, same repository, same PR.
+    pub fn describes(&self, evaluated: &CandidateEvaluated) -> bool {
+        evaluated.pr_head_oid == self.candidate
+            && evaluated.repo == self.repo
+            && evaluated.pr_number == self.pr
+    }
+}
+
 /// Why no single prepared candidate exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingError {
@@ -182,7 +195,7 @@ pub enum BindingError {
     NotApplied(CandidateIntent),
     /// The applied PR intent names no PR.
     PrUnknown,
-    /// Push and PR name different candidate objects or branches.
+    /// Push and PR name different candidate objects, branches or repositories.
     IntentsDisagree,
     /// The Change has no PR yet.
     ChangeDrafting,
@@ -268,7 +281,10 @@ impl AttemptView<'_> {
         let pr = self.current(CandidateIntent::Pr)?;
         let (
             IntentTarget::RemotePush {
-                branch, candidate, ..
+                repo: push_repo,
+                branch,
+                candidate,
+                ..
             },
             IntentTarget::PrCreate {
                 repo,
@@ -280,27 +296,25 @@ impl AttemptView<'_> {
         else {
             return Err(BindingError::IntentsDisagree);
         };
-        if candidate != pr_candidate || branch != head_branch {
+        if candidate != pr_candidate || branch != head_branch || push_repo != repo {
             return Err(BindingError::IntentsDisagree);
         }
         let pr_number = pr.applied_pr().ok_or(BindingError::PrUnknown)?;
+        let bound = PreparedCandidate {
+            candidate: candidate.clone(),
+            branch: branch.clone(),
+            repo: repo.clone(),
+            pr: pr_number,
+        };
         let evaluated = self
             .change
             .state()
             .candidate()
             .ok_or(BindingError::ChangeDrafting)?;
-        if &evaluated.pr_head_oid != candidate
-            || &evaluated.repo != repo
-            || evaluated.pr_number != pr_number
-        {
+        if !bound.describes(evaluated) {
             return Err(BindingError::ChangeDisagrees);
         }
-        Ok(PreparedCandidate {
-            candidate: candidate.clone(),
-            branch: branch.clone(),
-            repo: repo.clone(),
-            pr: pr_number,
-        })
+        Ok(bound)
     }
 }
 
@@ -335,8 +349,8 @@ impl Attempt {
     }
 
     /// The current state.
-    pub fn state(&self) -> AttemptState {
-        self.state
+    pub fn state(&self) -> &AttemptState {
+        &self.state
     }
 
     /// Applies `event`, reading guards from `view`. The transition table is
@@ -349,15 +363,16 @@ impl Attempt {
         let launches_terminal = view.live_launches().is_empty();
         let intents_settled = view.unresolved_intents().is_empty();
         let mut effects = Vec::new();
-        let next = match self.state {
+        let next = match &self.state {
             AttemptState::Active => match event {
                 AttemptEvent::CandidateSubmitted => {
-                    view.prepared_candidate()
+                    let bound = view
+                        .prepared_candidate()
                         .map_err(AttemptRefusal::CandidateNotBound)?;
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
                     }
-                    AttemptState::PreparedForHuman
+                    AttemptState::PreparedForHuman(bound)
                 }
                 AttemptEvent::IntentAmbiguous => {
                     if !view.any_outcome_unknown() {
@@ -397,7 +412,7 @@ impl Attempt {
                             return Err(AttemptRefusal::IntentsUnresolved);
                         }
                         DrainTarget::Exhausted => AttemptState::Exhausted,
-                        DrainTarget::Parked(reason) => AttemptState::Parked(reason),
+                        DrainTarget::Parked(reason) => AttemptState::Parked(*reason),
                     }
                 }
                 // An incident outranks exhaustion: it must reach the owner.
@@ -414,8 +429,11 @@ impl Attempt {
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::AwaitingReconciliation => match event {
-                // Either dependency arriving re-evaluates the joint guard.
-                AttemptEvent::IntentsSettled | AttemptEvent::AllLaunchesTerminal => {
+                // Any dependency arriving re-evaluates the joint guard,
+                // including the Change recording the created PR last.
+                AttemptEvent::IntentsSettled
+                | AttemptEvent::AllLaunchesTerminal
+                | AttemptEvent::ChangeObserved => {
                     if !intents_settled {
                         return Err(AttemptRefusal::IntentsUnresolved);
                     }
@@ -423,7 +441,7 @@ impl Attempt {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
                     }
                     match view.prepared_candidate() {
-                        Ok(_) => AttemptState::PreparedForHuman,
+                        Ok(bound) => AttemptState::PreparedForHuman(bound),
                         // Wait for the Change to record the created PR.
                         Err(BindingError::ChangeDrafting) => {
                             return Err(AttemptRefusal::CandidateNotBound(
@@ -441,23 +459,22 @@ impl Attempt {
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::OwnerParked
                 | AttemptEvent::IncidentRaised
-                | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
-            AttemptState::PreparedForHuman => match event {
+            AttemptState::PreparedForHuman(bound) => match event {
                 AttemptEvent::ChangeObserved => {
-                    let next = match view.change.state() {
-                        // The Change proved the merged head is its candidate's
-                        // head, and binding proves that head is the candidate
-                        // the broker pushed, so the landing is ours.
-                        ChangeState::LandedMatchingCandidate { .. } => {
-                            if view.prepared_candidate().is_ok() {
-                                AttemptState::Succeeded
-                            } else {
-                                AttemptState::Parked(ParkReason::CandidateUnbound)
-                            }
+                    let change = view.change.state();
+                    let next = match change {
+                        // Judge only the candidate fixed when this Attempt was
+                        // prepared: a view whose Change names another candidate
+                        // is never credited.
+                        _ if !change.candidate().is_some_and(|c| bound.describes(c)) => {
+                            AttemptState::Parked(ParkReason::CandidateUnbound)
                         }
+                        // The Change proved the merged head is its candidate's
+                        // head, which is the bound candidate.
+                        ChangeState::LandedMatchingCandidate { .. } => AttemptState::Succeeded,
                         ChangeState::LandedModifiedExternally { .. } => {
                             AttemptState::Parked(ParkReason::LandedDifferentHead)
                         }
@@ -493,7 +510,7 @@ impl Attempt {
             },
             AttemptState::Parked(reason) => match event {
                 AttemptEvent::OwnerResumed(acknowledged) => {
-                    if acknowledged != reason {
+                    if acknowledged != *reason {
                         return Err(AttemptRefusal::ParkReasonNotAcknowledged);
                     }
                     if view.any_outcome_unknown() {

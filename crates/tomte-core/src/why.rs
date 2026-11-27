@@ -151,6 +151,8 @@ pub enum Wake {
     ForgePoll,
     /// The Attempt reacts to its already decided Change.
     ChangeDecided,
+    /// The Change records the PR the broker created.
+    ChangeRecordsPr,
     /// Every owned Launch reaches a terminal state.
     LaunchesTerminal,
     /// Every owned intent settles.
@@ -521,6 +523,7 @@ impl Attempt {
                 vec![],
             ),
             AttemptState::DrainingLaunch(target) => {
+                let target = *target;
                 let mut wake = vec![Wake::LaunchesTerminal];
                 let mut blocked: Vec<Why> = launches().collect();
                 if target == DrainTarget::Exhausted {
@@ -535,15 +538,21 @@ impl Attempt {
                     blocked,
                 )
             }
-            AttemptState::AwaitingReconciliation => (
-                "AwaitingReconciliation",
-                Reason::AttemptAwaitingReconciliation,
-                Consumer::Reconciler,
-                // Both are required; either may arrive last.
-                vec![Wake::IntentsSettled, Wake::LaunchesTerminal],
-                intents().chain(launches()).collect(),
-            ),
-            AttemptState::PreparedForHuman => match view.change.state() {
+            AttemptState::AwaitingReconciliation => {
+                // All are required; any may arrive last.
+                let mut wake = vec![Wake::IntentsSettled, Wake::LaunchesTerminal];
+                if view.change.state() == &ChangeState::Drafting {
+                    wake.push(Wake::ChangeRecordsPr);
+                }
+                (
+                    "AwaitingReconciliation",
+                    Reason::AttemptAwaitingReconciliation,
+                    Consumer::Reconciler,
+                    wake,
+                    intents().chain(launches()).collect(),
+                )
+            }
+            AttemptState::PreparedForHuman(_) => match view.change.state() {
                 // The change is decided; only this Attempt's reaction is left.
                 ChangeState::LandedMatchingCandidate { .. }
                 | ChangeState::LandedModifiedExternally { .. }
@@ -564,6 +573,7 @@ impl Attempt {
                 ),
             },
             AttemptState::Parked(reason) => {
+                let reason = *reason;
                 let mut wake = vec![Wake::Owner(OwnerAction::ResumeAttempt(reason))];
                 if reason == ParkReason::Incident {
                     wake.insert(0, Wake::Owner(OwnerAction::InvestigateIncident));
@@ -734,7 +744,7 @@ impl fmt::Display for Wake {
             ),
             Self::CommitObservation => f.write_str("the held observation is committed"),
             Self::ConclusiveObservation => {
-                f.write_str("a late conclusive observation, which still settles it")
+                f.write_str("a late conclusive observation: a match settles it, a divergence parks it for the owner")
             }
             Self::ReconcileProbe { remaining } => {
                 write!(
@@ -750,6 +760,7 @@ impl fmt::Display for Wake {
             Self::PushAndPrSettled => f.write_str("push and PR-creation intents settle"),
             Self::ForgePoll => f.write_str("forge poll sees a merge, close or head move"),
             Self::ChangeDecided => f.write_str("the attempt records the decided change"),
+            Self::ChangeRecordsPr => f.write_str("the change records the created PR"),
             Self::LaunchesTerminal => f.write_str("every owned launch is terminal"),
             Self::IntentsSettled => f.write_str("every owned intent is settled"),
             Self::Budget => f.write_str("budget exhausted"),
@@ -899,16 +910,20 @@ impl fmt::Display for Reason {
                 let why = match reason {
                     FailureReason::IsolationUnsupported => "a required isolation capability is missing; nothing was spawned",
                     FailureReason::SetupTimeout => "setup timed out",
-                    FailureReason::Stopped => "stopped by request",
+                    FailureReason::Stopped => {
+                        "stopped by request; capability revoked or never granted, and the scope is empty"
+                    }
                     FailureReason::ReapUnconfirmed => {
                         "the scope could not be confirmed empty; incident raised, no automatic successor"
                     }
                     FailureReason::ReportMissing => "the exit report never arrived",
                     FailureReason::ReportInvalid => "the exit report was invalid",
-                    FailureReason::ProgressTimeout => "stopped after missing the progress deadline",
+                    FailureReason::ProgressTimeout => {
+                        "stopped after missing the progress deadline; capability revoked and the scope reaped"
+                    }
                     FailureReason::Crash => "the daemon restarted before the spawn and the scope is gone",
                     FailureReason::NotReauthorized => {
-                        "found live after a restart, not reauthorized, and stopped"
+                        "found live after a restart and not reauthorized; capability revoked and the scope reaped"
                     }
                 };
                 write!(f, "failed: {why}")

@@ -90,6 +90,7 @@ attempt at-1 is AwaitingReconciliation
   next: reconciler
   wakes on: every owned intent is settled
   wakes on: every owned launch is terminal
+  wakes on: the change records the created PR
   blocked by:
     intent op-a-pr is OutcomeUnknown
       because: outcome unknown because the dispatch timed out; 0 of 3 inconclusive probes used; timed out is not failed
@@ -214,7 +215,7 @@ fn stop_during_dispatch_explains_the_unknown_push() {
         .unwrap()
         .attempt;
     assert_eq!(
-        attempt.state(),
+        *attempt.state(),
         AttemptState::Parked(ParkReason::OwnerParked)
     );
 
@@ -223,8 +224,10 @@ fn stop_during_dispatch_explains_the_unknown_push() {
     assert!(matches!(blockers.as_slice(), [Entity::Intent(op)] if op.as_str() == "op-push"));
     assert_eq!(why.blocked_by[0].state, "OutcomeUnknown");
     let launch_why = launches[0].why().render();
-    assert!(launch_why.contains("Failed"), "{launch_why}");
-    assert!(launch_why.contains("stop"), "{launch_why}");
+    assert!(
+        launch_why.contains("failed: stopped by request; capability revoked or never granted, and the scope is empty"),
+        "{launch_why}"
+    );
 }
 
 #[test]
