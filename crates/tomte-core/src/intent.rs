@@ -5,10 +5,18 @@
 //! claim of the outcome. No evidence type carries agent text, so an agent
 //! claim cannot satisfy any settlement guard. `TimedOut` is not `Failed`:
 //! timeouts, ambiguous errors and restarts only ever reach `OutcomeUnknown`.
+//!
+//! Reconciliation is two steps, as in the TLA model: `ObservationTaken`
+//! holds an observation (`ObserveRefForReconcile`), `ObservationCommitted`
+//! settles from it (`CommitObservedSettlement`). While an observation is
+//! held, a dispatch response cannot settle the intent, so a held divergence
+//! is never dropped. Probes carry a strictly increasing [`ProbeSeq`], so a
+//! redelivered probe is refused and never spends probe budget twice.
 
 use crate::fence::{Admission, FenceRefusal};
 use crate::ids::{
-    BranchName, Oid, OpId, PrNumber, Quiescence, Rationale, RefName, RefValue, Remote, Repo,
+    BranchName, Oid, OpId, PrNumber, ProbeSeq, Quiescence, Rationale, RefName, RefValue, Remote,
+    Repo,
 };
 
 /// Inconclusive probes allowed before an `OutcomeUnknown` intent parks for
@@ -64,6 +72,15 @@ pub enum SerialKey {
 }
 
 impl IntentTarget {
+    /// Whether a local subprocess performs the mutation, so ref observations
+    /// need its quiescence.
+    pub fn has_local_child(&self) -> bool {
+        match self {
+            Self::GitRef { .. } | Self::RemotePush { .. } => true,
+            Self::PrCreate { .. } => false,
+        }
+    }
+
     /// The ref (or PR identity) this target serializes on.
     pub fn serial_key(&self) -> SerialKey {
         match self {
@@ -109,19 +126,31 @@ pub enum Divergence {
     },
 }
 
+/// The reconcile step of a non-terminal intent (the TLA model's `observedRef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reconcile {
+    /// No observation held.
+    Idle,
+    /// An observation was taken and awaits `ObservationCommitted`.
+    Holding(Observation),
+}
+
 /// The reconcile phase of an `OutcomeUnknown` intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownPhase {
     /// The reconciler is still probing.
     Probing {
-        /// Inconclusive probes so far, below [`PROBE_CAP`].
+        /// Inconclusive probes committed so far, below [`PROBE_CAP`].
         inconclusive_probes: u8,
+        /// The held observation, if any.
+        reconcile: Reconcile,
     },
     /// Divergence recorded: automatic settlement is refused for good, and the
-    /// owner's value is never overwritten.
+    /// owner's value is never overwritten. No observation can be held.
     ParkedDivergence(Divergence),
-    /// The probe budget is spent: polling stops until the owner resolves.
-    ParkedProbeBudget,
+    /// The probe budget is spent: polling stops until the owner resolves, but
+    /// a late conclusive observation still settles.
+    ParkedProbeBudget(Reconcile),
 }
 
 /// The `OutcomeUnknown` details.
@@ -172,6 +201,16 @@ pub enum OwnerDecision {
     NotApplied,
 }
 
+/// What the owner observed. Resolving a PR creation as applied must name the
+/// PR, so the Attempt can bind it to its Change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerEvidence {
+    /// No forge object to name (ref targets, or not applied).
+    None,
+    /// The PR the owner found for a `PrCreate` intent.
+    Pr(PrNumber),
+}
+
 /// A recorded owner resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerResolution {
@@ -179,6 +218,8 @@ pub struct OwnerResolution {
     pub decision: OwnerDecision,
     /// Why the owner decided so.
     pub rationale: Rationale,
+    /// What the owner observed.
+    pub evidence: OwnerEvidence,
     /// The unknown state the owner resolved, kept as evidence.
     pub resolved: Unknown,
 }
@@ -189,7 +230,7 @@ pub enum IntentState {
     /// Journaled, not dispatched.
     Pending,
     /// Dispatched past the ordering point, awaiting an authoritative response.
-    Executing,
+    Executing(Reconcile),
     /// Outcome not known; reconcile or owner resolution required.
     OutcomeUnknown(Unknown),
     /// Terminal: the intended target state was authoritatively observed.
@@ -204,7 +245,7 @@ impl IntentState {
     /// Terminal states are immutable.
     pub fn is_terminal(&self) -> bool {
         match self {
-            Self::Pending | Self::Executing | Self::OutcomeUnknown(_) => false,
+            Self::Pending | Self::Executing(_) | Self::OutcomeUnknown(_) => false,
             Self::ObservedApplied(_) | Self::ObservedNotApplied(_) | Self::ResolvedByOwner(_) => {
                 true
             }
@@ -214,10 +255,32 @@ impl IntentState {
     /// The settled outcome, if any.
     pub fn outcome(&self) -> Option<OwnerDecision> {
         match self {
-            Self::Pending | Self::Executing | Self::OutcomeUnknown(_) => None,
+            Self::Pending | Self::Executing(_) | Self::OutcomeUnknown(_) => None,
             Self::ObservedApplied(_) => Some(OwnerDecision::Applied),
             Self::ObservedNotApplied(_) => Some(OwnerDecision::NotApplied),
             Self::ResolvedByOwner(resolution) => Some(resolution.decision),
+        }
+    }
+
+    /// The observation held for commit, if any.
+    pub fn held_observation(&self) -> Option<&Observation> {
+        match self {
+            Self::Executing(Reconcile::Holding(observation))
+            | Self::OutcomeUnknown(Unknown {
+                phase:
+                    UnknownPhase::Probing {
+                        reconcile: Reconcile::Holding(observation),
+                        ..
+                    }
+                    | UnknownPhase::ParkedProbeBudget(Reconcile::Holding(observation)),
+                ..
+            }) => Some(observation),
+            Self::Pending
+            | Self::Executing(Reconcile::Idle)
+            | Self::OutcomeUnknown(_)
+            | Self::ObservedApplied(_)
+            | Self::ObservedNotApplied(_)
+            | Self::ResolvedByOwner(_) => None,
         }
     }
 }
@@ -303,11 +366,19 @@ pub enum IntentEvent {
     TimedOut,
     /// The dispatch failed ambiguously (connection reset, HTTP 5xx, ...).
     AmbiguousError,
-    /// The daemon restarted.
+    /// The daemon restarted. Drops any held observation.
     DaemonRestarted,
-    /// A reconcile observation (`ReconciledApplied`, `ReconciledNotApplied`,
-    /// `UnexpectedDivergence` or an inconclusive probe, decided here).
-    Observed(Observation),
+    /// A reconcile probe result is held (TLA `ObserveRefForReconcile`).
+    ObservationTaken {
+        /// Strictly increasing per intent; a stale or repeated probe is refused.
+        probe: ProbeSeq,
+        /// What the probe saw.
+        observation: Observation,
+    },
+    /// The held observation is committed (TLA `CommitObservedSettlement`):
+    /// `ReconciledApplied`, `ReconciledNotApplied`, `UnexpectedDivergence` or
+    /// an inconclusive probe, decided here.
+    ObservationCommitted,
     /// `OwnerResolved`: the only manual settlement path.
     OwnerResolved {
         /// The decision.
@@ -316,6 +387,8 @@ pub enum IntentEvent {
         rationale: Rationale,
         /// The local subprocess must be quiescent.
         local_child: Quiescence,
+        /// What the owner observed; required for an applied PR creation.
+        evidence: OwnerEvidence,
     },
 }
 
@@ -342,6 +415,16 @@ pub enum IntentRefusal {
     DivergenceParked,
     /// The intent is still being probed; the owner resolves only parked intents.
     NotParkedForOwner,
+    /// An observation is held: commit it before anything else settles the intent.
+    ObservationHeld,
+    /// No observation is held to commit.
+    NoObservationHeld,
+    /// The probe sequence is not above the last one taken: a redelivery or an
+    /// out-of-order probe.
+    StaleProbe,
+    /// Resolving a PR creation as applied must name the PR; other resolutions
+    /// must not name one.
+    OwnerEvidenceMismatch,
 }
 
 /// Forge statuses that prove a request was not applied.
@@ -361,8 +444,8 @@ enum Classification {
 pub enum JournalRefusal {
     /// A new intent must start `Pending`.
     NotPending,
-    /// `expected_old` equals `expected_new`: the CAS would be a no-op and
-    /// recovery could not tell applied from not applied.
+    /// The expected old value already equals the intended value (local CAS or
+    /// remote push): recovery could not tell applied from not applied.
     NoOpTarget,
     /// The op id is already journaled.
     DuplicateOpId,
@@ -382,6 +465,7 @@ pub struct Intent {
     op_id: OpId,
     target: IntentTarget,
     supersedes: Option<OpId>,
+    last_probe: ProbeSeq,
     state: IntentState,
 }
 
@@ -393,6 +477,7 @@ impl Intent {
             op_id,
             target,
             supersedes,
+            last_probe: ProbeSeq(0),
             state: IntentState::Pending,
         }
     }
@@ -417,12 +502,49 @@ impl Intent {
         &self.state
     }
 
+    /// The last probe taken; the next must be greater.
+    pub fn last_probe(&self) -> ProbeSeq {
+        self.last_probe
+    }
+
+    /// The PR a settled-applied `PrCreate` intent created, from its evidence.
+    pub fn applied_pr(&self) -> Option<PrNumber> {
+        match &self.state {
+            IntentState::ObservedApplied(
+                AppliedBasis::PrCreatedResponse(pr) | AppliedBasis::PrDiscovered(pr),
+            ) => Some(*pr),
+            IntentState::ResolvedByOwner(OwnerResolution {
+                decision: OwnerDecision::Applied,
+                evidence: OwnerEvidence::Pr(pr),
+                ..
+            }) => Some(*pr),
+            IntentState::Pending
+            | IntentState::Executing(_)
+            | IntentState::OutcomeUnknown(_)
+            | IntentState::ObservedApplied(_)
+            | IntentState::ObservedNotApplied(_)
+            | IntentState::ResolvedByOwner(_) => None,
+        }
+    }
+
     /// Applies `event`, returning the next intent or the refusal. The
     /// transition table is `docs/spec/state-machines.md` §1.
     pub fn apply(&self, event: &IntentEvent) -> Result<Self, IntentRefusal> {
         let next = self.next_state(event)?;
+        let last_probe = match event {
+            IntentEvent::ObservationTaken { probe, .. } => *probe,
+            IntentEvent::Dispatch(_)
+            | IntentEvent::AuthoritativeSuccess(_)
+            | IntentEvent::AuthoritativeRejection(_)
+            | IntentEvent::TimedOut
+            | IntentEvent::AmbiguousError
+            | IntentEvent::DaemonRestarted
+            | IntentEvent::ObservationCommitted
+            | IntentEvent::OwnerResolved { .. } => self.last_probe,
+        };
         Ok(Self {
             state: next,
+            last_probe,
             ..self.clone()
         })
     }
@@ -430,7 +552,9 @@ impl Intent {
     fn next_state(&self, event: &IntentEvent) -> Result<IntentState, IntentRefusal> {
         match &self.state {
             IntentState::Pending => match event {
-                IntentEvent::Dispatch(Admission::Admitted) => Ok(IntentState::Executing),
+                IntentEvent::Dispatch(Admission::Admitted) => {
+                    Ok(IntentState::Executing(Reconcile::Idle))
+                }
                 IntentEvent::Dispatch(Admission::Refused(why)) => Ok(
                     IntentState::ObservedNotApplied(NotAppliedBasis::FencedBeforeDispatch(*why)),
                 ),
@@ -440,66 +564,146 @@ impl Intent {
                 | IntentEvent::AuthoritativeRejection(_)
                 | IntentEvent::TimedOut
                 | IntentEvent::AmbiguousError
-                | IntentEvent::Observed(_)
+                | IntentEvent::ObservationTaken { .. }
+                | IntentEvent::ObservationCommitted
                 | IntentEvent::OwnerResolved { .. } => Err(IntentRefusal::NotValidInState),
             },
-            IntentState::Executing => match event {
+            IntentState::Executing(reconcile) => match event {
+                // TLA `SettleOk` requires `observedRef = "none"`.
+                IntentEvent::AuthoritativeSuccess(_) | IntentEvent::AuthoritativeRejection(_)
+                    if matches!(reconcile, Reconcile::Holding(_)) =>
+                {
+                    Err(IntentRefusal::ObservationHeld)
+                }
                 IntentEvent::AuthoritativeSuccess(evidence) => self
                     .success_basis(evidence)
                     .map(IntentState::ObservedApplied),
                 IntentEvent::AuthoritativeRejection(evidence) => self
                     .rejection_basis(*evidence)
                     .map(IntentState::ObservedNotApplied),
+                // Dropping a held observation is always safe: re-observe.
                 IntentEvent::TimedOut => Ok(unknown(UnknownCause::TimedOut)),
                 IntentEvent::AmbiguousError => Ok(unknown(UnknownCause::AmbiguousError)),
                 IntentEvent::DaemonRestarted => Ok(unknown(UnknownCause::DaemonRestarted)),
-                IntentEvent::Observed(observation) => match self.classify(observation)? {
-                    // The dispatch is still answerable; an inconclusive probe
-                    // must not shadow the response that follows.
-                    Classification::Inconclusive => Ok(IntentState::Executing),
-                    decided @ (Classification::Applied(_)
-                    | Classification::NotApplied(_)
-                    | Classification::Diverged(_)) => Ok(settle(
-                        decided,
-                        Unknown {
-                            cause: UnknownCause::DivergenceObserved,
-                            phase: UnknownPhase::Probing {
+                IntentEvent::ObservationTaken { probe, observation } => {
+                    self.take(reconcile, *probe, observation)?;
+                    Ok(IntentState::Executing(Reconcile::Holding(
+                        observation.clone(),
+                    )))
+                }
+                IntentEvent::ObservationCommitted => match reconcile {
+                    Reconcile::Idle => Err(IntentRefusal::NoObservationHeld),
+                    Reconcile::Holding(observation) => match self.classify(observation)? {
+                        // The dispatch is still answerable; an inconclusive
+                        // probe must not shadow the response that follows.
+                        Classification::Inconclusive => Ok(IntentState::Executing(Reconcile::Idle)),
+                        decided @ (Classification::Applied(_)
+                        | Classification::NotApplied(_)
+                        | Classification::Diverged(_)) => Ok(settle(
+                            decided,
+                            UnknownCause::DivergenceObserved,
+                            UnknownPhase::Probing {
                                 inconclusive_probes: 0,
+                                reconcile: Reconcile::Idle,
                             },
-                        },
-                    )),
+                        )),
+                    },
                 },
                 IntentEvent::Dispatch(_) | IntentEvent::OwnerResolved { .. } => {
                     Err(IntentRefusal::NotValidInState)
                 }
             },
             IntentState::OutcomeUnknown(current) => match event {
-                IntentEvent::DaemonRestarted => Ok(self.state.clone()),
-                IntentEvent::Observed(observation) => match current.phase {
+                // TLA `DaemonCrash`: the held observation is lost.
+                IntentEvent::DaemonRestarted => Ok(IntentState::OutcomeUnknown(Unknown {
+                    cause: current.cause,
+                    phase: with_reconcile(&current.phase, Reconcile::Idle),
+                })),
+                IntentEvent::ObservationTaken { probe, observation } => match &current.phase {
                     UnknownPhase::ParkedDivergence(_) => Err(IntentRefusal::DivergenceParked),
-                    UnknownPhase::Probing { .. } | UnknownPhase::ParkedProbeBudget => {
+                    UnknownPhase::Probing { reconcile, .. }
+                    | UnknownPhase::ParkedProbeBudget(reconcile) => {
+                        self.take(reconcile, *probe, observation)?;
+                        Ok(IntentState::OutcomeUnknown(Unknown {
+                            cause: current.cause,
+                            phase: with_reconcile(
+                                &current.phase,
+                                Reconcile::Holding(observation.clone()),
+                            ),
+                        }))
+                    }
+                },
+                IntentEvent::ObservationCommitted => match &current.phase {
+                    UnknownPhase::ParkedDivergence(_) => Err(IntentRefusal::DivergenceParked),
+                    UnknownPhase::Probing {
+                        reconcile: Reconcile::Idle,
+                        ..
+                    }
+                    | UnknownPhase::ParkedProbeBudget(Reconcile::Idle) => {
+                        Err(IntentRefusal::NoObservationHeld)
+                    }
+                    UnknownPhase::Probing {
+                        reconcile: Reconcile::Holding(observation),
+                        ..
+                    }
+                    | UnknownPhase::ParkedProbeBudget(Reconcile::Holding(observation)) => {
                         let classification = self.classify(observation)?;
-                        Ok(settle(classification, current.clone()))
+                        Ok(settle(
+                            classification,
+                            current.cause,
+                            with_reconcile(&current.phase, Reconcile::Idle),
+                        ))
                     }
                 },
                 IntentEvent::OwnerResolved {
                     decision,
                     rationale,
                     local_child,
-                } => match (&current.phase, local_child) {
-                    (_, Quiescence::NotConfirmed) => Err(IntentRefusal::LocalChildNotQuiescent),
-                    (UnknownPhase::Probing { .. }, Quiescence::Confirmed) => {
-                        Err(IntentRefusal::NotParkedForOwner)
+                    evidence,
+                } => {
+                    if *local_child == Quiescence::NotConfirmed {
+                        return Err(IntentRefusal::LocalChildNotQuiescent);
                     }
-                    (
-                        UnknownPhase::ParkedDivergence(_) | UnknownPhase::ParkedProbeBudget,
-                        Quiescence::Confirmed,
-                    ) => Ok(IntentState::ResolvedByOwner(OwnerResolution {
+                    if let UnknownPhase::Probing { .. } = current.phase {
+                        return Err(IntentRefusal::NotParkedForOwner);
+                    }
+                    let evidence_ok = match (&self.target, decision, evidence) {
+                        (
+                            IntentTarget::PrCreate { .. },
+                            OwnerDecision::Applied,
+                            OwnerEvidence::Pr(_),
+                        ) => true,
+                        (
+                            IntentTarget::PrCreate { .. },
+                            OwnerDecision::Applied,
+                            OwnerEvidence::None,
+                        ) => false,
+                        (_, OwnerDecision::NotApplied, OwnerEvidence::None) => true,
+                        (
+                            IntentTarget::GitRef { .. } | IntentTarget::RemotePush { .. },
+                            OwnerDecision::Applied,
+                            OwnerEvidence::None,
+                        ) => true,
+                        (_, OwnerDecision::NotApplied, OwnerEvidence::Pr(_)) => false,
+                        (
+                            IntentTarget::GitRef { .. } | IntentTarget::RemotePush { .. },
+                            OwnerDecision::Applied,
+                            OwnerEvidence::Pr(_),
+                        ) => false,
+                    };
+                    if !evidence_ok {
+                        return Err(IntentRefusal::OwnerEvidenceMismatch);
+                    }
+                    Ok(IntentState::ResolvedByOwner(OwnerResolution {
                         decision: *decision,
                         rationale: rationale.clone(),
-                        resolved: current.clone(),
-                    })),
-                },
+                        evidence: *evidence,
+                        resolved: Unknown {
+                            cause: current.cause,
+                            phase: with_reconcile(&current.phase, Reconcile::Idle),
+                        },
+                    }))
+                }
                 // A late response after a timeout or restart is not trusted:
                 // reconcile through an observation instead.
                 IntentEvent::Dispatch(_)
@@ -512,6 +716,23 @@ impl Intent {
             | IntentState::ObservedNotApplied(_)
             | IntentState::ResolvedByOwner(_) => Err(IntentRefusal::Terminal),
         }
+    }
+
+    /// Guards for taking an observation: none held, a fresh probe, and
+    /// evidence valid for the target (quiescence included).
+    fn take(
+        &self,
+        reconcile: &Reconcile,
+        probe: ProbeSeq,
+        observation: &Observation,
+    ) -> Result<(), IntentRefusal> {
+        if let Reconcile::Holding(_) = reconcile {
+            return Err(IntentRefusal::ObservationHeld);
+        }
+        if probe <= self.last_probe {
+            return Err(IntentRefusal::StaleProbe);
+        }
+        self.classify(observation).map(|_| ())
     }
 
     fn success_basis(&self, evidence: &SuccessEvidence) -> Result<AppliedBasis, IntentRefusal> {
@@ -672,42 +893,58 @@ fn unknown(cause: UnknownCause) -> IntentState {
         cause,
         phase: UnknownPhase::Probing {
             inconclusive_probes: 0,
+            reconcile: Reconcile::Idle,
         },
     })
 }
 
-/// The next state after a decided observation, from the current unknown
-/// details (or fresh ones when observed straight from `Executing`).
-fn settle(classification: Classification, current: Unknown) -> IntentState {
+/// `phase` with its held observation replaced.
+fn with_reconcile(phase: &UnknownPhase, reconcile: Reconcile) -> UnknownPhase {
+    match phase {
+        UnknownPhase::Probing {
+            inconclusive_probes,
+            ..
+        } => UnknownPhase::Probing {
+            inconclusive_probes: *inconclusive_probes,
+            reconcile,
+        },
+        UnknownPhase::ParkedProbeBudget(_) => UnknownPhase::ParkedProbeBudget(reconcile),
+        UnknownPhase::ParkedDivergence(divergence) => {
+            UnknownPhase::ParkedDivergence(divergence.clone())
+        }
+    }
+}
+
+/// The next state after a committed observation. `phase` has no held
+/// observation.
+fn settle(classification: Classification, cause: UnknownCause, phase: UnknownPhase) -> IntentState {
     match classification {
         Classification::Applied(basis) => IntentState::ObservedApplied(basis),
         Classification::NotApplied(basis) => IntentState::ObservedNotApplied(basis),
         Classification::Diverged(divergence) => IntentState::OutcomeUnknown(Unknown {
-            cause: current.cause,
+            cause,
             phase: UnknownPhase::ParkedDivergence(divergence),
         }),
         Classification::Inconclusive => {
-            let phase = match current.phase {
+            let phase = match phase {
                 UnknownPhase::Probing {
                     inconclusive_probes,
+                    reconcile,
                 } => {
                     let used = inconclusive_probes.saturating_add(1);
                     if used >= PROBE_CAP {
-                        UnknownPhase::ParkedProbeBudget
+                        UnknownPhase::ParkedProbeBudget(reconcile)
                     } else {
                         UnknownPhase::Probing {
                             inconclusive_probes: used,
+                            reconcile,
                         }
                     }
                 }
-                parked @ (UnknownPhase::ParkedProbeBudget | UnknownPhase::ParkedDivergence(_)) => {
-                    parked
-                }
+                parked @ (UnknownPhase::ParkedProbeBudget(_)
+                | UnknownPhase::ParkedDivergence(_)) => parked,
             };
-            IntentState::OutcomeUnknown(Unknown {
-                cause: current.cause,
-                phase,
-            })
+            IntentState::OutcomeUnknown(Unknown { cause, phase })
         }
     }
 }
@@ -722,13 +959,22 @@ pub fn check_journal_admission(
     if candidate.state != IntentState::Pending {
         return Err(JournalRefusal::NotPending);
     }
-    if let IntentTarget::GitRef {
-        expected_old: RefValue::At(old),
-        expected_new,
-        ..
-    } = &candidate.target
-        && old == expected_new
-    {
+    // A target whose expected old value already equals the intended value
+    // could never be told apart from applied.
+    let no_op = match &candidate.target {
+        IntentTarget::GitRef {
+            expected_old,
+            expected_new,
+            ..
+        } => expected_old == &RefValue::At(expected_new.clone()),
+        IntentTarget::RemotePush {
+            expected_remote_old,
+            candidate,
+            ..
+        } => expected_remote_old == &RefValue::At(candidate.clone()),
+        IntentTarget::PrCreate { .. } => false,
+    };
+    if no_op {
         return Err(JournalRefusal::NoOpTarget);
     }
     if journal.iter().any(|i| i.op_id == candidate.op_id) {

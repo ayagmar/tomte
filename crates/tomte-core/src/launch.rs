@@ -15,6 +15,9 @@ use crate::ids::{AttemptId, Generation, LaunchId};
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deterministic scope probe budget for an `Unreachable` Launch.
 pub const SCOPE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
+/// Budget for an owner to reauthorize a live scope found after a restart,
+/// before it is fenced and stopped.
+pub const REAUTHORIZATION_DEADLINE: Duration = Duration::from_secs(30);
 /// Grace between SIGTERM and SIGKILL while reaping.
 pub const REAP_TERM_GRACE: Duration = Duration::from_secs(10);
 /// Time after SIGKILL before an unconfirmed reap escalates.
@@ -29,6 +32,8 @@ pub enum StopCause {
     StopRequested,
     /// The progress deadline passed.
     ProgressTimeout,
+    /// A scope found live after a restart was not reauthorized in time.
+    NotReauthorized,
 }
 
 /// How the leader process ended, carried through `Reaping`.
@@ -78,6 +83,8 @@ pub enum FailureReason {
     ProgressTimeout,
     /// The daemon restarted before the scope was spawned, and the scope is gone.
     Crash,
+    /// A scope found live after a restart was stopped without reauthorization.
+    NotReauthorized,
 }
 
 /// The `Launch` lifecycle states.
@@ -89,6 +96,9 @@ pub enum LaunchState {
     Running,
     /// Scope status unconfirmed; mutation capability denied.
     Unreachable(UnreachableOrigin),
+    /// Scope verified live after a restart, but liveness is not authorization:
+    /// capability stays denied until an explicit reauthorization.
+    AwaitingReauthorization(UnreachableOrigin),
     /// Capability revoked; waiting for the scope to be confirmed empty.
     Reaping(ExitKind),
     /// Scope gone; waiting for the owning Attempt to consume the report.
@@ -107,6 +117,7 @@ impl LaunchState {
             Self::Preparing
             | Self::Running
             | Self::Unreachable(_)
+            | Self::AwaitingReauthorization(_)
             | Self::Reaping(_)
             | Self::ExitedReportPending(_) => false,
         }
@@ -132,8 +143,15 @@ pub enum LaunchEvent {
     ProgressTimeout,
     /// The supervisor missed the heartbeat.
     HeartbeatTimedOut,
-    /// The deterministic scope was verified live and the Launch reauthorized.
+    /// The deterministic scope was verified live. Proves liveness only.
     ScopeConfirmedLive,
+    /// The owner explicitly reauthorized a live scope found after a restart.
+    /// Positive proof is required: the absence of a recorded stop is not
+    /// proof, because a stop may have been recorded only in memory
+    /// (ADR-0002 §4).
+    OwnerReauthorized,
+    /// [`REAUTHORIZATION_DEADLINE`] passed without reauthorization.
+    ReauthorizationDeadlineExpired,
     /// The deterministic scope was confirmed absent.
     ScopeConfirmedGone,
     /// The scope probe deadline passed without identifying the scope.
@@ -266,7 +284,11 @@ impl Launch {
                 | LaunchEvent::ReportConsumed
                 | LaunchEvent::ReportMissing
                 | LaunchEvent::ReportInvalid
-                | LaunchEvent::AckDeadlineExpired => return Err(LaunchRefusal::NotValidInState),
+                | LaunchEvent::AckDeadlineExpired
+                | LaunchEvent::OwnerReauthorized
+                | LaunchEvent::ReauthorizationDeadlineExpired => {
+                    return Err(LaunchRefusal::NotValidInState);
+                }
             },
             LaunchState::Running => match event {
                 LaunchEvent::ProcessExited(code) => (
@@ -297,13 +319,16 @@ impl Launch {
                 | LaunchEvent::ReportConsumed
                 | LaunchEvent::ReportMissing
                 | LaunchEvent::ReportInvalid
-                | LaunchEvent::AckDeadlineExpired => return Err(LaunchRefusal::NotValidInState),
+                | LaunchEvent::AckDeadlineExpired
+                | LaunchEvent::OwnerReauthorized
+                | LaunchEvent::ReauthorizationDeadlineExpired => {
+                    return Err(LaunchRefusal::NotValidInState);
+                }
             },
             LaunchState::Unreachable(origin) => match event {
-                LaunchEvent::ScopeConfirmedLive => (
-                    LaunchState::Running,
-                    vec![LaunchEffect::Authorize(generation)],
-                ),
+                LaunchEvent::ScopeConfirmedLive => {
+                    (LaunchState::AwaitingReauthorization(origin), vec![])
+                }
                 LaunchEvent::ScopeConfirmedGone => match origin {
                     UnreachableOrigin::RestartWhilePreparing => {
                         (LaunchState::Failed(FailureReason::Crash), vec![])
@@ -335,6 +360,46 @@ impl Launch {
                 | LaunchEvent::ReportConsumed
                 | LaunchEvent::ReportMissing
                 | LaunchEvent::ReportInvalid
+                | LaunchEvent::AckDeadlineExpired
+                | LaunchEvent::OwnerReauthorized
+                | LaunchEvent::ReauthorizationDeadlineExpired => {
+                    return Err(LaunchRefusal::NotValidInState);
+                }
+            },
+            LaunchState::AwaitingReauthorization(origin) => match event {
+                LaunchEvent::OwnerReauthorized => (
+                    LaunchState::Running,
+                    vec![LaunchEffect::Authorize(generation)],
+                ),
+                LaunchEvent::ReauthorizationDeadlineExpired => {
+                    forced(generation, StopCause::NotReauthorized)
+                }
+                LaunchEvent::StopRequested => forced(generation, StopCause::StopRequested),
+                LaunchEvent::ScopeConfirmedGone => match origin {
+                    UnreachableOrigin::RestartWhilePreparing => {
+                        (LaunchState::Failed(FailureReason::Crash), vec![])
+                    }
+                    UnreachableOrigin::RestartWhileRunning => (
+                        LaunchState::ExitedReportPending(ExitRecord::ScopeGone),
+                        vec![LaunchEffect::Revoke(generation)],
+                    ),
+                },
+                // Another restart: probe the scope again.
+                LaunchEvent::DaemonRestarted => (LaunchState::Unreachable(origin), vec![]),
+                LaunchEvent::HeartbeatTimedOut | LaunchEvent::ScopeConfirmedLive => {
+                    (self.state, vec![])
+                }
+                LaunchEvent::CapabilityProbeFailed
+                | LaunchEvent::SetupTimeout
+                | LaunchEvent::ScopeSpawned
+                | LaunchEvent::ProcessExited(_)
+                | LaunchEvent::ProgressTimeout
+                | LaunchEvent::ProbeDeadlineExpired
+                | LaunchEvent::ScopeReaped
+                | LaunchEvent::ReapDeadlineExpired
+                | LaunchEvent::ReportConsumed
+                | LaunchEvent::ReportMissing
+                | LaunchEvent::ReportInvalid
                 | LaunchEvent::AckDeadlineExpired => return Err(LaunchRefusal::NotValidInState),
             },
             LaunchState::Reaping(exit) => match event {
@@ -345,6 +410,9 @@ impl Launch {
                     ),
                     ExitKind::Forced(StopCause::StopRequested) => {
                         (LaunchState::Failed(FailureReason::Stopped), vec![])
+                    }
+                    ExitKind::Forced(StopCause::NotReauthorized) => {
+                        (LaunchState::Failed(FailureReason::NotReauthorized), vec![])
                     }
                     ExitKind::Forced(StopCause::ProgressTimeout) => {
                         (LaunchState::Failed(FailureReason::ProgressTimeout), vec![])
@@ -370,7 +438,11 @@ impl Launch {
                 | LaunchEvent::ReportConsumed
                 | LaunchEvent::ReportMissing
                 | LaunchEvent::ReportInvalid
-                | LaunchEvent::AckDeadlineExpired => return Err(LaunchRefusal::NotValidInState),
+                | LaunchEvent::AckDeadlineExpired
+                | LaunchEvent::OwnerReauthorized
+                | LaunchEvent::ReauthorizationDeadlineExpired => {
+                    return Err(LaunchRefusal::NotValidInState);
+                }
             },
             LaunchState::ExitedReportPending(_) => match event {
                 LaunchEvent::ReportConsumed => (LaunchState::Completed, vec![]),
@@ -392,7 +464,11 @@ impl Launch {
                 | LaunchEvent::ScopeConfirmedGone
                 | LaunchEvent::ProbeDeadlineExpired
                 | LaunchEvent::ScopeReaped
-                | LaunchEvent::ReapDeadlineExpired => return Err(LaunchRefusal::NotValidInState),
+                | LaunchEvent::ReapDeadlineExpired
+                | LaunchEvent::OwnerReauthorized
+                | LaunchEvent::ReauthorizationDeadlineExpired => {
+                    return Err(LaunchRefusal::NotValidInState);
+                }
             },
             LaunchState::Completed | LaunchState::Failed(_) => return Err(LaunchRefusal::Terminal),
         };

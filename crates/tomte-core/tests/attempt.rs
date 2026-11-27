@@ -1,27 +1,35 @@
-//! Attempt and Change: acceptance scenario 9, and system invariants over
-//! generated interleavings of Launch, Intent, Change and Attempt events.
+//! Attempt and Change: acceptance scenario 9, candidate binding, and system
+//! invariants over generated interleavings of Launch, Intent, Change and
+//! Attempt events.
 
 // Test helpers sit outside #[test] fns, where clippy's test allowances do not
 // reach; AGENTS.md exempts tests from the panic and indexing rules.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 mod common;
 
 use common::*;
 use proptest::prelude::*;
 use tomte_core::attempt::{
-    Attempt, AttemptEffect, AttemptEvent, AttemptRefusal, AttemptState, AttemptView, ParkReason,
+    Attempt, AttemptEffect, AttemptEvent, AttemptRefusal, AttemptState, AttemptView, BindingError,
+    CandidateIntent, DrainTarget, ParkReason,
 };
-use tomte_core::change::{Change, ChangeEvent, ChangeRefusal, ChangeState, LandingObserved};
+use tomte_core::change::{
+    CandidateEvaluated, Change, ChangeEvent, ChangeRefusal, ChangeState, LandingObserved,
+};
 use tomte_core::fence::Admission;
 use tomte_core::ids::{
-    AttemptId, Generation, LaunchId, ObservedAt, OpId, Quiescence, Rationale, RefName, Repo,
+    AttemptId, BranchName, Generation, LaunchId, ObservedAt, OpId, PrNumber, Quiescence, Rationale,
+    RefName, Repo,
 };
 use tomte_core::intent::{
-    Intent, IntentEvent, IntentState, Observation, OwnerDecision, PrLookup, SuccessEvidence,
+    AppliedBasis, Intent, IntentEvent, IntentState, IntentTarget, Observation, OwnerDecision,
+    OwnerEvidence, PrLookup, RejectionEvidence, SuccessEvidence, check_journal_admission,
 };
 use tomte_core::launch::{Launch, LaunchEvent};
 use tomte_core::why::Why;
+
+const OTHER_PR: PrNumber = PrNumber(8);
 
 fn landing(merged_head: u8) -> LandingObserved {
     LandingObserved {
@@ -34,19 +42,43 @@ fn landing(merged_head: u8) -> LandingObserved {
     }
 }
 
-fn open_change() -> Change {
+fn change_with(candidate: CandidateEvaluated) -> Change {
     Change::drafting()
-        .apply(&ChangeEvent::PrCreated(candidate()))
+        .apply(&ChangeEvent::PrCreated(candidate))
         .unwrap()
 }
 
-fn applied(target: tomte_core::intent::IntentTarget, op: &str) -> Intent {
-    let i = intent(op, target);
-    let i = i
+fn open_change() -> Change {
+    change_with(candidate())
+}
+
+fn push_for(head: u8) -> IntentTarget {
+    match push_target() {
+        IntentTarget::RemotePush {
+            remote,
+            branch,
+            expected_remote_old,
+            ..
+        } => IntentTarget::RemotePush {
+            remote,
+            branch,
+            expected_remote_old,
+            candidate: oid(head),
+        },
+        other => other,
+    }
+}
+
+fn dispatched(op: &str, target: IntentTarget) -> Intent {
+    intent(op, target)
         .apply(&IntentEvent::Dispatch(Admission::Admitted))
-        .unwrap();
+        .unwrap()
+}
+
+fn applied(target: IntentTarget, op: &str) -> Intent {
+    let i = dispatched(op, target);
     let evidence = match i.target() {
-        tomte_core::intent::IntentTarget::RemotePush { .. } => SuccessEvidence::PushExitedOk,
+        IntentTarget::RemotePush { .. } => SuccessEvidence::PushExitedOk,
         _ => SuccessEvidence::PrCreated {
             pr: PR,
             head: oid(CANDIDATE),
@@ -56,29 +88,37 @@ fn applied(target: tomte_core::intent::IntentTarget, op: &str) -> Intent {
         .unwrap()
 }
 
+fn launch() -> Launch {
+    Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(1))
+}
+
 fn finished_launch() -> Launch {
-    let mut l = Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(1));
-    for e in [
+    [
         LaunchEvent::ScopeSpawned,
         LaunchEvent::ProcessExited(0),
         LaunchEvent::ScopeReaped,
         LaunchEvent::ReportConsumed,
-    ] {
-        l = l.apply(e).unwrap().launch;
-    }
-    l
+    ]
+    .into_iter()
+    .fold(launch(), |l, e| l.apply(e).unwrap().launch)
 }
 
-fn prepared(change: &Change, launches: &[Launch], intents: &[Intent]) -> Attempt {
-    let view = AttemptView {
+fn view<'a>(launches: &'a [Launch], intents: &'a [Intent], change: &'a Change) -> AttemptView<'a> {
+    AttemptView {
         launches,
         intents,
         change,
-    };
+    }
+}
+
+fn submit(intents: &[Intent], change: &Change) -> Result<AttemptState, AttemptRefusal> {
+    let launches = [finished_launch()];
     Attempt::new(AttemptId::new("at-1"))
-        .apply(AttemptEvent::CandidateSubmitted, &view)
-        .unwrap()
-        .attempt
+        .apply(
+            AttemptEvent::CandidateSubmitted,
+            &view(&launches, intents, change),
+        )
+        .map(|s| s.attempt.state())
 }
 
 // Scenario 9a and 9b, including a head change and merge between two polls.
@@ -90,7 +130,13 @@ fn landing_credits_only_the_matching_head() {
         applied(pr_target(), "op-pr"),
     ];
     let open = open_change();
-    let attempt = prepared(&open, &launches, &intents);
+    let attempt = Attempt::new(AttemptId::new("at-1"))
+        .apply(
+            AttemptEvent::CandidateSubmitted,
+            &view(&launches, &intents, &open),
+        )
+        .unwrap()
+        .attempt;
     assert_eq!(attempt.state(), AttemptState::PreparedForHuman);
 
     for (merged, change_state, attempt_state) in [
@@ -109,13 +155,11 @@ fn landing_credits_only_the_matching_head() {
             .apply(&ChangeEvent::LandingObserved(landing(merged)))
             .unwrap();
         assert_eq!(landed.why().state, change_state);
-        let view = AttemptView {
-            launches: &launches,
-            intents: &intents,
-            change: &landed,
-        };
         let next = attempt
-            .apply(AttemptEvent::ChangeObserved, &view)
+            .apply(
+                AttemptEvent::ChangeObserved,
+                &view(&launches, &intents, &landed),
+            )
             .unwrap()
             .attempt;
         assert_eq!(next.state(), attempt_state);
@@ -125,63 +169,285 @@ fn landing_credits_only_the_matching_head() {
 #[test]
 fn landing_for_another_pr_is_refused() {
     let mut other = landing(CANDIDATE);
-    other.pr_number = tomte_core::ids::PrNumber(8);
+    other.pr_number = OTHER_PR;
     assert_eq!(
         open_change().apply(&ChangeEvent::LandingObserved(other)),
         Err(ChangeRefusal::ForeignLanding)
     );
 }
 
+// Review finding: the Attempt must not prepare a candidate its broker never
+// submitted. One candidate OID, branch, repo and PR binds push, PR and Change.
 #[test]
-fn candidate_not_submitted_until_push_and_pr_applied_and_launch_terminal() {
-    let running = Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(1))
-        .apply(LaunchEvent::ScopeSpawned)
-        .unwrap()
-        .launch;
-    let change = open_change();
-    let attempt = Attempt::new(AttemptId::new("at-1"));
-    let only_push = [applied(push_target(), "op-push")];
-    let view = AttemptView {
-        launches: &[],
-        intents: &only_push,
-        change: &change,
-    };
+fn candidate_must_bind_push_pr_and_change() {
+    let push = applied(push_target(), "op-push");
+    let pr = applied(pr_target(), "op-pr");
+    let bound = [push.clone(), pr.clone()];
     assert_eq!(
-        attempt.apply(AttemptEvent::CandidateSubmitted, &view),
-        Err(AttemptRefusal::CandidateNotApplied)
+        submit(&bound, &open_change()),
+        Ok(AttemptState::PreparedForHuman)
     );
 
+    let refused = |intents: &[Intent], change: &Change| match submit(intents, change) {
+        Err(AttemptRefusal::CandidateNotBound(e)) => e,
+        other => panic!("expected a binding refusal, got {other:?}"),
+    };
+    assert_eq!(
+        refused(&bound, &Change::drafting()),
+        BindingError::ChangeDrafting
+    );
+    assert_eq!(
+        refused(std::slice::from_ref(&push), &open_change()),
+        BindingError::Missing(CandidateIntent::Pr)
+    );
+    assert_eq!(
+        refused(
+            &[applied(push_for(OID_EXT), "op-push"), pr.clone()],
+            &open_change()
+        ),
+        BindingError::IntentsDisagree
+    );
+    let mut other_pr = candidate();
+    other_pr.pr_number = OTHER_PR;
+    assert_eq!(
+        refused(&bound, &change_with(other_pr)),
+        BindingError::ChangeDisagrees
+    );
+    let mut other_head = candidate();
+    other_head.pr_head_oid = oid(OID_EXT);
+    assert_eq!(
+        refused(&bound, &change_with(other_head)),
+        BindingError::ChangeDisagrees
+    );
+    // Two push chains, neither superseding the other.
+    let second_push = applied(push_target(), "op-push-2");
+    assert_eq!(
+        refused(&[push, second_push, pr], &open_change()),
+        BindingError::Ambiguous(CandidateIntent::Push)
+    );
+}
+
+#[test]
+fn launch_must_be_terminal_and_parking_stops_it() {
+    let running = launch().apply(LaunchEvent::ScopeSpawned).unwrap().launch;
+    let change = open_change();
     let both = [
         applied(push_target(), "op-push"),
         applied(pr_target(), "op-pr"),
     ];
     let launches = [running];
-    let view = AttemptView {
-        launches: &launches,
-        intents: &both,
-        change: &change,
-    };
+    let attempt = Attempt::new(AttemptId::new("at-1"));
+    let v = view(&launches, &both, &change);
     assert_eq!(
-        attempt.apply(AttemptEvent::CandidateSubmitted, &view),
+        attempt.apply(AttemptEvent::CandidateSubmitted, &v),
         Err(AttemptRefusal::LaunchesNotTerminal)
     );
-
-    let step = attempt.apply(AttemptEvent::OwnerParked, &view).unwrap();
+    let step = attempt.apply(AttemptEvent::OwnerParked, &v).unwrap();
     assert_eq!(
         step.effects,
         vec![AttemptEffect::StopLaunch(LaunchId::new("ln-1"))]
     );
 }
 
+fn timed_out_push() -> Intent {
+    dispatched("op-push", push_target())
+        .apply(&IntentEvent::TimedOut)
+        .unwrap()
+}
+
+fn ambiguous(launches: &[Launch], intents: &[Intent], change: &Change) -> Attempt {
+    Attempt::new(AttemptId::new("at-1"))
+        .apply(
+            AttemptEvent::IntentAmbiguous,
+            &view(launches, intents, change),
+        )
+        .unwrap()
+        .attempt
+}
+
+// Review finding: intents settling before the last Launch ends must not strand
+// the Attempt; either dependency arriving last re-evaluates the joint guard.
+#[test]
+fn reconciliation_exits_in_either_arrival_order() {
+    let running = [launch().apply(LaunchEvent::ScopeSpawned).unwrap().launch];
+    let finished = [finished_launch()];
+    let change = open_change();
+    let unknown = [timed_out_push(), applied(pr_target(), "op-pr")];
+    let attempt = ambiguous(&running, &unknown, &change);
+    let settled = [
+        observe(
+            &unknown[0],
+            Observation::Ref {
+                value: at(CANDIDATE),
+                local_child: Quiescence::Confirmed,
+            },
+        )
+        .unwrap(),
+        unknown[1].clone(),
+    ];
+
+    // Intents first, launch last.
+    assert_eq!(
+        attempt.apply(
+            AttemptEvent::IntentsSettled,
+            &view(&running, &settled, &change)
+        ),
+        Err(AttemptRefusal::LaunchesNotTerminal)
+    );
+    let a = attempt
+        .apply(
+            AttemptEvent::AllLaunchesTerminal,
+            &view(&finished, &settled, &change),
+        )
+        .unwrap();
+    assert_eq!(a.attempt.state(), AttemptState::PreparedForHuman);
+
+    // Launch first, intents last.
+    assert_eq!(
+        attempt.apply(
+            AttemptEvent::AllLaunchesTerminal,
+            &view(&finished, &unknown, &change)
+        ),
+        Err(AttemptRefusal::IntentsUnresolved)
+    );
+    let b = attempt
+        .apply(
+            AttemptEvent::IntentsSettled,
+            &view(&finished, &settled, &change),
+        )
+        .unwrap();
+    assert_eq!(b.attempt.state(), AttemptState::PreparedForHuman);
+}
+
+#[test]
+fn draining_for_exhaustion_exits_in_either_arrival_order() {
+    let running = [launch().apply(LaunchEvent::ScopeSpawned).unwrap().launch];
+    let finished = [finished_launch()];
+    let change = Change::drafting();
+    let unknown = [timed_out_push()];
+    let draining = Attempt::new(AttemptId::new("at-1"))
+        .apply(
+            AttemptEvent::BudgetExhausted,
+            &view(&running, &unknown, &change),
+        )
+        .unwrap()
+        .attempt;
+    assert_eq!(
+        draining.state(),
+        AttemptState::DrainingLaunch(DrainTarget::Exhausted)
+    );
+    assert_eq!(
+        draining.apply(
+            AttemptEvent::AllLaunchesTerminal,
+            &view(&finished, &unknown, &change)
+        ),
+        Err(AttemptRefusal::IntentsUnresolved)
+    );
+    let settled = [dispatched("op-push", push_target())
+        .apply(&IntentEvent::AuthoritativeRejection(
+            RejectionEvidence::RemotePushRejected,
+        ))
+        .unwrap()];
+    for event in [
+        AttemptEvent::AllLaunchesTerminal,
+        AttemptEvent::IntentsSettled,
+    ] {
+        let done = draining
+            .apply(event, &view(&finished, &settled, &change))
+            .unwrap();
+        assert_eq!(done.attempt.state(), AttemptState::Exhausted);
+    }
+}
+
+// The reconciliation exit to Parked: the push never settles as applied, the
+// owner resolves it as not applied, and no PR intent was ever journaled.
+#[test]
+fn reconciliation_parks_when_the_candidate_was_not_applied() {
+    let finished = [finished_launch()];
+    let change = Change::drafting();
+    let mut push = timed_out_push();
+    for _ in 0..3 {
+        push = observe(
+            &push,
+            Observation::Ref {
+                value: at(REMOTE_OLD),
+                local_child: Quiescence::Confirmed,
+            },
+        )
+        .unwrap();
+    }
+    let attempt = ambiguous(&finished, std::slice::from_ref(&push), &change);
+    let push = push
+        .apply(&IntentEvent::OwnerResolved {
+            decision: OwnerDecision::NotApplied,
+            rationale: Rationale::new("remote branch never moved").unwrap(),
+            local_child: Quiescence::Confirmed,
+            evidence: OwnerEvidence::None,
+        })
+        .unwrap();
+    let parked = attempt
+        .apply(
+            AttemptEvent::IntentsSettled,
+            &view(&finished, &[push], &change),
+        )
+        .unwrap();
+    assert_eq!(
+        parked.attempt.state(),
+        AttemptState::Parked(ParkReason::ReconciledNotApplied)
+    );
+}
+
+// A rejected push is retried by a superseding intent; the retry is the one
+// bound into the prepared candidate.
+#[test]
+fn superseding_retry_becomes_the_bound_push() {
+    let rejected = dispatched("op-push", push_target())
+        .apply(&IntentEvent::AuthoritativeRejection(
+            RejectionEvidence::RemotePushRejected,
+        ))
+        .unwrap();
+    let retry = Intent::new(
+        OpId::new("op-push-r1"),
+        push_target(),
+        Some(OpId::new("op-push")),
+    );
+    assert_eq!(
+        check_journal_admission(std::slice::from_ref(&rejected), &retry),
+        Ok(())
+    );
+    let retry = retry
+        .apply(&IntentEvent::Dispatch(Admission::Admitted))
+        .unwrap()
+        .apply(&IntentEvent::AuthoritativeSuccess(
+            SuccessEvidence::PushExitedOk,
+        ))
+        .unwrap();
+    let intents = [rejected, retry, applied(pr_target(), "op-pr")];
+    assert_eq!(
+        submit(&intents, &open_change()),
+        Ok(AttemptState::PreparedForHuman)
+    );
+}
+
 // ---- Generated interleavings ---------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Push,
+    Pr,
+}
 
 #[derive(Debug, Clone)]
 enum Action {
     Launch(LaunchEvent),
-    /// Drive the push (false) or PR (true) intent with an honest-ish event.
-    Intent(bool, u8),
-    /// Retry a settled-not-applied push with a superseding intent.
+    /// Drive the latest intent of that kind.
+    Intent(Kind, u8),
+    /// Journal the PR intent (the broker does after the push settles).
+    JournalPr,
+    /// Retry a settled push with a superseding intent.
     RetryPush,
+    /// Journal a second push chain that supersedes nothing (ambiguity).
+    RoguePush,
     Change(u8),
     Attempt(AttemptEvent),
     Restart,
@@ -194,6 +460,7 @@ fn launch_event() -> impl Strategy<Value = LaunchEvent> {
         Just(LaunchEvent::StopRequested),
         Just(LaunchEvent::ScopeReaped),
         Just(LaunchEvent::ScopeConfirmedLive),
+        Just(LaunchEvent::OwnerReauthorized),
         Just(LaunchEvent::ScopeConfirmedGone),
         Just(LaunchEvent::ProbeDeadlineExpired),
         Just(LaunchEvent::HeartbeatTimedOut),
@@ -219,6 +486,7 @@ fn attempt_event() -> impl Strategy<Value = AttemptEvent> {
             Just(ParkReason::ReconciledNotApplied),
             Just(ParkReason::LandedDifferentHead),
             Just(ParkReason::HeadMovedExternally),
+            Just(ParkReason::CandidateUnbound),
         ]
         .prop_map(AttemptEvent::OwnerResumed),
     ]
@@ -227,60 +495,89 @@ fn attempt_event() -> impl Strategy<Value = AttemptEvent> {
 fn action() -> impl Strategy<Value = Action> {
     prop_oneof![
         launch_event().prop_map(Action::Launch),
-        (any::<bool>(), 0u8..9).prop_map(|(pr, n)| Action::Intent(pr, n)),
+        (prop_oneof![Just(Kind::Push), Just(Kind::Pr)], 0u8..10)
+            .prop_map(|(k, n)| Action::Intent(k, n)),
+        Just(Action::JournalPr),
         Just(Action::RetryPush),
-        (0u8..5).prop_map(Action::Change),
+        Just(Action::RoguePush),
+        (0u8..7).prop_map(Action::Change),
         attempt_event().prop_map(Action::Attempt),
         attempt_event().prop_map(Action::Attempt),
         Just(Action::Restart),
     ]
 }
 
-fn intent_event(pr: bool, n: u8, op: &OpId) -> IntentEvent {
-    let quiet = Quiescence::Confirmed;
-    match n {
-        0 => IntentEvent::Dispatch(Admission::Admitted),
-        1 if pr => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(CANDIDATE),
-        }),
-        1 => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PushExitedOk),
-        2 => IntentEvent::TimedOut,
-        3 if pr => IntentEvent::Observed(Observation::Pr(PrLookup::NoMatch)),
-        3 => IntentEvent::Observed(Observation::Ref {
-            value: at(REMOTE_OLD),
-            local_child: quiet,
-        }),
-        4 if pr => IntentEvent::Observed(Observation::Pr(PrLookup::One {
-            pr: PR,
-            repo: Repo::new("owner/fixture"),
-            head_branch: tomte_core::ids::BranchName::new("tomte/tm-01"),
-            base_branch: tomte_core::ids::BranchName::new("main"),
-            marker: op.clone(),
-            head: oid(CANDIDATE),
-        })),
-        4 => IntentEvent::Observed(Observation::Ref {
-            value: at(CANDIDATE),
-            local_child: quiet,
-        }),
-        5 => IntentEvent::Observed(Observation::Ref {
-            value: at(OID_EXT),
-            local_child: quiet,
-        }),
-        6 => IntentEvent::OwnerResolved {
-            decision: OwnerDecision::Applied,
-            rationale: Rationale::new("verified on the forge").unwrap(),
-            local_child: quiet,
-        },
-        7 => IntentEvent::OwnerResolved {
-            decision: OwnerDecision::NotApplied,
-            rationale: Rationale::new("verified on the forge").unwrap(),
-            local_child: quiet,
-        },
-        _ => IntentEvent::AuthoritativeRejection(
-            tomte_core::intent::RejectionEvidence::RemotePushRejected,
-        ),
+fn lookup(op: &OpId, head: u8) -> PrLookup {
+    PrLookup::One {
+        pr: PR,
+        repo: Repo::new("owner/fixture"),
+        head_branch: BranchName::new("tomte/tm-01"),
+        base_branch: BranchName::new("main"),
+        marker: op.clone(),
+        head: oid(head),
     }
+}
+
+/// Applies a broker-ish event to an intent. Observations are taken and
+/// committed with the next probe number.
+fn drive_intent(i: &Intent, kind: Kind, n: u8) -> Option<Intent> {
+    let quiet = Quiescence::Confirmed;
+    let resolve = |decision, evidence| IntentEvent::OwnerResolved {
+        decision,
+        rationale: Rationale::new("verified on the forge").unwrap(),
+        local_child: quiet,
+        evidence,
+    };
+    let event = match (n, kind) {
+        (0, _) => IntentEvent::Dispatch(Admission::Admitted),
+        (1, Kind::Pr) => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
+            pr: PR,
+            head: oid(CANDIDATE),
+        }),
+        (1, Kind::Push) => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PushExitedOk),
+        (2, _) => IntentEvent::TimedOut,
+        (3, Kind::Pr) => return observe(i, Observation::Pr(PrLookup::NoMatch)).ok(),
+        (3, Kind::Push) => {
+            return observe(
+                i,
+                Observation::Ref {
+                    value: at(REMOTE_OLD),
+                    local_child: quiet,
+                },
+            )
+            .ok();
+        }
+        (4, Kind::Pr) => return observe(i, Observation::Pr(lookup(i.op_id(), CANDIDATE))).ok(),
+        (4, Kind::Push) => {
+            return observe(
+                i,
+                Observation::Ref {
+                    value: at(CANDIDATE),
+                    local_child: quiet,
+                },
+            )
+            .ok();
+        }
+        (5, Kind::Pr) => return observe(i, Observation::Pr(lookup(i.op_id(), OID_EXT))).ok(),
+        (5, Kind::Push) => {
+            return observe(
+                i,
+                Observation::Ref {
+                    value: at(OID_EXT),
+                    local_child: quiet,
+                },
+            )
+            .ok();
+        }
+        (6, Kind::Pr) => resolve(OwnerDecision::Applied, OwnerEvidence::Pr(PR)),
+        (6, Kind::Push) => resolve(OwnerDecision::Applied, OwnerEvidence::None),
+        (7, _) => resolve(OwnerDecision::NotApplied, OwnerEvidence::None),
+        (_, Kind::Pr) => IntentEvent::AuthoritativeRejection(RejectionEvidence::ForgeStatus(422)),
+        (_, Kind::Push) => {
+            IntentEvent::AuthoritativeRejection(RejectionEvidence::RemotePushRejected)
+        }
+    };
+    i.apply(&event).ok()
 }
 
 fn change_event(n: u8) -> ChangeEvent {
@@ -289,12 +586,162 @@ fn change_event(n: u8) -> ChangeEvent {
         1 => ChangeEvent::ForgeObservedHeadMoved(oid(OID_EXT)),
         2 => ChangeEvent::LandingObserved(landing(CANDIDATE)),
         3 => ChangeEvent::LandingObserved(landing(OID_EXT)),
+        4 => {
+            // A PR the broker did not create.
+            let mut other = candidate();
+            other.pr_number = OTHER_PR;
+            ChangeEvent::PrCreated(other)
+        }
+        5 => {
+            let mut other = candidate();
+            other.pr_head_oid = oid(OID_EXT);
+            ChangeEvent::PrCreated(other)
+        }
         _ => ChangeEvent::ForgeObservedClosed,
     }
 }
 
-/// Checks every node of a `why` tree: wake conditions exist exactly for
-/// non-terminal states, and children are ordered by entity.
+fn is_push(i: &Intent) -> bool {
+    matches!(i.target(), IntentTarget::RemotePush { .. })
+}
+
+/// An independent derivation of "the broker prepared exactly this candidate",
+/// from raw intent and change states. It does not call the binding code under
+/// test.
+fn independently_bound(intents: &[Intent], change: &Change) -> bool {
+    let heads = |push: bool| -> Vec<&Intent> {
+        intents
+            .iter()
+            .filter(|i| is_push(i) == push)
+            .filter(|i| !intents.iter().any(|o| o.supersedes() == Some(i.op_id())))
+            .collect()
+    };
+    let (pushes, prs) = (heads(true), heads(false));
+    let ([push], [pr]) = (pushes.as_slice(), prs.as_slice()) else {
+        return false;
+    };
+    let push_ok = matches!(push.state(), IntentState::ObservedApplied(_))
+        || matches!(push.state(), IntentState::ResolvedByOwner(r) if r.decision == OwnerDecision::Applied);
+    let pr_number = match pr.state() {
+        IntentState::ObservedApplied(
+            AppliedBasis::PrCreatedResponse(p) | AppliedBasis::PrDiscovered(p),
+        ) => Some(*p),
+        IntentState::ResolvedByOwner(r) if r.decision == OwnerDecision::Applied => match r.evidence
+        {
+            OwnerEvidence::Pr(p) => Some(p),
+            OwnerEvidence::None => None,
+        },
+        _ => None,
+    };
+    let evaluated = match change.state() {
+        ChangeState::Drafting => None,
+        ChangeState::OpenPrepared(c)
+        | ChangeState::ClosedUnmerged(c)
+        | ChangeState::StaleSuperseded { candidate: c, .. }
+        | ChangeState::LandedMatchingCandidate { candidate: c, .. }
+        | ChangeState::LandedModifiedExternally { candidate: c, .. } => Some(c),
+    };
+    // All fixtures share the pushed branch, repo and candidate OID, so the
+    // bound candidate is the fixture candidate on PR #7.
+    push_ok
+        && pr_number == Some(PR)
+        && evaluated.is_some_and(|c| c.pr_number == PR && c.pr_head_oid == oid(CANDIDATE))
+        && matches!(push.target(), IntentTarget::RemotePush { candidate, .. } if *candidate == oid(CANDIDATE))
+}
+
+use Action as A;
+use AttemptEvent as AE;
+use LaunchEvent as LE;
+
+/// Scripted openings, so the later states are reached and then perturbed.
+fn scripts() -> Vec<Vec<Action>> {
+    let finish = vec![
+        A::Launch(LE::ProcessExited(0)),
+        A::Launch(LE::ScopeReaped),
+        A::Launch(LE::ReportConsumed),
+    ];
+    let happy: Vec<Action> = [
+        vec![
+            A::Launch(LE::ScopeSpawned),
+            A::Intent(Kind::Push, 0),
+            A::Intent(Kind::Push, 1),
+            A::JournalPr,
+            A::Intent(Kind::Pr, 0),
+            A::Intent(Kind::Pr, 1),
+            A::Change(0),
+        ],
+        finish.clone(),
+        vec![
+            A::Attempt(AE::CandidateSubmitted),
+            A::Change(2),
+            A::Attempt(AE::ChangeObserved),
+        ],
+    ]
+    .concat();
+    // Push response lost; intents settle before the launch ends.
+    let reconcile_prepared: Vec<Action> = [
+        vec![
+            A::Launch(LE::ScopeSpawned),
+            A::Intent(Kind::Push, 0),
+            A::Intent(Kind::Push, 2),
+            A::Attempt(AE::IntentAmbiguous),
+            A::Intent(Kind::Push, 4),
+            A::JournalPr,
+            A::Intent(Kind::Pr, 0),
+            A::Intent(Kind::Pr, 1),
+            A::Change(0),
+            A::Attempt(AE::IntentsSettled),
+        ],
+        finish.clone(),
+        vec![
+            A::Attempt(AE::AllLaunchesTerminal),
+            A::Change(2),
+            A::Attempt(AE::ChangeObserved),
+        ],
+    ]
+    .concat();
+    // Push response lost, probes exhausted, owner says not applied.
+    let reconcile_parked: Vec<Action> = [
+        vec![
+            A::Launch(LE::ScopeSpawned),
+            A::Intent(Kind::Push, 0),
+            A::Intent(Kind::Push, 2),
+            A::Attempt(AE::IntentAmbiguous),
+            A::Intent(Kind::Push, 3),
+            A::Intent(Kind::Push, 3),
+            A::Intent(Kind::Push, 3),
+            A::Intent(Kind::Push, 7),
+        ],
+        finish.clone(),
+        vec![
+            A::Attempt(AE::IntentsSettled),
+            A::Attempt(AE::OwnerResumed(ParkReason::ReconciledNotApplied)),
+        ],
+    ]
+    .concat();
+    // Push rejected, retried, then the happy path.
+    let retry: Vec<Action> = [
+        vec![
+            A::Launch(LE::ScopeSpawned),
+            A::Intent(Kind::Push, 0),
+            A::Intent(Kind::Push, 9),
+            A::RetryPush,
+            A::Intent(Kind::Push, 0),
+            A::Intent(Kind::Push, 1),
+            A::JournalPr,
+            A::Intent(Kind::Pr, 0),
+            A::Intent(Kind::Pr, 1),
+            A::Change(0),
+        ],
+        finish,
+        vec![A::Attempt(AE::CandidateSubmitted)],
+    ]
+    .concat();
+    vec![happy, reconcile_prepared, reconcile_parked, retry]
+}
+
+/// Checks a `why` node: wake conditions exist exactly for non-terminal states,
+/// and every blocker says what wakes it.
 fn check_why(node: &Why, terminal: bool) -> Result<(), TestCaseError> {
     prop_assert_eq!(node.wake.is_empty(), terminal, "{}", node.render());
     for child in &node.blocked_by {
@@ -307,126 +754,265 @@ fn check_why(node: &Why, terminal: bool) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-const HAPPY_PATH: [Action; 11] = [
-    Action::Launch(LaunchEvent::ScopeSpawned),
-    Action::Intent(false, 0),
-    Action::Intent(false, 1),
-    Action::Intent(true, 0),
-    Action::Intent(true, 1),
-    Action::Change(0),
-    Action::Launch(LaunchEvent::ProcessExited(0)),
-    Action::Launch(LaunchEvent::ScopeReaped),
-    Action::Launch(LaunchEvent::ReportConsumed),
-    Action::Attempt(AttemptEvent::CandidateSubmitted),
-    Action::Change(2),
-];
+struct Sim {
+    launches: Vec<Launch>,
+    intents: Vec<Intent>,
+    change: Change,
+    attempt: Attempt,
+    ops: u32,
+}
+
+impl Sim {
+    fn new() -> Self {
+        Self {
+            launches: vec![launch()],
+            intents: vec![intent("op-0", push_target())],
+            change: Change::drafting(),
+            attempt: Attempt::new(AttemptId::new("at-1")),
+            ops: 0,
+        }
+    }
+
+    fn latest(&self, kind: Kind) -> Option<usize> {
+        self.intents
+            .iter()
+            .rposition(|i| is_push(i) == (kind == Kind::Push))
+    }
+
+    /// Proposes a new intent through the journal rule, as tomted would.
+    fn journal(
+        &mut self,
+        target: IntentTarget,
+        supersedes: Option<OpId>,
+    ) -> Result<(), TestCaseError> {
+        self.ops += 1;
+        let candidate = Intent::new(
+            OpId::new(format!("op-{}", self.ops)),
+            target,
+            supersedes.clone(),
+        );
+        let admitted = check_journal_admission(&self.intents, &candidate).is_ok();
+        // The rule, checked independently: no unresolved intent on that ref,
+        // and a superseded intent exists and is settled.
+        let key = candidate.target().serial_key();
+        let busy = self
+            .intents
+            .iter()
+            .any(|i| !i.state().is_terminal() && i.target().serial_key() == key);
+        let supersedes_ok = supersedes.as_ref().is_none_or(|op| {
+            self.intents.iter().any(|i| {
+                i.op_id() == op && i.state().is_terminal() && i.target().serial_key() == key
+            })
+        });
+        prop_assert_eq!(admitted, !busy && supersedes_ok);
+        if admitted {
+            self.intents.push(candidate);
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, action: Action) -> Result<(), TestCaseError> {
+        match action {
+            A::Launch(e) => {
+                if let Ok(step) = self.launches[0].apply(e) {
+                    self.launches[0] = step.launch;
+                }
+            }
+            A::Intent(kind, n) => {
+                if let Some(idx) = self.latest(kind)
+                    && let Some(next) = drive_intent(&self.intents[idx], kind, n)
+                {
+                    self.intents[idx] = next;
+                }
+            }
+            A::JournalPr => self.journal(pr_target(), None)?,
+            A::RetryPush => {
+                let prior = self
+                    .latest(Kind::Push)
+                    .map(|i| self.intents[i].op_id().clone());
+                self.journal(push_target(), prior)?;
+            }
+            A::RoguePush => self.journal(push_target(), None)?,
+            A::Change(n) => {
+                if let Ok(next) = self.change.apply(&change_event(n)) {
+                    self.change = next;
+                }
+            }
+            A::Attempt(e) => {
+                let v = view(&self.launches, &self.intents, &self.change);
+                if let Ok(step) = self.attempt.apply(e, &v) {
+                    prop_assert!(!self.attempt.state().is_terminal());
+                    // Entering a prepared or succeeded state needs the bound
+                    // candidate at that step; later journal entries do not
+                    // retract a decision already made.
+                    let bound = independently_bound(&self.intents, &self.change);
+                    match step.attempt.state() {
+                        AttemptState::PreparedForHuman => {
+                            prop_assert!(bound, "prepared an unbound candidate")
+                        }
+                        AttemptState::Succeeded => {
+                            let landed = matches!(self.change.state(),
+                                ChangeState::LandedMatchingCandidate { landing, .. } if landing.merged_pr_head_oid == oid(CANDIDATE));
+                            prop_assert!(landed, "succeeded without the bound head landing");
+                            prop_assert!(bound, "succeeded on an unbound candidate");
+                        }
+                        AttemptState::Active
+                        | AttemptState::DrainingLaunch(_)
+                        | AttemptState::AwaitingReconciliation
+                        | AttemptState::Parked(_) => {}
+                        AttemptState::Exhausted => prop_assert!(
+                            self.intents.iter().all(|i| i.state().is_terminal()),
+                            "exhausted with an unsettled intent"
+                        ),
+                    }
+                    self.attempt = step.attempt;
+                }
+            }
+            A::Restart => {
+                if let Ok(step) = self.launches[0].apply(LE::DaemonRestarted) {
+                    self.launches[0] = step.launch;
+                }
+                for i in &mut self.intents {
+                    if let Ok(next) = i.apply(&IntentEvent::DaemonRestarted) {
+                        *i = next;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), TestCaseError> {
+        let launches_terminal = self.launches.iter().all(|l| l.state().is_terminal());
+        let intents_terminal = self.intents.iter().all(|i| i.state().is_terminal());
+        match self.attempt.state() {
+            AttemptState::Succeeded
+            | AttemptState::Parked(_)
+            | AttemptState::PreparedForHuman
+            | AttemptState::Exhausted => {
+                prop_assert!(launches_terminal);
+            }
+
+            AttemptState::Active
+            | AttemptState::DrainingLaunch(_)
+            | AttemptState::AwaitingReconciliation => {}
+        }
+        // Landings are classified only by head OID.
+        match self.change.state() {
+            ChangeState::LandedMatchingCandidate { candidate, landing } => {
+                prop_assert_eq!(&landing.merged_pr_head_oid, &candidate.pr_head_oid);
+            }
+            ChangeState::LandedModifiedExternally { candidate, landing } => {
+                prop_assert_ne!(&landing.merged_pr_head_oid, &candidate.pr_head_oid);
+            }
+            ChangeState::Drafting
+            | ChangeState::OpenPrepared(_)
+            | ChangeState::StaleSuperseded { .. }
+            | ChangeState::ClosedUnmerged(_) => {}
+        }
+        // Once both dependencies hold, reconciliation always has an exit.
+        if self.attempt.state() == AttemptState::AwaitingReconciliation
+            && launches_terminal
+            && intents_terminal
+        {
+            let v = view(&self.launches, &self.intents, &self.change);
+            for event in [AE::IntentsSettled, AE::AllLaunchesTerminal] {
+                let exit = self.attempt.apply(event, &v);
+                let ok = match &exit {
+                    Ok(_) => true,
+                    Err(AttemptRefusal::CandidateNotBound(BindingError::ChangeDrafting)) => {
+                        self.change.state() == &ChangeState::Drafting
+                    }
+                    Err(_) => false,
+                };
+                prop_assert!(ok, "reconciliation stranded: {:?}", exit);
+            }
+        }
+
+        let v = view(&self.launches, &self.intents, &self.change);
+        let why = self.attempt.why(&v);
+        prop_assert_eq!(&why, &self.attempt.why(&v), "why must be deterministic");
+        check_why(&why, self.attempt.state().is_terminal())?;
+        for i in &self.intents {
+            check_why(&i.why(), i.state().is_terminal())?;
+        }
+        check_why(
+            &self.launches[0].why(),
+            self.launches[0].state().is_terminal(),
+        )?;
+        check_why(&self.change.why(), self.change.state().is_terminal())?;
+        Ok(())
+    }
+}
 
 proptest! {
     #![proptest_config(config())]
 
     #[test]
     fn attempt_never_outruns_its_launches_intents_or_change(
-        prefix in 0..=HAPPY_PATH.len(),
+        script in 0usize..4,
+        prefix in 0usize..=24,
         random in proptest::collection::vec(action(), 0..60),
     ) {
-        // A random-length prefix of the happy path, so later states such as
-        // PreparedForHuman are reached and then perturbed.
-        let actions = HAPPY_PATH[..prefix].iter().cloned().chain(random);
-        let mut launches = vec![Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(1))];
-        let mut intents = vec![intent("op-push", push_target()), intent("op-pr", pr_target())];
-        let mut change = Change::drafting();
-        let mut attempt = Attempt::new(AttemptId::new("at-1"));
-        let mut retries = 0u32;
-
-        for action in actions {
-            match action {
-                Action::Launch(e) => {
-                    if let Ok(step) = launches[0].apply(e) { launches[0] = step.launch; }
-                }
-                Action::Intent(pr, n) => {
-                    // Drive the latest intent of that kind.
-                    let idx = intents
-                        .iter()
-                        .rposition(|i| matches!(i.target(), tomte_core::intent::IntentTarget::PrCreate { .. }) == pr)
-                        .unwrap();
-                    let event = intent_event(pr, n, intents[idx].op_id());
-                    if let Ok(next) = intents[idx].apply(&event) { intents[idx] = next; }
-                }
-                Action::RetryPush => {
-                    let last = intents.iter().rposition(|i| matches!(i.target(), tomte_core::intent::IntentTarget::RemotePush { .. })).unwrap();
-                    let not_applied = intents[last].state().outcome() == Some(OwnerDecision::NotApplied);
-                    if attempt.state() == AttemptState::Active && not_applied {
-                        retries += 1;
-                        let retry = Intent::new(OpId::new(format!("op-push-r{retries}")), push_target(), Some(intents[last].op_id().clone()));
-                        if tomte_core::intent::check_journal_admission(&intents, &retry).is_ok() {
-                            intents.push(retry);
-                        }
-                    }
-                }
-                Action::Change(n) => {
-                    if let Ok(next) = change.apply(&change_event(n)) { change = next; }
-                }
-                Action::Attempt(e) => {
-                    let view = AttemptView { launches: &launches, intents: &intents, change: &change };
-                    if let Ok(step) = attempt.apply(e, &view) {
-                        prop_assert!(!attempt.state().is_terminal());
-                        attempt = step.attempt;
-                    }
-                }
-                Action::Restart => {
-                    if let Ok(step) = launches[0].apply(LaunchEvent::DaemonRestarted) { launches[0] = step.launch; }
-                    for i in &mut intents {
-                        if let Ok(next) = i.apply(&IntentEvent::DaemonRestarted) { *i = next; }
-                    }
-                }
-            }
-
-            let view = AttemptView { launches: &launches, intents: &intents, change: &change };
-            let launches_terminal = launches.iter().all(|l| l.state().is_terminal());
-            match attempt.state() {
-                AttemptState::Succeeded => {
-                    prop_assert!(launches_terminal);
-                    let landed = matches!(change.state(), ChangeState::LandedMatchingCandidate { .. });
-                    prop_assert!(landed, "succeeded without a matching landing");
-                }
-                AttemptState::Exhausted => {
-                    prop_assert!(launches_terminal);
-                    prop_assert!(intents.iter().all(|i| i.state().is_terminal()));
-                }
-                AttemptState::Parked(_) => prop_assert!(launches_terminal),
-                AttemptState::PreparedForHuman => {
-                    prop_assert!(launches_terminal);
-                    prop_assert!(view.candidate_applied());
-                }
-                AttemptState::Active | AttemptState::DrainingLaunch(_) | AttemptState::AwaitingReconciliation => {}
-            }
-            // Landings are classified only by head OID.
-            match change.state() {
-                ChangeState::LandedMatchingCandidate { candidate, landing } => {
-                    prop_assert_eq!(&landing.merged_pr_head_oid, &candidate.pr_head_oid);
-                }
-                ChangeState::LandedModifiedExternally { candidate, landing } => {
-                    prop_assert_ne!(&landing.merged_pr_head_oid, &candidate.pr_head_oid);
-                }
-                ChangeState::Drafting | ChangeState::OpenPrepared(_) | ChangeState::StaleSuperseded { .. } | ChangeState::ClosedUnmerged(_) => {}
-            }
-            if let Some(c) = change.state().candidate() {
-                prop_assert_eq!(c, &candidate());
-            }
-
-            let why = attempt.why(&view);
-            prop_assert_eq!(&why, &attempt.why(&view), "why must be deterministic");
-            check_why(&why, attempt.state().is_terminal())?;
-            for i in &intents {
-                check_why(&i.why(), i.state().is_terminal())?;
-            }
-            check_why(&launches[0].why(), launches[0].state().is_terminal())?;
-            check_why(&change.why(), change.state().is_terminal())?;
-            if intents.iter().any(|i| matches!(i.state(), IntentState::OutcomeUnknown(_)))
-                && attempt.state() == AttemptState::AwaitingReconciliation
-            {
-                prop_assert!(!why.blocked_by.is_empty());
-            }
+        let opening = &scripts()[script];
+        let cut = prefix.min(opening.len());
+        let mut sim = Sim::new();
+        for action in opening[..cut].iter().cloned().chain(random) {
+            sim.act(action)?;
+            sim.check()?;
         }
     }
+}
+
+// Each scripted opening, run to the end, reaches its intended state, so the
+// property above starts from every reconciliation exit and the retry path.
+#[test]
+fn scripted_openings_reach_their_targets() {
+    let expected = [
+        AttemptState::Succeeded,
+        AttemptState::Succeeded,
+        AttemptState::Active,
+        AttemptState::PreparedForHuman,
+    ];
+    for (script, want) in scripts().into_iter().zip(expected) {
+        let mut sim = Sim::new();
+        for action in script {
+            sim.act(action).unwrap();
+            sim.check().unwrap();
+        }
+        assert_eq!(sim.attempt.state(), want);
+    }
+}
+
+// Reconciliation that settles every intent as applied, but for a PR the Change
+// does not track, parks rather than preparing an unbound candidate.
+#[test]
+fn reconciliation_parks_an_unbound_candidate() {
+    let finished = [finished_launch()];
+    let mut other_pr = candidate();
+    other_pr.pr_number = OTHER_PR;
+    let change = change_with(other_pr);
+    let unknown = [timed_out_push(), applied(pr_target(), "op-pr")];
+    let attempt = ambiguous(&finished, &unknown, &change);
+    let settled = [
+        observe(
+            &unknown[0],
+            Observation::Ref {
+                value: at(CANDIDATE),
+                local_child: Quiescence::Confirmed,
+            },
+        )
+        .unwrap(),
+        unknown[1].clone(),
+    ];
+    let parked = attempt
+        .apply(
+            AttemptEvent::IntentsSettled,
+            &view(&finished, &settled, &change),
+        )
+        .unwrap();
+    assert_eq!(
+        parked.attempt.state(),
+        AttemptState::Parked(ParkReason::CandidateUnbound)
+    );
 }

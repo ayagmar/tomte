@@ -16,12 +16,12 @@ use crate::fence::FenceRefusal;
 use crate::ids::{AttemptId, Generation, LaunchId, Oid, OpId, PrNumber};
 use crate::intent::{
     AppliedBasis, Divergence, Intent, IntentState, NotAppliedBasis, OwnerDecision, PROBE_CAP,
-    UnknownCause, UnknownPhase,
+    Reconcile, UnknownCause, UnknownPhase,
 };
 use crate::launch::{
     ExitKind, ExitRecord, FailureReason, Launch, LaunchState, REAP_KILL_ESCALATION,
-    REAP_TERM_GRACE, REPORT_ACK_DEADLINE, SCOPE_PROBE_DEADLINE, SETUP_TIMEOUT, StopCause,
-    UnreachableOrigin,
+    REAP_TERM_GRACE, REAUTHORIZATION_DEADLINE, REPORT_ACK_DEADLINE, SCOPE_PROBE_DEADLINE,
+    SETUP_TIMEOUT, StopCause, UnreachableOrigin,
 };
 
 /// The entity a node explains.
@@ -75,6 +75,8 @@ pub enum DeadlineKind {
     Progress,
     /// The deterministic scope probe of an unreachable Launch.
     ScopeProbe,
+    /// Owner reauthorization of a live scope found after a restart.
+    Reauthorization,
     /// SIGTERM grace, then the SIGKILL escalation.
     Reap,
     /// The exit report acknowledgement.
@@ -88,6 +90,7 @@ impl DeadlineKind {
             Self::Setup => Some(SETUP_TIMEOUT),
             Self::Progress => None,
             Self::ScopeProbe => Some(SCOPE_PROBE_DEADLINE),
+            Self::Reauthorization => Some(REAUTHORIZATION_DEADLINE),
             Self::Reap => REAP_TERM_GRACE.checked_add(REAP_KILL_ESCALATION),
             Self::ReportAck => Some(REPORT_ACK_DEADLINE),
         }
@@ -109,6 +112,8 @@ pub enum OwnerAction {
     Stop,
     /// The owner parks the Attempt.
     Park,
+    /// `OwnerReauthorized` on this Launch, after verifying it should run.
+    Reauthorize(LaunchId),
 }
 
 /// Something that moves an entity out of its current state.
@@ -118,6 +123,13 @@ pub enum Wake {
     DispatchGate,
     /// An authoritative response to the dispatch (or its timeout).
     AuthoritativeResponse,
+    /// The mutation subprocess is confirmed exited; until then ref
+    /// observations are refused.
+    LocalChildExited,
+    /// The held observation is committed.
+    CommitObservation,
+    /// A late conclusive observation (applied, not applied or divergence).
+    ConclusiveObservation,
     /// The next reconcile probe; this many inconclusive probes remain.
     ReconcileProbe {
         /// Probes left before the intent parks for the owner.
@@ -159,6 +171,8 @@ pub enum Reason {
     AwaitingDispatch,
     /// Intent dispatched, response outstanding.
     AwaitingResponse,
+    /// A reconcile observation is held for commit.
+    ObservationHeld,
     /// Outcome unknown; reconcile probing.
     OutcomeUnknown {
         /// What made it unknown.
@@ -182,6 +196,8 @@ pub enum Reason {
     LaunchRunning(Generation),
     /// Launch scope status unconfirmed.
     LaunchUnreachable(UnreachableOrigin),
+    /// Launch scope live after a restart, not reauthorized.
+    LaunchAwaitingReauthorization(UnreachableOrigin),
     /// Launch scope being reaped.
     LaunchReaping(ExitKind),
     /// Launch exit report not yet consumed.
@@ -256,7 +272,13 @@ impl Intent {
                 Consumer::OutboxExecutor,
                 vec![Wake::DispatchGate],
             ),
-            IntentState::Executing => (
+            IntentState::Executing(Reconcile::Holding(_)) => (
+                "Executing",
+                Reason::ObservationHeld,
+                Consumer::AuthoritativeReconciler,
+                vec![Wake::CommitObservation],
+            ),
+            IntentState::Executing(Reconcile::Idle) => (
                 "Executing",
                 Reason::AwaitingResponse,
                 Consumer::OutboxExecutor,
@@ -264,29 +286,51 @@ impl Intent {
             ),
             IntentState::OutcomeUnknown(unknown) => match &unknown.phase {
                 UnknownPhase::Probing {
-                    inconclusive_probes,
-                } => (
+                    reconcile: Reconcile::Holding(_),
+                    ..
+                }
+                | UnknownPhase::ParkedProbeBudget(Reconcile::Holding(_)) => (
                     "OutcomeUnknown",
-                    Reason::OutcomeUnknown {
-                        cause: unknown.cause,
-                        probes_used: *inconclusive_probes,
-                    },
+                    Reason::ObservationHeld,
                     Consumer::AuthoritativeReconciler,
-                    vec![Wake::ReconcileProbe {
-                        remaining: PROBE_CAP.saturating_sub(*inconclusive_probes),
-                    }],
+                    vec![Wake::CommitObservation],
                 ),
+                UnknownPhase::Probing {
+                    inconclusive_probes,
+                    reconcile: Reconcile::Idle,
+                } => {
+                    let remaining = PROBE_CAP.saturating_sub(*inconclusive_probes);
+                    // A ref observation counts only once the mutation
+                    // subprocess has exited (scenario 2).
+                    let wake = if self.target().has_local_child() {
+                        vec![Wake::LocalChildExited, Wake::ReconcileProbe { remaining }]
+                    } else {
+                        vec![Wake::ReconcileProbe { remaining }]
+                    };
+                    (
+                        "OutcomeUnknown",
+                        Reason::OutcomeUnknown {
+                            cause: unknown.cause,
+                            probes_used: *inconclusive_probes,
+                        },
+                        Consumer::AuthoritativeReconciler,
+                        wake,
+                    )
+                }
                 UnknownPhase::ParkedDivergence(divergence) => (
                     "OutcomeUnknown",
                     Reason::UnexpectedDivergence(divergence.clone()),
                     Consumer::Owner,
                     vec![Wake::Owner(OwnerAction::ResolveIntent(op.clone()))],
                 ),
-                UnknownPhase::ParkedProbeBudget => (
+                UnknownPhase::ParkedProbeBudget(Reconcile::Idle) => (
                     "OutcomeUnknown",
                     Reason::ProbeBudgetExhausted(unknown.cause),
                     Consumer::Owner,
-                    vec![Wake::Owner(OwnerAction::ResolveIntent(op.clone()))],
+                    vec![
+                        Wake::Owner(OwnerAction::ResolveIntent(op.clone())),
+                        Wake::ConclusiveObservation,
+                    ],
                 ),
             },
             IntentState::ObservedApplied(basis) => (
@@ -339,6 +383,16 @@ impl Launch {
                 vec![
                     Wake::ScopeProbe,
                     Wake::Deadline(DeadlineKind::ScopeProbe),
+                    Wake::Owner(OwnerAction::Stop),
+                ],
+            ),
+            LaunchState::AwaitingReauthorization(origin) => (
+                "AwaitingReauthorization",
+                Reason::LaunchAwaitingReauthorization(origin),
+                Consumer::Owner,
+                vec![
+                    Wake::Owner(OwnerAction::Reauthorize(self.id().clone())),
+                    Wake::Deadline(DeadlineKind::Reauthorization),
                     Wake::Owner(OwnerAction::Stop),
                 ],
             ),
@@ -485,7 +539,8 @@ impl Attempt {
                 "AwaitingReconciliation",
                 Reason::AttemptAwaitingReconciliation,
                 Consumer::Reconciler,
-                vec![Wake::IntentsSettled],
+                // Both are required; either may arrive last.
+                vec![Wake::IntentsSettled, Wake::LaunchesTerminal],
                 intents().chain(launches()).collect(),
             ),
             AttemptState::PreparedForHuman => match view.change.state() {
@@ -629,7 +684,10 @@ impl fmt::Display for DeadlineKind {
         let name = match self {
             Self::Setup => "setup deadline",
             Self::Progress => "progress deadline",
-            Self::ScopeProbe => "scope probe deadline, then park for owner",
+            Self::ScopeProbe => {
+                "scope probe deadline, then Failed(ReapUnconfirmed) with an incident for the owner"
+            }
+            Self::Reauthorization => "reauthorization deadline, then fence and stop the scope",
             Self::Reap => "reap deadline (SIGTERM, grace, SIGKILL), then incident",
             Self::ReportAck => "report acknowledgement deadline",
         };
@@ -656,6 +714,10 @@ impl fmt::Display for OwnerAction {
             Self::LandOrClosePr(pr) => write!(f, "owner lands or closes PR {pr}"),
             Self::Stop => f.write_str("owner stops it"),
             Self::Park => f.write_str("owner parks it"),
+            Self::Reauthorize(id) => write!(
+                f,
+                "owner reauthorizes launch {id}; a live scope alone is not authorization"
+            ),
         }
     }
 }
@@ -666,6 +728,13 @@ impl fmt::Display for Wake {
             Self::DispatchGate => f.write_str("dispatch gate (refused if the launch is fenced)"),
             Self::AuthoritativeResponse => {
                 f.write_str("authoritative response; a timeout makes the outcome unknown")
+            }
+            Self::LocalChildExited => f.write_str(
+                "the local mutation subprocess exits; ref observations are refused until then",
+            ),
+            Self::CommitObservation => f.write_str("the held observation is committed"),
+            Self::ConclusiveObservation => {
+                f.write_str("a late conclusive observation, which still settles it")
             }
             Self::ReconcileProbe { remaining } => {
                 write!(
@@ -700,6 +769,9 @@ impl fmt::Display for ParkReason {
             Self::PrClosedUnmerged => "the PR was closed without merge",
             Self::HeadMovedExternally => "the PR head moved away from the evaluated candidate",
             Self::OwnerRequestedRework => "the owner requested rework",
+            Self::CandidateUnbound => {
+                "push, PR and change do not name one candidate; nothing is credited"
+            }
         })
     }
 }
@@ -729,6 +801,9 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AwaitingDispatch => f.write_str("journaled, not dispatched yet"),
+            Self::ObservationHeld => f.write_str(
+                "an observation is held; nothing else settles it until the observation is committed",
+            ),
             Self::AwaitingResponse => f.write_str("dispatched, waiting for an authoritative response"),
             Self::OutcomeUnknown { cause, probes_used } => write!(
                 f,
@@ -791,6 +866,16 @@ impl fmt::Display for Reason {
                     "scope status unconfirmed because {why}; capability denied; a heartbeat timeout alone never declares it dead"
                 )
             }
+            Self::LaunchAwaitingReauthorization(origin) => {
+                let why = match origin {
+                    UnreachableOrigin::RestartWhilePreparing => "after a restart before the spawn was confirmed",
+                    UnreachableOrigin::RestartWhileRunning => "after a restart",
+                };
+                write!(
+                    f,
+                    "scope verified live {why}, but liveness is not authorization: capability stays denied"
+                )
+            }
             Self::LaunchReaping(ExitKind::Normal(code)) => write!(
                 f,
                 "leader exited with code {code}; capability revoked, reaping descendants"
@@ -799,6 +884,7 @@ impl fmt::Display for Reason {
                 let why = match cause {
                     StopCause::StopRequested => "a stop was requested",
                     StopCause::ProgressTimeout => "the progress deadline passed",
+                    StopCause::NotReauthorized => "it was found live after a restart and not reauthorized",
                 };
                 write!(f, "stopping because {why}; capability revoked before signaling the scope")
             }
@@ -821,6 +907,9 @@ impl fmt::Display for Reason {
                     FailureReason::ReportInvalid => "the exit report was invalid",
                     FailureReason::ProgressTimeout => "stopped after missing the progress deadline",
                     FailureReason::Crash => "the daemon restarted before the spawn and the scope is gone",
+                    FailureReason::NotReauthorized => {
+                        "found live after a restart, not reauthorized, and stopped"
+                    }
                 };
                 write!(f, "failed: {why}")
             }

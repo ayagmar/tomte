@@ -60,25 +60,36 @@ string_id!(
     Repo
 );
 
-/// A Git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+/// A Git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits, never
+/// all zeros. Git reads the all-zero id as "delete the ref"; Tomte deletes
+/// only through a `Tombstone` operation (ADR-0001 §2), so ref absence is
+/// [`RefValue::Absent`] and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Oid(String);
 
-/// The text passed to [`Oid::parse`] is not a lowercase hex object id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidOid;
+/// The text passed to [`Oid::parse`] is not a usable object id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidOid {
+    /// Not 40 or 64 lowercase hex digits.
+    Malformed,
+    /// The all-zero deletion sentinel.
+    ZeroSentinel,
+}
 
 impl Oid {
-    /// Parses a lowercase hex object id of SHA-1 or SHA-256 length.
+    /// Parses a lowercase hex object id of SHA-1 or SHA-256 length, refusing
+    /// the all-zero sentinel.
     pub fn parse(hex: &str) -> Result<Self, InvalidOid> {
         let length_ok = hex.len() == 40 || hex.len() == 64;
         let digits_ok = hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if length_ok && digits_ok {
-            Ok(Self(hex.to_owned()))
+        if !(length_ok && digits_ok) {
+            Err(InvalidOid::Malformed)
+        } else if hex.bytes().all(|b| b == b'0') {
+            Err(InvalidOid::ZeroSentinel)
         } else {
-            Err(InvalidOid)
+            Ok(Self(hex.to_owned()))
         }
     }
 
@@ -121,6 +132,11 @@ impl fmt::Display for Generation {
         write!(f, "g{}", self.0)
     }
 }
+
+/// A reconcile probe's sequence number, strictly increasing per intent and
+/// assigned by `tomted`. The first probe is `ProbeSeq(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProbeSeq(pub u64);
 
 /// A forge pull request number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

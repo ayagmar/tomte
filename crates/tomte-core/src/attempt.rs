@@ -6,9 +6,14 @@
 //! Attempt never enters `Succeeded`, `Exhausted` or `Parked` while an owned
 //! Launch is non-terminal, and never enters `Exhausted` with an unresolved
 //! intent.
+//!
+//! An Attempt prepares exactly one candidate. [`AttemptView::prepared_candidate`]
+//! binds it across the current push intent, the current PR intent, the
+//! Change and (at landing) the merged head: one candidate OID, one branch, one
+//! repository and one PR. Anything else is refused or parks the Attempt.
 
 use crate::change::{Change, ChangeState};
-use crate::ids::{AttemptId, LaunchId};
+use crate::ids::{AttemptId, BranchName, LaunchId, Oid, PrNumber, Repo};
 use crate::intent::{Intent, IntentState, IntentTarget, OwnerDecision};
 use crate::launch::Launch;
 
@@ -29,6 +34,8 @@ pub enum ParkReason {
     HeadMovedExternally,
     /// The owner asked for rework (automated rework is S2+).
     OwnerRequestedRework,
+    /// Push, PR and Change do not name one candidate.
+    CandidateUnbound,
 }
 
 /// Where a draining Attempt goes once its Launches are terminal.
@@ -120,8 +127,8 @@ pub enum AttemptRefusal {
     IntentsUnresolved,
     /// No owned intent is `OutcomeUnknown`.
     NoAmbiguousIntent,
-    /// The current push and PR intents are not both applied.
-    CandidateNotApplied,
+    /// No single prepared candidate binds push, PR and Change.
+    CandidateNotBound(BindingError),
     /// The Change is not in a state this event reacts to.
     ChangeNotDecided,
     /// The acknowledged reason is not the current park reason.
@@ -139,11 +146,64 @@ pub struct AttemptView<'a> {
     pub change: &'a Change,
 }
 
-/// Which kind of candidate intent to look up.
+/// Which kind of candidate intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidateIntent {
+pub enum CandidateIntent {
+    /// The remote branch push.
     Push,
+    /// The PR creation.
     Pr,
+}
+
+/// The one candidate an Attempt prepared, bound across push intent, PR
+/// intent and Change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCandidate {
+    /// The exact object pushed, set as PR head, and evaluated.
+    pub candidate: Oid,
+    /// The pushed branch, which is the PR head branch.
+    pub branch: BranchName,
+    /// The forge repository.
+    pub repo: Repo,
+    /// The PR the PR intent created and the Change tracks.
+    pub pr: PrNumber,
+}
+
+/// Why no single prepared candidate exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingError {
+    /// No intent of this kind is owned.
+    Missing(CandidateIntent),
+    /// Several owned intents of this kind are not superseded.
+    Ambiguous(CandidateIntent),
+    /// The current intent of this kind is not settled.
+    Unsettled(CandidateIntent),
+    /// The current intent of this kind settled as not applied.
+    NotApplied(CandidateIntent),
+    /// The applied PR intent names no PR.
+    PrUnknown,
+    /// Push and PR name different candidate objects or branches.
+    IntentsDisagree,
+    /// The Change has no PR yet.
+    ChangeDrafting,
+    /// The Change's candidate is not the pushed object, or not the created PR.
+    ChangeDisagrees,
+}
+
+impl BindingError {
+    /// The candidate was simply not (fully) applied, as opposed to
+    /// inconsistent evidence.
+    fn is_not_applied(self) -> bool {
+        match self {
+            Self::Missing(_) | Self::NotApplied(_) => true,
+            Self::Ambiguous(_)
+            | Self::Unsettled(_)
+            | Self::PrUnknown
+            | Self::IntentsDisagree
+            | Self::ChangeDrafting
+            | Self::ChangeDisagrees => false,
+        }
+    }
 }
 
 impl AttemptView<'_> {
@@ -175,31 +235,72 @@ impl AttemptView<'_> {
             .any(|i| matches!(i.state(), IntentState::OutcomeUnknown(_)))
     }
 
-    /// The latest intent of a kind: the one no other owned intent supersedes.
-    fn current(&self, kind: CandidateIntent) -> Option<&Intent> {
-        self.intents
-            .iter()
-            .filter(|i| match i.target() {
+    /// The current intent of a kind: the one no other owned intent
+    /// supersedes. Exactly one must exist.
+    fn current(&self, kind: CandidateIntent) -> Result<&Intent, BindingError> {
+        let mut current = self.intents.iter().filter(|i| {
+            let of_kind = match i.target() {
                 IntentTarget::RemotePush { .. } => kind == CandidateIntent::Push,
                 IntentTarget::PrCreate { .. } => kind == CandidateIntent::Pr,
                 IntentTarget::GitRef { .. } => false,
-            })
-            .find(|i| {
-                !self
+            };
+            of_kind
+                && !self
                     .intents
                     .iter()
                     .any(|other| other.supersedes() == Some(i.op_id()))
-            })
+        });
+        let first = current.next().ok_or(BindingError::Missing(kind))?;
+        if current.next().is_some() {
+            return Err(BindingError::Ambiguous(kind));
+        }
+        match first.state().outcome() {
+            Some(OwnerDecision::Applied) => Ok(first),
+            Some(OwnerDecision::NotApplied) => Err(BindingError::NotApplied(kind)),
+            None => Err(BindingError::Unsettled(kind)),
+        }
     }
 
-    /// Both the current push and the current PR intent settled as applied.
-    pub fn candidate_applied(&self) -> bool {
-        [CandidateIntent::Push, CandidateIntent::Pr]
-            .iter()
-            .all(|kind| {
-                self.current(*kind)
-                    .is_some_and(|i| i.state().outcome() == Some(OwnerDecision::Applied))
-            })
+    /// The single candidate bound across the current push intent, the current
+    /// PR intent and the Change.
+    pub fn prepared_candidate(&self) -> Result<PreparedCandidate, BindingError> {
+        let push = self.current(CandidateIntent::Push)?;
+        let pr = self.current(CandidateIntent::Pr)?;
+        let (
+            IntentTarget::RemotePush {
+                branch, candidate, ..
+            },
+            IntentTarget::PrCreate {
+                repo,
+                head_branch,
+                candidate: pr_candidate,
+                ..
+            },
+        ) = (push.target(), pr.target())
+        else {
+            return Err(BindingError::IntentsDisagree);
+        };
+        if candidate != pr_candidate || branch != head_branch {
+            return Err(BindingError::IntentsDisagree);
+        }
+        let pr_number = pr.applied_pr().ok_or(BindingError::PrUnknown)?;
+        let evaluated = self
+            .change
+            .state()
+            .candidate()
+            .ok_or(BindingError::ChangeDrafting)?;
+        if &evaluated.pr_head_oid != candidate
+            || &evaluated.repo != repo
+            || evaluated.pr_number != pr_number
+        {
+            return Err(BindingError::ChangeDisagrees);
+        }
+        Ok(PreparedCandidate {
+            candidate: candidate.clone(),
+            branch: branch.clone(),
+            repo: repo.clone(),
+            pr: pr_number,
+        })
     }
 }
 
@@ -251,9 +352,8 @@ impl Attempt {
         let next = match self.state {
             AttemptState::Active => match event {
                 AttemptEvent::CandidateSubmitted => {
-                    if !view.candidate_applied() {
-                        return Err(AttemptRefusal::CandidateNotApplied);
-                    }
+                    view.prepared_candidate()
+                        .map_err(AttemptRefusal::CandidateNotBound)?;
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
                     }
@@ -286,7 +386,9 @@ impl Attempt {
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::DrainingLaunch(target) => match event {
-                AttemptEvent::AllLaunchesTerminal => {
+                // Either dependency arriving re-evaluates the joint guard, so
+                // the arrival order cannot strand the Attempt.
+                AttemptEvent::AllLaunchesTerminal | AttemptEvent::IntentsSettled => {
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
                     }
@@ -307,23 +409,31 @@ impl Attempt {
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::OwnerParked
-                | AttemptEvent::IntentsSettled
                 | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::AwaitingReconciliation => match event {
-                AttemptEvent::IntentsSettled => {
+                // Either dependency arriving re-evaluates the joint guard.
+                AttemptEvent::IntentsSettled | AttemptEvent::AllLaunchesTerminal => {
                     if !intents_settled {
                         return Err(AttemptRefusal::IntentsUnresolved);
                     }
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
                     }
-                    if view.candidate_applied() {
-                        AttemptState::PreparedForHuman
-                    } else {
-                        AttemptState::Parked(ParkReason::ReconciledNotApplied)
+                    match view.prepared_candidate() {
+                        Ok(_) => AttemptState::PreparedForHuman,
+                        // Wait for the Change to record the created PR.
+                        Err(BindingError::ChangeDrafting) => {
+                            return Err(AttemptRefusal::CandidateNotBound(
+                                BindingError::ChangeDrafting,
+                            ));
+                        }
+                        Err(e) if e.is_not_applied() => {
+                            AttemptState::Parked(ParkReason::ReconciledNotApplied)
+                        }
+                        Err(_) => AttemptState::Parked(ParkReason::CandidateUnbound),
                     }
                 }
                 AttemptEvent::CandidateSubmitted
@@ -331,7 +441,6 @@ impl Attempt {
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::OwnerParked
                 | AttemptEvent::IncidentRaised
-                | AttemptEvent::AllLaunchesTerminal
                 | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
@@ -339,7 +448,16 @@ impl Attempt {
             AttemptState::PreparedForHuman => match event {
                 AttemptEvent::ChangeObserved => {
                     let next = match view.change.state() {
-                        ChangeState::LandedMatchingCandidate { .. } => AttemptState::Succeeded,
+                        // The Change proved the merged head is its candidate's
+                        // head, and binding proves that head is the candidate
+                        // the broker pushed, so the landing is ours.
+                        ChangeState::LandedMatchingCandidate { .. } => {
+                            if view.prepared_candidate().is_ok() {
+                                AttemptState::Succeeded
+                            } else {
+                                AttemptState::Parked(ParkReason::CandidateUnbound)
+                            }
+                        }
                         ChangeState::LandedModifiedExternally { .. } => {
                             AttemptState::Parked(ParkReason::LandedDifferentHead)
                         }

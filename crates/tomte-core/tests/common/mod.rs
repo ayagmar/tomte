@@ -4,9 +4,8 @@
 
 use proptest::test_runner::Config;
 use tomte_core::change::CandidateEvaluated;
-use tomte_core::ids::OpId;
-use tomte_core::ids::{BranchName, Oid, PrNumber, RefName, RefValue, Remote, Repo};
-use tomte_core::intent::{Intent, IntentTarget};
+use tomte_core::ids::{BranchName, Oid, OpId, PrNumber, ProbeSeq, RefName, RefValue, Remote, Repo};
+use tomte_core::intent::{Intent, IntentEvent, IntentRefusal, IntentTarget, Observation};
 
 /// Deterministic: proptest runs without its `std` feature, so the seed is fixed
 /// and nothing is persisted or read from the environment.
@@ -17,9 +16,10 @@ pub fn config() -> Config {
     }
 }
 
-/// A distinct SHA-1-length oid per byte.
+/// A distinct SHA-1-length oid per byte. The leading `f` keeps every fixture
+/// clear of the all-zero deletion sentinel, which `Oid::parse` refuses.
 pub fn oid(n: u8) -> Oid {
-    Oid::parse(&format!("{n:02x}").repeat(20)).unwrap()
+    Oid::parse(&format!("f{n:02x}{}", "0".repeat(37))).unwrap()
 }
 
 pub fn at(n: u8) -> RefValue {
@@ -75,4 +75,11 @@ pub fn candidate() -> CandidateEvaluated {
         target_base_oid: oid(0xa0),
         metadata_hash: "m1".to_owned(),
     }
+}
+
+/// Takes the next probe and commits it, as the reconciler does.
+pub fn observe(i: &Intent, observation: Observation) -> Result<Intent, IntentRefusal> {
+    let probe = ProbeSeq(i.last_probe().0 + 1);
+    i.apply(&IntentEvent::ObservationTaken { probe, observation })?
+        .apply(&IntentEvent::ObservationCommitted)
 }

@@ -41,8 +41,19 @@ fn restart_while_preparing_resolves_by_scope_probe_only() {
     let (gone, _) = run(&[E::DaemonRestarted, E::ScopeConfirmedGone]);
     assert_eq!(gone.state(), LaunchState::Failed(FailureReason::Crash));
 
+    // Liveness alone grants nothing; only an explicit reauthorization does.
     let (live, effects) = run(&[E::DaemonRestarted, E::ScopeConfirmedLive]);
-    assert_eq!(live.state(), LaunchState::Running);
+    assert_eq!(
+        live.state(),
+        LaunchState::AwaitingReauthorization(UnreachableOrigin::RestartWhilePreparing)
+    );
+    assert!(effects.is_empty());
+    let (reauthorized, effects) = run(&[
+        E::DaemonRestarted,
+        E::ScopeConfirmedLive,
+        E::OwnerReauthorized,
+    ]);
+    assert_eq!(reauthorized.state(), LaunchState::Running);
     assert_eq!(effects, vec![LaunchEffect::Authorize(GEN)]);
 
     let (unidentified, effects) = run(&[E::DaemonRestarted, E::ProbeDeadlineExpired]);
@@ -135,6 +146,58 @@ fn restart_denies_pre_restart_tokens_by_default() {
     );
 }
 
+// ADR-0002 §4 / scenario 11: a stop recorded only in memory (SQLite still
+// says Running), then a restart, then a probe that finds the scope still live.
+// The pre-stop token stays denied, and without reauthorization the scope is
+// fenced and stopped.
+#[test]
+fn live_scope_after_memory_only_stop_stays_denied() {
+    let id = LaunchId::new("ln-1");
+    let (running, effects) = run(&[E::ScopeSpawned]);
+    let mut table = FenceTable::at_startup();
+    for effect in effects {
+        if let LaunchEffect::Authorize(g) = effect {
+            table.authorize(&id, g).unwrap();
+        }
+    }
+    // The in-memory stop fences the token; the durable record is not updated.
+    table.fence(&id, GEN);
+    assert_eq!(
+        table.admit(&id, GEN),
+        Admission::Refused(FenceRefusal::Fenced)
+    );
+
+    // Restart: the durable Launch is still Running, the table starts empty.
+    let table = FenceTable::at_startup();
+    let mut launch = running;
+    let mut effects = Vec::new();
+    for event in [E::DaemonRestarted, E::ScopeConfirmedLive] {
+        let step = launch.apply(event).unwrap();
+        effects.extend(step.effects);
+        launch = step.launch;
+    }
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, LaunchEffect::Authorize(_)))
+    );
+    assert_eq!(
+        table.admit(&id, GEN),
+        Admission::Refused(FenceRefusal::NotAuthorized)
+    );
+
+    let step = launch.apply(E::ReauthorizationDeadlineExpired).unwrap();
+    assert_eq!(
+        step.effects,
+        vec![LaunchEffect::Revoke(GEN), LaunchEffect::SignalScope]
+    );
+    let stopped = step.launch.apply(E::ScopeReaped).unwrap().launch;
+    assert_eq!(
+        stopped.state(),
+        LaunchState::Failed(FailureReason::NotReauthorized)
+    );
+}
+
 fn any_event() -> impl Strategy<Value = LaunchEvent> {
     prop_oneof![
         Just(E::CapabilityProbeFailed),
@@ -146,6 +209,8 @@ fn any_event() -> impl Strategy<Value = LaunchEvent> {
         Just(E::ProgressTimeout),
         Just(E::HeartbeatTimedOut),
         Just(E::ScopeConfirmedLive),
+        Just(E::OwnerReauthorized),
+        Just(E::ReauthorizationDeadlineExpired),
         Just(E::ScopeConfirmedGone),
         Just(E::ProbeDeadlineExpired),
         Just(E::ScopeReaped),
@@ -182,6 +247,8 @@ proptest! {
                 match effect {
                     LaunchEffect::Authorize(g) => {
                         prop_assert_eq!(*g, GEN);
+                        // Only a fresh spawn or an explicit reauthorization grants.
+                        prop_assert!(matches!(event, E::ScopeSpawned | E::OwnerReauthorized));
                         // The machine never reauthorizes a generation the
                         // table fenced in this daemon lifetime.
                         prop_assert!(table.authorize(&id, *g).is_ok());
@@ -206,7 +273,7 @@ proptest! {
                 prop_assert_eq!(step.launch.state(), launch.state());
             }
             if step.launch.state() == LaunchState::Running && launch.state() != LaunchState::Running {
-                prop_assert!(matches!(event, E::ScopeSpawned | E::ScopeConfirmedLive));
+                prop_assert!(matches!(event, E::ScopeSpawned | E::OwnerReauthorized));
             }
             if step.launch.state() == LaunchState::Completed {
                 prop_assert!(matches!(launch.state(), LaunchState::ExitedReportPending(_)));

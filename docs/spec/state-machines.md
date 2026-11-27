@@ -16,13 +16,20 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 
 **Targets:** `GitRef` (local CAS: `ref_name`, `expected_old`, `expected_new`), `RemotePush` (`remote`, `branch`, `expected_remote_old`, `candidate`), `PrCreate` (`repo`, `head_branch`, `base_branch`, `candidate`; discovered by the `<!-- tomte:intent=<op_id> -->` marker).
 
-**Per-ref rule (`check_journal_admission`):** At most one non-terminal `Intent` per serialization key (local ref; remote + branch; repo + PR head branch). Terminal intents are immutable; any authorized retry creates a new `Intent` with `supersedes_op_id`, which must name a terminal intent for the same key. Op ids are unique. A `GitRef` target with `expected_old == expected_new` is refused (recovery could not tell applied from not applied).
+**Per-ref rule (`check_journal_admission`):** At most one non-terminal `Intent` per serialization key (local ref; remote + branch; repo + PR head branch). Terminal intents are immutable; any authorized retry creates a new `Intent` with `supersedes_op_id`, which must name a terminal intent for the same key. Op ids are unique. A no-op target is refused (`NoOpTarget`): a `GitRef` with `expected_old == expected_new`, or a `RemotePush` with `expected_remote_old == candidate`. Recovery could not tell applied from not applied for either.
+
+**Object ids:** `Oid::parse` refuses the all-zero id (`ZeroSentinel`), which Git reads as "delete the ref". Ref absence is only `RefValue::Absent`; deletion is a `Tombstone` operation (ADR-0001 §2).
+
+**Two-step reconcile (TLA `ObserveRefForReconcile` + `CommitObservedSettlement`):** `ObservationTaken { probe, observation }` validates the observation (target kind, quiescence) and holds it in the state (`Reconcile::Holding`); `ObservationCommitted` settles from the held value. While an observation is held, `AuthoritativeSuccess` and `AuthoritativeRejection` are refused (`ObservationHeld`), so a held divergence cannot be dropped by a late CAS exit status (TLA `SettleOk` requires `observedRef = none`). A second take while holding is refused (`ObservationHeld`); a commit with nothing held is refused (`NoObservationHeld`). `DaemonRestarted` drops a held observation (TLA `DaemonCrash`).
+
+**Probe dedup:** `probe` is a `ProbeSeq` assigned by `tomted`, strictly increasing per intent (the first is `ProbeSeq(1)`). A take with `probe <= last_probe` is refused (`StaleProbe`), so a redelivered probe never spends the inconclusive-probe budget twice.
 
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Pending` | No | Outbox Executor | Dispatch gate (immediate dispatch or backoff timer) |
-| `Executing` | No | Outbox Executor / Startup Reconciler | Authoritative response, timeout, or daemon restart |
-| `OutcomeUnknown` (`Probing`) | No | Authoritative Reconciler | Next probe; the 3rd inconclusive probe parks it |
+| `Executing(Idle)` | No | Outbox Executor / Startup Reconciler | Authoritative response, timeout, or daemon restart |
+| `Executing(Holding)` / `OutcomeUnknown(…, Holding)` | No | Authoritative Reconciler | `ObservationCommitted` (or `DaemonRestarted`, which drops it) |
+| `OutcomeUnknown` (`Probing`) | No | Authoritative Reconciler | Next probe; the 3rd inconclusive probe parks it. For `GitRef` and `RemotePush`, ref observations are refused until the local mutation subprocess exits |
 | `OutcomeUnknown` (`ParkedDivergence`) | No | Owner | `OwnerResolved` only (divergence recorded, never auto-settled) |
 | `OutcomeUnknown` (`ParkedProbeBudget`) | No | Owner | `OwnerResolved`, or a late conclusive observation |
 | `ObservedApplied` | Yes | Owning Attempt / Change | — (authoritative observer confirmed intended target state; basis recorded) |
@@ -68,20 +75,26 @@ Ref observations carry the mutation subprocess's quiescence; any ref observation
 | `Pending` | `Dispatch(Admitted)` (`DispatchAdmitted`) | Generation unfenced at atomic ordering point | `Executing` | — |
 | `Pending` | `Dispatch(Refused(r))` | Fence refused (`NotAuthorized`, `Fenced`, `StaleGeneration`) | `ObservedNotApplied(FencedBeforeDispatch)` | Zero dispatch |
 | `Pending` | `DaemonRestarted` | — | `Pending` | Nothing crossed the ordering point |
-| `Executing` | `AuthoritativeSuccess(e)` | `e` valid for the target (table above) | `ObservedApplied` | Mismatched evidence refused (`EvidenceMismatch`) |
-| `Executing` | `AuthoritativeRejection(e)` | `e` valid for the target | `ObservedNotApplied` | HTTP 5xx / 408 / 429 refused (`NotAuthoritativeRejection`: report `AmbiguousError`); `GitRef` refused (`RejectionNeedsRefObservation`: a CAS failure is not a rejection, observe the ref) |
-| `Executing` | `TimedOut` / `AmbiguousError` / `DaemonRestarted` | — | `OutcomeUnknown(Probing 0)` | **Never transitions to `ObservedNotApplied`** |
-| `Executing` | `Observed(o)` | Classification | Applied → `ObservedApplied`; NotApplied → `ObservedNotApplied`; Divergence → `OutcomeUnknown(ParkedDivergence)`; Inconclusive → unchanged `Executing` | TLA allows reconcile observation from `Executing`; an inconclusive probe never shadows the dispatch response that follows |
-| `OutcomeUnknown(Probing n)` | `Observed(o)` | Classification | Applied / NotApplied → terminal (`ReconciledApplied` / `ReconciledNotApplied`); Divergence → `ParkedDivergence` (`UnexpectedDivergence`); Inconclusive → `Probing n+1`, or `ParkedProbeBudget` when `n+1 ≥ 3` (`ProbeBudgetExhausted`, derived, no separate event) | Records discovery evidence |
-| `OutcomeUnknown(ParkedProbeBudget)` | `Observed(o)` | Classification | Applied / NotApplied → terminal; Divergence → `ParkedDivergence`; Inconclusive → unchanged | Polling stops; a late authoritative observation still settles |
-| `OutcomeUnknown(ParkedDivergence)` | `Observed(_)` | — | **Refused** (`DivergenceParked`) | **Refuses overwrite**; even an observation back at `old`/`new` does not auto-settle |
-| `OutcomeUnknown(Parked*)` | `OwnerResolved(applied \| not_applied, rationale)` | Non-blank `Rationale` (type-enforced) AND local child quiescent | `ResolvedByOwner` | Only manual settlement path. Owner authentication is checked by `tomted` |
+| `Executing(Idle)` | `AuthoritativeSuccess(e)` | `e` valid for the target (table above) | `ObservedApplied` | Mismatched evidence refused (`EvidenceMismatch`) |
+| `Executing(Idle)` | `AuthoritativeRejection(e)` | `e` valid for the target | `ObservedNotApplied` | HTTP 5xx / 408 / 429 refused (`NotAuthoritativeRejection`: report `AmbiguousError`); `GitRef` refused (`RejectionNeedsRefObservation`: a CAS failure is not a rejection, observe the ref) |
+| `Executing(Holding)` | `AuthoritativeSuccess` / `AuthoritativeRejection` | — | **Refused** (`ObservationHeld`) | TLA `SettleOk` guard `observedRef = none`; commit the held observation first |
+| `Executing(_)` | `TimedOut` / `AmbiguousError` / `DaemonRestarted` | — | `OutcomeUnknown(Probing 0, Idle)` | **Never transitions to `ObservedNotApplied`**; a held observation is dropped |
+| `Executing(Idle)` / `OutcomeUnknown(Probing \| ParkedProbeBudget, Idle)` | `ObservationTaken { probe, o }` | `probe > last_probe` (else `StaleProbe`); `o` valid for the target, ref observations quiescent (else `LocalChildNotQuiescent`) | same state, `Holding(o)` | Records `last_probe = probe` |
+| `Executing(Holding)` / `OutcomeUnknown(…, Holding)` | `ObservationTaken` | — | **Refused** (`ObservationHeld`) | One observation at a time |
+| `Executing(Holding(o))` | `ObservationCommitted` | Classification | Applied → `ObservedApplied`; NotApplied → `ObservedNotApplied`; Divergence → `OutcomeUnknown(ParkedDivergence)`; Inconclusive → `Executing(Idle)` | TLA allows reconcile observation from `Executing`; an inconclusive probe never shadows the dispatch response that follows and spends no budget |
+| `OutcomeUnknown(Probing n, Holding(o))` | `ObservationCommitted` | Classification | Applied / NotApplied → terminal (`ReconciledApplied` / `ReconciledNotApplied`); Divergence → `ParkedDivergence` (`UnexpectedDivergence`); Inconclusive → `Probing n+1, Idle`, or `ParkedProbeBudget(Idle)` when `n+1 ≥ 3` (`ProbeBudgetExhausted`, derived, no separate event) | Records discovery evidence |
+| `OutcomeUnknown(ParkedProbeBudget, Holding(o))` | `ObservationCommitted` | Classification | Applied / NotApplied → terminal; Divergence → `ParkedDivergence`; Inconclusive → `ParkedProbeBudget(Idle)` | Polling stops; a late authoritative observation still settles |
+| `Executing(Idle)` / `OutcomeUnknown(…, Idle)` | `ObservationCommitted` | — | **Refused** (`NoObservationHeld`) | A duplicated commit changes nothing |
+| `OutcomeUnknown(ParkedDivergence)` | `ObservationTaken` / `ObservationCommitted` | — | **Refused** (`DivergenceParked`) | **Refuses overwrite**; even an observation back at `old`/`new` does not auto-settle |
+| `OutcomeUnknown(Parked*)` | `OwnerResolved { decision, rationale, local_child, evidence }` | Non-blank `Rationale` (type-enforced) AND `local_child` quiescent (else `LocalChildNotQuiescent`) AND evidence fits (below) | `ResolvedByOwner` | Only manual settlement path; drops any held observation. Owner authentication is checked by `tomted` |
 | `OutcomeUnknown(Probing)` | `OwnerResolved` | — | **Refused** (`NotParkedForOwner`) | The owner resolves only parked intents, so it never races the reconciler |
-| `OutcomeUnknown` | `DaemonRestarted` | — | unchanged | Probe count and divergence survive restarts |
+| `OutcomeUnknown` | `DaemonRestarted` | — | unchanged phase, `Idle` | Probe count and divergence survive restarts; a held observation does not |
 | `OutcomeUnknown` | `Dispatch` / `AuthoritativeSuccess` / `AuthoritativeRejection` / `TimedOut` / `AmbiguousError` | — | **Refused** | A late response after timeout/restart is not trusted; reconcile via observation |
 | Any terminal | Any event | — | **Refused** (`Terminal`) | Immutable once settled |
 
-**Difference from the TLA model:** TLA `OwnerResolve` requires `divergence = TRUE`; the model has no probe budget. Rust also lets the owner resolve `ParkedProbeBudget`, and keeps the quiescence guard. TLA safety invariants allow `ResolvedByOwner` in every case, so this does not weaken them.
+**Owner evidence (`OwnerEvidence`):** a `PrCreate` resolved as applied must name the PR (`Pr(number)`), because the Attempt binds the PR intent to its Change by number; every other resolution carries `None`. A mismatch is refused (`OwnerEvidenceMismatch`). `Intent::applied_pr()` returns the PR from `PrCreatedResponse`, `PrDiscovered` or this evidence.
+
+**Difference from the TLA model:** TLA `OwnerResolve` requires `divergence = TRUE`; the model has no probe budget. Rust also lets the owner resolve `ParkedProbeBudget`, and keeps the quiescence guard. TLA safety invariants allow `ResolvedByOwner` in every case, so this does not weaken them. `ProbeSeq` dedup and the probe budget have no TLA counterpart; they only refuse events. The Rust `Executing` + `ObservationCommitted` with a divergence parks in `OutcomeUnknown(ParkedDivergence)`, where TLA keeps `Executing` with `divergence = TRUE`; both refuse every settlement but the owner's.
 
 ---
 
@@ -98,10 +111,11 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 | `Preparing` | No | Launch Supervisor | Host capability probe & private workspace setup (timeout 30 s) |
 | `Running` | No | Launch Supervisor | Leader exit, progress deadline, or stop command |
 | `Unreachable(origin)` | No | Startup Reconciler / Owner | Deterministic scope probe (live / gone); deadline 30 s → `Failed(ReapUnconfirmed)` + incident |
+| `AwaitingReauthorization(origin)` | No | Owner | `OwnerReauthorized`; deadline 30 s → fenced and stopped (`Failed(NotReauthorized)`); owner stop |
 | `Reaping(exit_kind)` | No | Independent Stop Supervisor | Scope confirmed empty (SIGTERM → 10 s grace → SIGKILL → 15 s escalate) |
 | `ExitedReportPending(record)` | No | Owning Attempt | Report ingested or ack deadline (60 s → `Failed(ReportMissing)`) |
 | `Completed` | Yes | Owning Attempt | — (fenced + scope reaped + `report_consumed = true`) |
-| `Failed` | Yes | Owning Attempt | — (reason: `IsolationUnsupported`, `SetupTimeout`, `Stopped`, `ReapUnconfirmed`, `ReportMissing`, `ReportInvalid`, `ProgressTimeout`, `Crash`) |
+| `Failed` | Yes | Owning Attempt | — (reason: `IsolationUnsupported`, `SetupTimeout`, `Stopped`, `ReapUnconfirmed`, `ReportMissing`, `ReportInvalid`, `ProgressTimeout`, `NotReauthorized`, `Crash`) |
 
 `origin` is `RestartWhilePreparing` or `RestartWhileRunning`. `record` is `Exited(code)` or `ScopeGone` (confirmed absent after restart, exit code unknown).
 
@@ -118,7 +132,13 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 | `Running` | `StopRequested` / `ProgressTimeout` | — | `Reaping(Forced(cause))` | `Revoke(gen)`, `SignalScope`: **revokes at the atomic ordering point before signaling the scope** |
 | `Running` | `DaemonRestarted` | — | `Unreachable(RestartWhileRunning)` | Broker tokens denied by default on restart (fresh `FenceTable`) |
 | `Running` | `HeartbeatTimedOut` | — | unchanged | Heartbeats never change the lifecycle |
-| `Unreachable` | `ScopeConfirmedLive` | Deterministic scope verified live | `Running` | `Authorize(gen)` (same generation); never adopts an unidentified PID |
+| `Unreachable` | `ScopeConfirmedLive` | Deterministic scope verified live | `AwaitingReauthorization(origin)` | **No `Authorize`**: a live scope is not an authorized one. A stop recorded only in memory before the restart leaves SQLite saying `Running`, so liveness cannot prove the Launch may still act (ADR-0002 §4) |
+| `AwaitingReauthorization` | `OwnerReauthorized` | Positive authorization proof checked by `tomted` (absence of a stop record is not proof) | `Running` | `Authorize(gen)` (same generation); the only re-grant after a restart |
+| `AwaitingReauthorization` | `ReauthorizationDeadlineExpired` / `StopRequested` | — | `Reaping(Forced(NotReauthorized \| StopRequested))` | `Revoke(gen)`, `SignalScope` |
+| `AwaitingReauthorization(RestartWhilePreparing)` | `ScopeConfirmedGone` | — | `Failed(Crash)` | — |
+| `AwaitingReauthorization(RestartWhileRunning)` | `ScopeConfirmedGone` | — | `ExitedReportPending(ScopeGone)` | `Revoke(gen)` |
+| `AwaitingReauthorization` | `DaemonRestarted` | — | `Unreachable(origin)` | Probe again after the next restart |
+| `AwaitingReauthorization` | `HeartbeatTimedOut` / `ScopeConfirmedLive` | — | unchanged | — |
 | `Unreachable(RestartWhilePreparing)` | `ScopeConfirmedGone` | Deterministic scope confirmed absent | `Failed(Crash)` | — |
 | `Unreachable(RestartWhileRunning)` | `ScopeConfirmedGone` | Deterministic scope confirmed absent | `ExitedReportPending(ScopeGone)` | `Revoke(gen)`; independent of external intent settlement |
 | `Unreachable` | `StopRequested` | — | `Reaping(Forced(StopRequested))` | `Revoke(gen)`, `SignalScope` |
@@ -127,6 +147,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 | `Reaping(Normal(code))` | `ScopeReaped` | All descendants gone | `ExitedReportPending(Exited(code))` | Capability already revoked; report ingestion is separate |
 | `Reaping(Forced(StopRequested))` | `ScopeReaped` | All descendants gone | `Failed(Stopped)` | External intents remain independently tracked |
 | `Reaping(Forced(ProgressTimeout))` | `ScopeReaped` | All descendants gone | `Failed(ProgressTimeout)` | — |
+| `Reaping(Forced(NotReauthorized))` | `ScopeReaped` | All descendants gone | `Failed(NotReauthorized)` | — |
 | `Reaping` | `ReapDeadlineExpired` / `DaemonRestarted` | Scope cannot be confirmed empty | `Failed(ReapUnconfirmed)` | `RaiseIncident`; blocks automatic successor |
 | `Reaping` | `StopRequested` | — | unchanged | Already fenced; a repeated stop is idempotent |
 | `ExitedReportPending` | `ReportConsumed` | Valid report ingested by owning Attempt | `Completed` | Prevents invisible finished helpers |
@@ -142,7 +163,7 @@ The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4); S1-08 wra
 
 | Operation | Rule |
 |---|---|
-| `at_startup()` | Empty table: every dispatch refused (`NotAuthorized`) until the Launch machine emits `Authorize` |
+| `at_startup()` | Empty table: every dispatch refused (`NotAuthorized`) until the Launch machine emits `Authorize`, which after a restart happens only on `OwnerReauthorized` |
 | `authorize(launch, gen)` | Allowed when absent; idempotent for the same generation; refused for another generation (`StaleGeneration`) or once fenced (`Fenced`): fencing is sticky for the table's lifetime |
 | `fence(launch, gen)` | Records a fence (also for a never-authorized Launch) |
 | `admit(launch, gen)` | `Admitted` only for the authorized, unfenced, exact generation |
@@ -155,33 +176,43 @@ The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4); S1-08 wra
 
 Guards read `AttemptView` (the owned Launches, Intents and Change). The **current** push or PR intent is the one no other owned intent supersedes; "applied" means `ObservedApplied` or `ResolvedByOwner(applied)`. Entering `DrainingLaunch` emits `StopLaunch(id)` for each non-terminal owned Launch.
 
+**Candidate binding (`prepared_candidate`):** the Attempt prepares only a candidate its broker submitted. It derives one `PreparedCandidate { candidate, branch, repo, pr }` and requires all of:
+- exactly one current push intent and one current PR intent (else `Missing(kind)` / `Ambiguous(kind)`), each settled (else `Unsettled(kind)`) as applied (else `NotApplied(kind)`);
+- the push `candidate` equals the PR `candidate`, and the push `branch` equals the PR `head_branch` (else `IntentsDisagree`);
+- the PR intent names its PR number (`applied_pr()`, else `PrUnknown`);
+- the Change is not `Drafting` (else `ChangeDrafting`), and its `CandidateEvaluated` has `pr_head_oid == candidate`, the same `repo` and the same `pr_number` (else `ChangeDisagrees`).
+
+A failure refuses `CandidateSubmitted` (`CandidateNotBound(error)`).
+
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Active` | No | Scheduler / Supervisor | Candidate submitted, budget hit, or owner parks |
 | `DrainingLaunch(target)` | No | Launch Supervisor | Owned Launches terminal (`Completed`/`Failed`); for `target = Exhausted` also every owned intent settled |
-| `AwaitingReconciliation` | No | Reconciler | Zero non-terminal (`Pending`/`Executing`/`OutcomeUnknown`) intents remain |
+| `AwaitingReconciliation` | No | Reconciler | Zero non-terminal (`Pending`/`Executing`/`OutcomeUnknown`) intents remain AND every owned Launch terminal; either arriving last wakes it |
 | `PreparedForHuman` | No | Owner / Forge Observer | Human lands matching candidate, closes PR, or requests rework/park |
 | `Parked(reason)` | No | Owner | Explicit park reason recorded; wakes only on owner action acknowledging it |
 | `Succeeded` | Yes | Task Projection | — (`LandingObserved` matched the prepared candidate) |
 | `Exhausted` | Yes | Task Projection | — (Budget exhausted) |
 
-Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `LandedDifferentHead`, `PrClosedUnmerged`, `HeadMovedExternally`, `OwnerRequestedRework`.
+Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbound`, `LandedDifferentHead`, `PrClosedUnmerged`, `HeadMovedExternally`, `OwnerRequestedRework`.
 
 ### Transitions
 
 | From | Event | Guard | To | Refused / Notes |
 |---|---|---|---|---|
-| `Active` | `CandidateSubmitted` | Current push + PR intents both applied AND all owned Launches terminal | `PreparedForHuman` | Works identically after normal or recovered PR creation |
+| `Active` | `CandidateSubmitted` | `prepared_candidate` binds AND all owned Launches terminal | `PreparedForHuman` | Refused (`CandidateNotBound(e)` / `LaunchesNotTerminal`); works identically after normal or recovered PR creation |
 | `Active` | `IntentAmbiguous` | Any owned intent in `OutcomeUnknown` | `AwaitingReconciliation` | Blocks blind retry |
 | `Active` | `BudgetExhausted` | All Launches terminal AND zero unresolved intents | `Exhausted` | — |
 | `Active` | `BudgetExhausted` | Otherwise | `DrainingLaunch(Exhausted)` | Stops Launches first; waits for intents too |
 | `Active` | `OwnerParked` / `IncidentRaised` | All Launches terminal | `Parked(OwnerParked \| Incident)` | — |
 | `Active` | `OwnerParked` / `IncidentRaised` | An owned Launch non-terminal | `DrainingLaunch(Parked(reason))` | Stops/fences Launch first; never leaves orphan active Launch |
-| `DrainingLaunch(target)` | `AllLaunchesTerminal` | All Launches terminal (and, for `Exhausted`, zero unresolved intents) | `Exhausted` or `Parked(reason)` | Refused (`LaunchesNotTerminal` / `IntentsUnresolved`) otherwise; re-send when the wake fires |
+| `DrainingLaunch(target)` | `AllLaunchesTerminal` / `IntentsSettled` | All Launches terminal (and, for `Exhausted`, zero unresolved intents) | `Exhausted` or `Parked(reason)` | Refused (`LaunchesNotTerminal` / `IntentsUnresolved`) otherwise; either dependency re-evaluates the joint guard, so arrival order cannot strand it |
 | `DrainingLaunch(_)` | `IncidentRaised` | — | `DrainingLaunch(Parked(Incident))` | An incident outranks exhaustion and must reach the owner |
-| `AwaitingReconciliation` | `IntentsSettled` | Zero unresolved intents AND all Launches terminal AND current push + PR applied | `PreparedForHuman` | (`IntentsSettledPrepared`) |
-| `AwaitingReconciliation` | `IntentsSettled` | Zero unresolved intents AND all Launches terminal AND push or PR not applied (or absent) | `Parked(ReconciledNotApplied)` | (`IntentsSettledNotApplied`) S1 parks cleanly for owner; no blind retry |
-| `PreparedForHuman` | `ChangeObserved` | `Change == LandedMatchingCandidate` | `Succeeded` | Only credits matching prepared head |
+| `AwaitingReconciliation` | `IntentsSettled` / `AllLaunchesTerminal` | Zero unresolved intents AND all Launches terminal AND `prepared_candidate` binds | `PreparedForHuman` | (`IntentsSettledPrepared`) Either dependency arriving last re-evaluates the joint guard; refused (`IntentsUnresolved` / `LaunchesNotTerminal`) until both hold |
+| `AwaitingReconciliation` | `IntentsSettled` / `AllLaunchesTerminal` | Both hold AND the binding fails with `Missing` or `NotApplied` | `Parked(ReconciledNotApplied)` | (`IntentsSettledNotApplied`) S1 parks cleanly for owner; no blind retry |
+| `AwaitingReconciliation` | `IntentsSettled` / `AllLaunchesTerminal` | Both hold AND the Change is `Drafting` | **Refused** (`CandidateNotBound(ChangeDrafting)`) | Re-sent once the Change records the PR |
+| `AwaitingReconciliation` | `IntentsSettled` / `AllLaunchesTerminal` | Both hold AND any other binding failure | `Parked(CandidateUnbound)` | Applied intents that do not bind to one candidate need the owner |
+| `PreparedForHuman` | `ChangeObserved` | `Change == LandedMatchingCandidate` AND `prepared_candidate` still binds | `Succeeded` | The Change proved `merged_pr_head_oid == candidate.pr_head_oid` and binding proved that head is the pushed candidate, so only the bound prepared head is credited; otherwise `Parked(CandidateUnbound)` |
 | `PreparedForHuman` | `ChangeObserved` | `Change == LandedModifiedExternally` | `Parked(LandedDifferentHead)` | Records external merge without falsely crediting stale candidate |
 | `PreparedForHuman` | `ChangeObserved` | `Change == ClosedUnmerged` | `Parked(PrClosedUnmerged)` | — |
 | `PreparedForHuman` | `ChangeObserved` | `Change == StaleSuperseded` | `Parked(HeadMovedExternally)` | S1 parks cleanly (`PARK (S2+)` automated rework) |
@@ -237,4 +268,6 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `LandedDifferen
 | `wake` | Wake conditions, deadlines (with the fixed budgets above) and owner actions; **empty exactly when the state is terminal** |
 | `blocked_by` | Child nodes for the owned entities blocking it, ordered by entity id |
 
-Attempt children: `DrainingLaunch` lists non-terminal Launches (and unresolved intents for `Exhausted`); `AwaitingReconciliation` lists unresolved intents then non-terminal Launches; `PreparedForHuman` lists the Change while it is undecided (once decided, the wake is the Attempt recording it); `Parked` lists `OutcomeUnknown` intents and non-terminal Launches that block `OwnerResumed`. The tree is deterministic: the same inputs give the same tree, and nothing reads a clock.
+Attempt children: `DrainingLaunch` lists non-terminal Launches (and unresolved intents for `Exhausted`); `AwaitingReconciliation` lists unresolved intents then non-terminal Launches; `PreparedForHuman` lists the Change while it is undecided (once decided, the wake is the Attempt recording it); `Parked` lists `OutcomeUnknown` intents and non-terminal Launches that block `OwnerResumed`. Wake conditions added for the rules above: an intent holding an observation wakes on `CommitObservation`; an `OutcomeUnknown` `GitRef` or `RemotePush` intent in `Probing` wakes first on `LocalChildExited` (ref observations are refused until then), then on the next probe; `ParkedProbeBudget` wakes on the owner or a late `ConclusiveObservation`; `AwaitingReconciliation` wakes on `IntentsSettled` and on `LaunchesTerminal`; `AwaitingReauthorization` wakes on `Owner(Reauthorize(id))`, its 30 s deadline, or an owner stop. The `Unreachable` deadline reads "scope probe deadline, then Failed(ReapUnconfirmed) with an incident for the owner".
+
+The tree is deterministic: the same inputs give the same tree, and nothing reads a clock.

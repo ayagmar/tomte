@@ -3,18 +3,21 @@
 
 // Test helpers sit outside #[test] fns, where clippy's test allowances do not
 // reach; AGENTS.md exempts tests from the panic and indexing rules.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 mod common;
 
 use common::*;
 use proptest::prelude::*;
 use tomte_core::fence::{Admission, FenceRefusal};
-use tomte_core::ids::{BranchName, OpId, Quiescence, Rationale, RefValue, Repo};
+use tomte_core::ids::{
+    BranchName, InvalidOid, Oid, OpId, ProbeSeq, Quiescence, Rationale, RefName, RefValue, Remote,
+    Repo,
+};
 use tomte_core::intent::{
     AppliedBasis, Divergence, Intent, IntentEvent, IntentRefusal, IntentState, IntentTarget,
-    JournalRefusal, NotAppliedBasis, Observation, OwnerDecision, PROBE_CAP, PrLookup,
-    RejectionEvidence, SuccessEvidence, UnknownPhase, check_journal_admission,
+    JournalRefusal, NotAppliedBasis, Observation, OwnerDecision, OwnerEvidence, PROBE_CAP,
+    PrLookup, Reconcile, RejectionEvidence, SuccessEvidence, UnknownPhase, check_journal_admission,
 };
 
 fn step(i: &Intent, e: IntentEvent) -> Intent {
@@ -28,12 +31,35 @@ fn executing(target: IntentTarget) -> Intent {
     )
 }
 
-fn observed(value: RefValue, local_child: Quiescence) -> IntentEvent {
-    IntentEvent::Observed(Observation::Ref { value, local_child })
+fn ref_obs(value: RefValue, local_child: Quiescence) -> Observation {
+    Observation::Ref { value, local_child }
+}
+
+fn take(probe: u64, observation: Observation) -> IntentEvent {
+    IntentEvent::ObservationTaken {
+        probe: ProbeSeq(probe),
+        observation,
+    }
 }
 
 fn rationale() -> Rationale {
     Rationale::new("checked the ref by hand").unwrap()
+}
+
+fn resolve(decision: OwnerDecision, evidence: OwnerEvidence) -> IntentEvent {
+    IntentEvent::OwnerResolved {
+        decision,
+        rationale: rationale(),
+        local_child: Quiescence::Confirmed,
+        evidence,
+    }
+}
+
+fn phase(i: &Intent) -> &UnknownPhase {
+    match i.state() {
+        IntentState::OutcomeUnknown(u) => &u.phase,
+        other => panic!("expected OutcomeUnknown, got {other:?}"),
+    }
 }
 
 // Scenario 2: a crash before the CAS with the child still running must not
@@ -42,10 +68,10 @@ fn rationale() -> Rationale {
 fn crash_before_cas_waits_for_quiescence_then_settles_not_applied() {
     let unknown = step(&executing(git_ref_target()), IntentEvent::DaemonRestarted);
     assert_eq!(
-        unknown.apply(&observed(at(OID0), Quiescence::NotConfirmed)),
+        unknown.apply(&take(1, ref_obs(at(OID0), Quiescence::NotConfirmed))),
         Err(IntentRefusal::LocalChildNotQuiescent)
     );
-    let settled = step(&unknown, observed(at(OID0), Quiescence::Confirmed));
+    let settled = observe(&unknown, ref_obs(at(OID0), Quiescence::Confirmed)).unwrap();
     assert_eq!(
         settled.state(),
         &IntentState::ObservedNotApplied(NotAppliedBasis::RefObservedAtOld)
@@ -56,7 +82,7 @@ fn crash_before_cas_waits_for_quiescence_then_settles_not_applied() {
 #[test]
 fn crash_after_cas_reconciles_applied() {
     let unknown = step(&executing(git_ref_target()), IntentEvent::DaemonRestarted);
-    let settled = step(&unknown, observed(at(OID1), Quiescence::Confirmed));
+    let settled = observe(&unknown, ref_obs(at(OID1), Quiescence::Confirmed)).unwrap();
     assert_eq!(
         settled.state(),
         &IntentState::ObservedApplied(AppliedBasis::RefObservedAtNew)
@@ -67,31 +93,104 @@ fn crash_after_cas_reconciles_applied() {
 // auto-settled, even if the ref later returns to an expected value.
 #[test]
 fn unexpected_ref_divergence_parks_until_owner_resolves() {
-    let parked = step(
+    let parked = observe(
         &executing(git_ref_target()),
-        observed(at(OID_EXT), Quiescence::Confirmed),
+        ref_obs(at(OID_EXT), Quiescence::Confirmed),
+    )
+    .unwrap();
+    assert_eq!(
+        phase(&parked),
+        &UnknownPhase::ParkedDivergence(Divergence::Ref {
+            observed: at(OID_EXT)
+        })
     );
-    assert!(matches!(
-        parked.state(),
-        IntentState::OutcomeUnknown(u)
-            if u.phase == UnknownPhase::ParkedDivergence(Divergence::Ref { observed: at(OID_EXT) })
-    ));
     for value in [at(OID1), at(OID0)] {
         assert_eq!(
-            parked.apply(&observed(value, Quiescence::Confirmed)),
+            parked.apply(&take(9, ref_obs(value, Quiescence::Confirmed))),
             Err(IntentRefusal::DivergenceParked)
         );
     }
     let resolved = step(
         &parked,
-        IntentEvent::OwnerResolved {
-            decision: OwnerDecision::NotApplied,
-            rationale: rationale(),
-            local_child: Quiescence::Confirmed,
-        },
+        resolve(OwnerDecision::NotApplied, OwnerEvidence::None),
     );
     assert!(
         matches!(resolved.state(), IntentState::ResolvedByOwner(r) if r.decision == OwnerDecision::NotApplied)
+    );
+}
+
+// TLA settle-observation-guard: with a divergent observation held, the CAS
+// exit status must not settle the intent and drop the divergence.
+#[test]
+fn held_observation_blocks_dispatch_settlement() {
+    let holding = step(
+        &executing(git_ref_target()),
+        take(1, ref_obs(at(OID_EXT), Quiescence::Confirmed)),
+    );
+    assert!(matches!(
+        holding.state(),
+        IntentState::Executing(Reconcile::Holding(_))
+    ));
+    assert_eq!(
+        holding.apply(&IntentEvent::AuthoritativeSuccess(
+            SuccessEvidence::LocalCasExitedOk
+        )),
+        Err(IntentRefusal::ObservationHeld)
+    );
+    assert_eq!(
+        holding.apply(&take(2, ref_obs(at(OID1), Quiescence::Confirmed))),
+        Err(IntentRefusal::ObservationHeld)
+    );
+    let committed = step(&holding, IntentEvent::ObservationCommitted);
+    assert!(matches!(
+        phase(&committed),
+        UnknownPhase::ParkedDivergence(_)
+    ));
+}
+
+#[test]
+fn restart_drops_a_held_observation() {
+    let holding = step(
+        &executing(git_ref_target()),
+        take(1, ref_obs(at(OID1), Quiescence::Confirmed)),
+    );
+    let restarted = step(&holding, IntentEvent::DaemonRestarted);
+    assert_eq!(restarted.state().held_observation(), None);
+    assert_eq!(
+        restarted.apply(&IntentEvent::ObservationCommitted),
+        Err(IntentRefusal::NoObservationHeld)
+    );
+}
+
+// A redelivered inconclusive probe must not spend budget twice.
+#[test]
+fn redelivered_probe_does_not_spend_budget() {
+    let unknown = step(&executing(pr_target()), IntentEvent::TimedOut);
+    let probe = take(1, Observation::Pr(PrLookup::NoMatch));
+    let once = step(
+        &step(&unknown, probe.clone()),
+        IntentEvent::ObservationCommitted,
+    );
+    assert_eq!(once.apply(&probe), Err(IntentRefusal::StaleProbe));
+    assert_eq!(
+        once.apply(&IntentEvent::ObservationCommitted),
+        Err(IntentRefusal::NoObservationHeld)
+    );
+    assert!(matches!(
+        phase(&once),
+        UnknownPhase::Probing {
+            inconclusive_probes: 1,
+            ..
+        }
+    ));
+    // Out of order is refused too.
+    let later = step(
+        &step(&once, take(5, Observation::ProbeFailed)),
+        IntentEvent::ObservationCommitted,
+    );
+    assert_eq!(
+        later.apply(&take(3, Observation::ProbeFailed)),
+        Err(IntentRefusal::StaleProbe)
     );
 }
 
@@ -100,14 +199,43 @@ fn blank_rationale_is_unrepresentable() {
     assert!(Rationale::new("  \n").is_err());
 }
 
+// ADR-0001 §2: deletion is a Tombstone, never the all-zero sentinel.
+#[test]
+fn all_zero_oid_is_refused() {
+    assert_eq!(Oid::parse(&"0".repeat(40)), Err(InvalidOid::ZeroSentinel));
+    assert_eq!(Oid::parse(&"0".repeat(64)), Err(InvalidOid::ZeroSentinel));
+    assert_eq!(Oid::parse("0123"), Err(InvalidOid::Malformed));
+}
+
+#[test]
+fn no_op_targets_are_refused_at_admission() {
+    let local = IntentTarget::GitRef {
+        ref_name: RefName::new("refs/tomte/tasks/tm-01"),
+        expected_old: at(OID1),
+        expected_new: oid(OID1),
+    };
+    let remote = IntentTarget::RemotePush {
+        remote: Remote::new("origin"),
+        branch: BranchName::new("tomte/tm-01"),
+        expected_remote_old: at(CANDIDATE),
+        candidate: oid(CANDIDATE),
+    };
+    for target in [local, remote] {
+        assert_eq!(
+            check_journal_admission(&[], &intent("op-1", target)),
+            Err(JournalRefusal::NoOpTarget)
+        );
+    }
+}
+
 // Scenario 7a: a lost push response reconciles from the remote branch OID; an
 // unchanged remote stays unknown.
 #[test]
 fn lost_push_response_reconciles_from_remote_oid() {
     let unknown = step(&executing(push_target()), IntentEvent::TimedOut);
-    let still = step(&unknown, observed(at(REMOTE_OLD), Quiescence::Confirmed));
+    let still = observe(&unknown, ref_obs(at(REMOTE_OLD), Quiescence::Confirmed)).unwrap();
     assert!(matches!(still.state(), IntentState::OutcomeUnknown(_)));
-    let applied = step(&still, observed(at(CANDIDATE), Quiescence::Confirmed));
+    let applied = observe(&still, ref_obs(at(CANDIDATE), Quiescence::Confirmed)).unwrap();
     assert_eq!(
         applied.state(),
         &IntentState::ObservedApplied(AppliedBasis::RemoteObservedAtCandidate)
@@ -127,18 +255,16 @@ fn our_pr(marker: &str, head: u8) -> PrLookup {
 
 // Scenario 7b: a lost PR-creation response is discovered by an unambiguous
 // marker + OID match; absent or ambiguous lookups never settle and park after
-// the probe budget.
+// the probe budget, where a late conclusive lookup still settles.
 #[test]
 fn lost_pr_response_discovers_unambiguous_match_only() {
     let unknown = step(&executing(pr_target()), IntentEvent::TimedOut);
-    let discovered = step(
-        &unknown,
-        IntentEvent::Observed(Observation::Pr(our_pr("op-1", CANDIDATE))),
-    );
+    let discovered = observe(&unknown, Observation::Pr(our_pr("op-1", CANDIDATE))).unwrap();
     assert_eq!(
         discovered.state(),
         &IntentState::ObservedApplied(AppliedBasis::PrDiscovered(PR))
     );
+    assert_eq!(discovered.applied_pr(), Some(PR));
 
     let mut probing = unknown;
     for lookup in [
@@ -146,34 +272,40 @@ fn lost_pr_response_discovers_unambiguous_match_only() {
         PrLookup::Ambiguous,
         our_pr("someone-else", CANDIDATE),
     ] {
-        probing = step(&probing, IntentEvent::Observed(Observation::Pr(lookup)));
+        probing = observe(&probing, Observation::Pr(lookup)).unwrap();
     }
-    assert!(matches!(
-        probing.state(),
-        IntentState::OutcomeUnknown(u) if u.phase == UnknownPhase::ParkedProbeBudget
-    ));
+    assert_eq!(
+        phase(&probing),
+        &UnknownPhase::ParkedProbeBudget(Reconcile::Idle)
+    );
+    let late = observe(&probing, Observation::Pr(our_pr("op-1", CANDIDATE))).unwrap();
+    assert_eq!(
+        late.state(),
+        &IntentState::ObservedApplied(AppliedBasis::PrDiscovered(PR))
+    );
 }
 
-// An early lookup while the request is in flight must not turn the real
-// response that follows into a refused late answer.
+// The Attempt binds the PR intent to its Change by PR number, so an owner
+// resolving a PR creation as applied must name the PR.
 #[test]
-fn inconclusive_probe_during_dispatch_keeps_waiting_for_the_response() {
-    let probed = step(
-        &executing(pr_target()),
-        IntentEvent::Observed(Observation::Pr(PrLookup::NoMatch)),
-    );
-    assert_eq!(probed.state(), &IntentState::Executing);
-    let settled = step(
-        &probed,
-        IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(CANDIDATE),
-        }),
+fn owner_resolving_a_pr_as_applied_must_name_it() {
+    let parked = (0..PROBE_CAP).fold(
+        step(&executing(pr_target()), IntentEvent::TimedOut),
+        |i, _| observe(&i, Observation::Pr(PrLookup::NoMatch)).unwrap(),
     );
     assert_eq!(
-        settled.state(),
-        &IntentState::ObservedApplied(AppliedBasis::PrCreatedResponse(PR))
+        parked.apply(&resolve(OwnerDecision::Applied, OwnerEvidence::None)),
+        Err(IntentRefusal::OwnerEvidenceMismatch)
     );
+    assert_eq!(
+        parked.apply(&resolve(OwnerDecision::NotApplied, OwnerEvidence::Pr(PR))),
+        Err(IntentRefusal::OwnerEvidenceMismatch)
+    );
+    let resolved = step(
+        &parked,
+        resolve(OwnerDecision::Applied, OwnerEvidence::Pr(PR)),
+    );
+    assert_eq!(resolved.applied_pr(), Some(PR));
 }
 
 #[test]
@@ -192,6 +324,25 @@ fn http_500_is_not_a_rejection() {
     assert_eq!(
         rejected.state(),
         &IntentState::ObservedNotApplied(NotAppliedBasis::ForgeRejected(422))
+    );
+}
+
+// An early lookup while the request is in flight must not turn the real
+// response that follows into a refused late answer.
+#[test]
+fn inconclusive_probe_during_dispatch_keeps_waiting_for_the_response() {
+    let probed = observe(&executing(pr_target()), Observation::Pr(PrLookup::NoMatch)).unwrap();
+    assert_eq!(probed.state(), &IntentState::Executing(Reconcile::Idle));
+    let settled = step(
+        &probed,
+        IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
+            pr: PR,
+            head: oid(CANDIDATE),
+        }),
+    );
+    assert_eq!(
+        settled.state(),
+        &IntentState::ObservedApplied(AppliedBasis::PrCreatedResponse(PR))
     );
 }
 
@@ -233,8 +384,10 @@ fn one_unresolved_intent_per_ref_and_retries_supersede_settled_intents() {
         check_journal_admission(&journal, &second),
         Err(JournalRefusal::RefBusy(OpId::new("op-1")))
     );
-    let unrelated = intent("op-3", push_target());
-    assert_eq!(check_journal_admission(&journal, &unrelated), Ok(()));
+    assert_eq!(
+        check_journal_admission(&journal, &intent("op-3", push_target())),
+        Ok(())
+    );
 
     let settled = step(
         &first,
@@ -263,13 +416,16 @@ enum Action {
     GitCasSucceed,
     GitCasFail,
     SettleOk,
+    /// `ObserveRefForReconcile`.
     Observe,
+    /// `CommitObservedSettlement`.
+    Commit,
     DaemonCrash,
     TimedOut,
     ProbeFailed,
     OwnerResolve(OwnerDecision),
     ExternalOwnerEdit(u8),
-    /// Re-deliver the previous event (duplicates, retries).
+    /// Re-deliver the previous event verbatim (duplicates, retries).
     Duplicate,
 }
 
@@ -279,8 +435,11 @@ fn action() -> impl Strategy<Value = Action> {
         Just(Action::GitCasSucceed),
         Just(Action::GitCasFail),
         Just(Action::SettleOk),
+        Just(Action::SettleOk),
         Just(Action::Observe),
         Just(Action::Observe),
+        Just(Action::Commit),
+        Just(Action::Commit),
         Just(Action::DaemonCrash),
         Just(Action::TimedOut),
         Just(Action::ProbeFailed),
@@ -290,15 +449,25 @@ fn action() -> impl Strategy<Value = Action> {
         ]
         .prop_map(Action::OwnerResolve),
         prop_oneof![Just(OID0), Just(OID1), Just(OID_EXT)].prop_map(Action::ExternalOwnerEdit),
+        Just(Action::ExternalOwnerEdit(OID0)),
         Just(Action::Duplicate),
     ]
 }
 
+/// The world and the TLA ghost variables, maintained by the test from the
+/// world's own facts rather than from the machine's claims.
 struct World {
     git_ref: RefValue,
     proc: Proc,
+    next_probe: u64,
+    /// `everApplied`: the CAS wrote Oid1.
     ever_applied: bool,
+    /// `everObservedExt`: a commit settled from a held observation of neither
+    /// expected value.
     ever_observed_ext: bool,
+    /// `settleBasis` for the applied settlement, judged at the settling step.
+    applied_basis_ok: bool,
+    accepted_commits: u8,
 }
 
 impl World {
@@ -311,15 +480,24 @@ impl World {
     }
 }
 
+fn is_expected(value: &RefValue) -> bool {
+    value == &at(OID0) || value == &at(OID1)
+}
+
 proptest! {
     #![proptest_config(config())]
 
     /// The Rust machine, driven by honest evidence from a world that runs the
-    /// TLA actions in any order (crashes at any point, owner edits at any
-    /// point, duplicates), keeps every `IntentJournal.tla` safety invariant.
+    /// TLA actions in any order (crashes, owner edits and duplicates at any
+    /// point, observe and commit as separate steps), keeps every
+    /// `IntentJournal.tla` safety invariant after every action, including
+    /// world-only actions and refused events.
     #[test]
-    fn git_ref_intent_keeps_tla_invariants(actions in proptest::collection::vec(action(), 0..40)) {
-        let mut world = World { git_ref: at(OID0), proc: Proc::Idle, ever_applied: false, ever_observed_ext: false };
+    fn git_ref_intent_keeps_tla_invariants(actions in proptest::collection::vec(action(), 0..50)) {
+        let mut world = World {
+            git_ref: at(OID0), proc: Proc::Idle, next_probe: 1, ever_applied: false,
+            ever_observed_ext: false, applied_basis_ok: true, accepted_commits: 0,
+        };
         let mut machine = intent("op-1", git_ref_target());
         let mut last: Option<IntentEvent> = None;
 
@@ -344,18 +522,27 @@ proptest! {
                     }
                     None
                 }
-                // Only the daemon that spawned the child sees its exit status.
+                // The daemon that spawned the child reports its exit status
+                // whenever it sees one, held observation or not.
                 Action::SettleOk => (world.proc == Proc::ExitedOk
-                    && machine.state() == &IntentState::Executing)
+                    && matches!(machine.state(), IntentState::Executing(_)))
                     .then_some(IntentEvent::AuthoritativeSuccess(SuccessEvidence::LocalCasExitedOk)),
-                Action::Observe => Some(observed(world.git_ref.clone(), world.quiescence())),
+                Action::Observe => {
+                    world.next_probe += 1;
+                    Some(take(world.next_probe, ref_obs(world.git_ref.clone(), world.quiescence())))
+                }
+                Action::Commit => Some(IntentEvent::ObservationCommitted),
                 Action::DaemonCrash => Some(IntentEvent::DaemonRestarted),
                 Action::TimedOut => Some(IntentEvent::TimedOut),
-                Action::ProbeFailed => Some(IntentEvent::Observed(Observation::ProbeFailed)),
+                Action::ProbeFailed => {
+                    world.next_probe += 1;
+                    Some(take(world.next_probe, Observation::ProbeFailed))
+                }
                 Action::OwnerResolve(decision) => Some(IntentEvent::OwnerResolved {
                     decision,
                     rationale: rationale(),
                     local_child: world.quiescence(),
+                    evidence: OwnerEvidence::None,
                 }),
                 Action::ExternalOwnerEdit(n) => {
                     world.git_ref = at(n);
@@ -363,51 +550,74 @@ proptest! {
                 }
                 Action::Duplicate => last.clone(),
             };
-            let Some(event) = event else { continue };
-            last = Some(event.clone());
 
-            let before = machine.clone();
-            let Ok(after) = machine.apply(&event) else { continue };
+            if let Some(event) = event {
+                last = Some(event.clone());
+                let before = machine.clone();
+                if let Ok(after) = machine.apply(&event) {
+                    // Terminal intents are immutable.
+                    prop_assert!(!before.state().is_terminal(), "terminal accepted {:?}", event);
+                    // TimedOut is not Failed.
+                    if matches!(event, IntentEvent::TimedOut | IntentEvent::AmbiguousError | IntentEvent::DaemonRestarted) {
+                        prop_assert!(!after.state().is_terminal());
+                    }
+                    // NoSettlementIgnoresObservation: a dispatch response
+                    // never settles over a held observation.
+                    if matches!(event, IntentEvent::AuthoritativeSuccess(_) | IntentEvent::AuthoritativeRejection(_)) {
+                        prop_assert_eq!(before.state().held_observation(), None);
+                    }
+                    if before.state() == &IntentState::Pending && matches!(after.state(), IntentState::Executing(_)) {
+                        world.proc = Proc::Running;
+                    }
+                    if event == IntentEvent::ObservationCommitted {
+                        world.accepted_commits = world.accepted_commits.saturating_add(1);
+                        if let Some(Observation::Ref { value, .. }) = before.state().held_observation()
+                            && !is_expected(value)
+                        {
+                            world.ever_observed_ext = true;
+                        }
+                    }
+                    // AppliedHasBasis, judged from the world at the settling step.
+                    if let IntentState::ObservedApplied(basis) = after.state() {
+                        world.applied_basis_ok = match basis {
+                            AppliedBasis::LocalCasExitedOk => world.ever_applied && world.proc == Proc::ExitedOk,
+                            AppliedBasis::RefObservedAtNew => matches!(
+                                before.state().held_observation(),
+                                Some(Observation::Ref { value, local_child: Quiescence::Confirmed }) if value == &at(OID1)
+                            ),
+                            _ => false,
+                        };
+                    }
+                    machine = after;
+                }
+            }
 
-            // Spawning follows only an admitted dispatch.
-            if before.state() == &IntentState::Pending && after.state() == &IntentState::Executing {
-                world.proc = Proc::Running;
-            }
-            if let IntentEvent::Observed(Observation::Ref { value, .. }) = &event
-                && value != &at(OID0) && value != &at(OID1)
-            {
-                world.ever_observed_ext = true;
-            }
-
-            // Terminal intents are immutable.
-            prop_assert!(!before.state().is_terminal());
-            // TimedOut is not Failed: these never settle.
-            if matches!(event, IntentEvent::TimedOut | IntentEvent::AmbiguousError | IntentEvent::DaemonRestarted) {
-                prop_assert!(!after.state().is_terminal());
-            }
+            // Invariants over the current state, after every action.
+            let state = machine.state();
             // NoSettleNotAppliedWhileRunning.
-            if matches!(after.state(), IntentState::ObservedNotApplied(_)) {
+            if matches!(state, IntentState::ObservedNotApplied(_)) {
                 prop_assert_ne!(world.proc, Proc::Running);
             }
             // NoSilentOverwriteOnDivergence.
             if world.ever_observed_ext {
-                prop_assert!(matches!(after.state(), IntentState::OutcomeUnknown(_) | IntentState::ResolvedByOwner(_)));
+                prop_assert!(matches!(state, IntentState::OutcomeUnknown(_) | IntentState::ResolvedByOwner(_)));
             }
-            // AppliedHasBasis.
-            if let IntentState::ObservedApplied(basis) = after.state() {
-                match basis {
-                    AppliedBasis::LocalCasExitedOk => prop_assert!(world.ever_applied),
-                    AppliedBasis::RefObservedAtNew => prop_assert_eq!(&world.git_ref, &at(OID1)),
-                    other => prop_assert!(false, "basis {:?} is not a Git ref basis", other),
-                }
+            if matches!(state, IntentState::ObservedApplied(_)) {
+                prop_assert!(world.applied_basis_ok);
             }
-            if let IntentState::ObservedNotApplied(basis) = after.state() {
-                prop_assert!(matches!(
-                    basis,
-                    NotAppliedBasis::RefObservedAtOld | NotAppliedBasis::FencedBeforeDispatch(_)
-                ));
+            if let IntentState::ObservedNotApplied(basis) = state {
+                prop_assert!(matches!(basis, NotAppliedBasis::RefObservedAtOld | NotAppliedBasis::FencedBeforeDispatch(_)));
             }
-            machine = after;
+            if state.is_terminal() {
+                prop_assert_eq!(state.held_observation(), None);
+            }
+            // The probe budget counts committed probes only.
+            if let IntentState::OutcomeUnknown(u) = state
+                && let UnknownPhase::Probing { inconclusive_probes, .. } = u.phase
+            {
+                prop_assert!(inconclusive_probes <= world.accepted_commits);
+                prop_assert!(inconclusive_probes < PROBE_CAP);
+            }
         }
     }
 }
@@ -430,7 +640,8 @@ fn any_ref_value() -> impl Strategy<Value = RefValue> {
     ]
 }
 
-/// Any event, including mismatched evidence for the target kind.
+/// Any event, including mismatched evidence, stale probe numbers and
+/// duplicated commits.
 fn any_event() -> impl Strategy<Value = IntentEvent> {
     let admission = prop_oneof![
         Just(Admission::Admitted),
@@ -470,6 +681,7 @@ fn any_event() -> impl Strategy<Value = IntentEvent> {
         lookup.prop_map(Observation::Pr),
         Just(Observation::ProbeFailed),
     ];
+    let evidence = prop_oneof![Just(OwnerEvidence::None), Just(OwnerEvidence::Pr(PR))];
     prop_oneof![
         admission.prop_map(IntentEvent::Dispatch),
         success.prop_map(IntentEvent::AuthoritativeSuccess),
@@ -477,19 +689,25 @@ fn any_event() -> impl Strategy<Value = IntentEvent> {
         Just(IntentEvent::TimedOut),
         Just(IntentEvent::AmbiguousError),
         Just(IntentEvent::DaemonRestarted),
-        observation.prop_map(IntentEvent::Observed),
+        (1u64..12, observation).prop_map(|(probe, observation)| take(probe, observation)),
+        Just(IntentEvent::ObservationCommitted),
+        Just(IntentEvent::ObservationCommitted),
         (
             prop_oneof![
                 Just(OwnerDecision::Applied),
                 Just(OwnerDecision::NotApplied)
             ],
-            any_quiescence()
+            any_quiescence(),
+            evidence
         )
-            .prop_map(|(decision, local_child)| IntentEvent::OwnerResolved {
-                decision,
-                rationale: rationale(),
-                local_child
-            }),
+            .prop_map(
+                |(decision, local_child, evidence)| IntentEvent::OwnerResolved {
+                    decision,
+                    rationale: rationale(),
+                    local_child,
+                    evidence
+                }
+            ),
     ]
 }
 
@@ -505,43 +723,47 @@ proptest! {
     #![proptest_config(config())]
 
     /// Over arbitrary event streams (out of order, duplicated, mismatched),
-    /// settlement always rests on evidence valid for the target kind.
+    /// settlement always rests on evidence valid for the target kind, probes
+    /// are taken in strictly increasing order, and divergence is sticky.
     #[test]
-    fn settlement_rests_on_target_evidence(target in any_target(), events in proptest::collection::vec(any_event(), 0..40)) {
+    fn settlement_rests_on_target_evidence(target in any_target(), events in proptest::collection::vec(any_event(), 0..50)) {
         let mut machine = intent("op-1", target.clone());
         let mut diverged = false;
+        let mut taken: Vec<u64> = Vec::new();
         for event in events {
             let Ok(after) = machine.apply(&event) else { continue };
             prop_assert!(!machine.state().is_terminal(), "terminal intent accepted {:?}", event);
-
+            if let IntentEvent::ObservationTaken { probe, .. } = &event {
+                prop_assert!(taken.iter().all(|t| *t < probe.0), "probe {:?} reused or out of order", probe);
+                taken.push(probe.0);
+            }
             if let IntentState::OutcomeUnknown(u) = after.state() {
-                if let UnknownPhase::Probing { inconclusive_probes } = u.phase {
+                if let UnknownPhase::Probing { inconclusive_probes, .. } = u.phase {
                     prop_assert!(inconclusive_probes < PROBE_CAP);
+                    prop_assert!(usize::from(inconclusive_probes) <= taken.len());
                 }
                 if matches!(u.phase, UnknownPhase::ParkedDivergence(_)) {
                     diverged = true;
                 }
             }
-            // Divergence is sticky: only the owner settles it.
             if diverged {
                 prop_assert!(matches!(after.state(), IntentState::OutcomeUnknown(_) | IntentState::ResolvedByOwner(_)));
             }
             if after.state().is_terminal() {
                 let ok = match (&target, after.state()) {
-                    (_, IntentState::ResolvedByOwner(_)) => true,
+                    (IntentTarget::PrCreate { .. }, IntentState::ResolvedByOwner(r)) => {
+                        (r.decision == OwnerDecision::Applied) == matches!(r.evidence, OwnerEvidence::Pr(_))
+                    }
+                    (_, IntentState::ResolvedByOwner(r)) => r.evidence == OwnerEvidence::None,
                     (_, IntentState::ObservedNotApplied(NotAppliedBasis::FencedBeforeDispatch(_))) => true,
                     (IntentTarget::GitRef { .. }, IntentState::ObservedApplied(b)) => {
                         matches!(b, AppliedBasis::LocalCasExitedOk | AppliedBasis::RefObservedAtNew)
                     }
-                    (IntentTarget::GitRef { .. }, IntentState::ObservedNotApplied(b)) => {
-                        *b == NotAppliedBasis::RefObservedAtOld
-                    }
+                    (IntentTarget::GitRef { .. }, IntentState::ObservedNotApplied(b)) => *b == NotAppliedBasis::RefObservedAtOld,
                     (IntentTarget::RemotePush { .. }, IntentState::ObservedApplied(b)) => {
                         matches!(b, AppliedBasis::PushReportedOk | AppliedBasis::RemoteObservedAtCandidate)
                     }
-                    (IntentTarget::RemotePush { .. }, IntentState::ObservedNotApplied(b)) => {
-                        *b == NotAppliedBasis::RemoteRejectedPush
-                    }
+                    (IntentTarget::RemotePush { .. }, IntentState::ObservedNotApplied(b)) => *b == NotAppliedBasis::RemoteRejectedPush,
                     (IntentTarget::PrCreate { .. }, IntentState::ObservedApplied(b)) => {
                         matches!(b, AppliedBasis::PrCreatedResponse(_) | AppliedBasis::PrDiscovered(_))
                     }
