@@ -1,4 +1,3 @@
-/* Brand tokens: docs/plan.md section 1 (warm paper instrument / night-watch slate). */
 /* Brand tokens: docs/plan.md section 1. Each pair is light-dark(warm paper instrument, night-watch slate).
    color-scheme follows prefers-color-scheme unless the toggle pins data-theme. */
 :root {
@@ -99,6 +98,7 @@ pre {
   background: var(--code-bg);
   border: 1px solid var(--rule);
   font-size: 0.86em;
+  white-space: nowrap;
 }
 
 ::selection {
@@ -113,7 +113,6 @@ pre {
 }
 
 html {
-  scrollbar-color: var(--rule-strong) var(--paper);
   accent-color: var(--accent);
   caret-color: var(--accent);
 }

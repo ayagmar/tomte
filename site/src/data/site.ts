@@ -1,12 +1,30 @@
-// Single source for facts the page repeats: repo URL, release status and
-// install commands.
+// Single source for facts the page repeats: repo URL, project status and
+// install commands. Update `release` and `installMethods` as part of each
+// release (see site/README.md).
 
 export const repoUrl = "https://github.com/ayagmar/tomte";
 
 export const release = {
   version: "v0.0.1",
-  status: "in progress",
+  published: false,
 } as const;
+
+// What exists today, what v0.0.1 must prove, and what later slices add.
+// Backticks mark code spans.
+export const status = [
+  {
+    stage: "Now",
+    text: "Early Slice 1. The CLI implements `tomte --version` and nothing else yet.",
+  },
+  {
+    stage: `${release.version} target`,
+    text: "A single-task Linux core, verified against 12 crash and reconciliation scenarios on a disposable synthetic Git fixture. A human lands every change.",
+  },
+  {
+    stage: "Later",
+    text: "Parallel review and CI lanes (S2), unattended overnight shifts (S3), autonomous landing behind the merge queue (S5).",
+  },
+] as const;
 
 export interface InstallMethod {
   id: string;

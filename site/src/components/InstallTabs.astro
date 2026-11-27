@@ -23,15 +23,13 @@ import { installMethods } from "../data/site";
       <div class="panel" role="tabpanel" id={`panel-${m.id}`} aria-labelledby={`tab-${m.id}`} hidden={i !== 0}>
         <div class="command">
           <pre tabindex="0"><code><span class="prompt" aria-hidden="true">$ </span><span data-command>{m.command.split(" ").map((token, t) => <>{t > 0 && " "}<span class="token">{token}</span></>)}</span></code></pre>
-          <button type="button" class="copy" data-copy aria-label={`Copy ${m.label} command`}>
-            <span data-copy-label>Copy</span>
-          </button>
+          <button type="button" class="copy" data-copy aria-label={`Copy ${m.label} command`}>Copy</button>
         </div>
         <p class="note">{m.note}</p>
       </div>
     ))
   }
-  <p class="visually-hidden" aria-live="polite" data-copy-status></p>
+  <p class="copy-status" role="status" data-copy-status></p>
 </div>
 
 <script>
@@ -67,24 +65,26 @@ import { installMethods } from "../data/site";
     });
 
     for (const button of root.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
-      const label = button.querySelector<HTMLElement>("[data-copy-label]");
       const command = button.parentElement?.querySelector<HTMLElement>("[data-command]")?.textContent ?? "";
       let reset: number | undefined;
+      // The visible label stays "Copy"; the outcome is announced through the live region.
       button.addEventListener("click", async () => {
-        let message: string;
+        let copied: boolean;
         try {
           await navigator.clipboard.writeText(command);
-          message = "Copied";
+          copied = true;
         } catch {
-          message = "Select and copy";
+          copied = false;
         }
-        if (label) label.textContent = message;
-        if (status) status.textContent = message === "Copied" ? "Command copied to clipboard" : "Clipboard unavailable. Select the command and copy it.";
-        button.dataset["state"] = message === "Copied" ? "done" : "error";
+        if (status) {
+          status.textContent = "";
+          status.textContent = copied ? "Copied" : "Select and copy";
+        }
+        button.dataset["state"] = copied ? "done" : "error";
         window.clearTimeout(reset);
         reset = window.setTimeout(() => {
-          if (label) label.textContent = "Copy";
           delete button.dataset["state"];
+          if (status) status.textContent = "";
         }, 1800);
       });
     }
@@ -186,6 +186,14 @@ import { installMethods } from "../data/site";
     background: var(--accent);
     border-color: var(--accent);
     color: var(--on-accent);
+  }
+  .copy-status {
+    min-height: 1.5rem;
+    margin: 0;
+    padding: 0 1rem 0.6rem;
+    color: var(--accent);
+    font-size: 0.8125rem;
+    font-weight: 500;
   }
   .note {
     margin-top: 0.7rem;

@@ -3,7 +3,7 @@ import Base from "../layouts/Base.astro";
 import Lantern from "../components/Lantern.astro";
 import ThemeToggle from "../components/ThemeToggle.astro";
 import InstallTabs from "../components/InstallTabs.astro";
-import { repoUrl, release } from "../data/site";
+import { repoUrl, release, status } from "../data/site";
 
 const shift = [
   {
@@ -20,7 +20,7 @@ const shift = [
     clock: "02:14",
     title: "Finish work instead of starting it",
     body: [
-      "Reviewer and CI capacity is reserved before another builder starts. Every push runs independent review and draft CI against the same immutable candidate, and neither lane's success hides the other's failure.",
+      "Reviewer and CI capacity is reserved before another builder starts. Every push runs independent review and eligible draft CI against the same immutable candidate, and neither lane's success hides the other's failure.",
       "A failing check goes straight back to the builder that owns it. An ambiguous retry is reconciled, not guessed. A product question parks only its own item while the rest keeps moving.",
     ],
   },
@@ -30,7 +30,7 @@ const shift = [
     title: "Ten seconds to know where you stand",
     body: [
       "The handoff answers three questions in order: what shipped, what needs me, is it safe to leave running. Recovered incidents sit underneath instead of in the inbox.",
-      "A head that passed both lanes is eligible to advance, not authorized to land. Delivery counts only after the forge reports the actual merge.",
+      "A head that passed both lanes is eligible to advance, not authorized to land. Delivery counts only once LandingObserved (the forge's record of the actual merge) and the task's acceptance conditions both hold.",
     ],
   },
 ];
@@ -111,11 +111,21 @@ const quickstart = [
         <Lantern size={88} class="hero-mark" label="Tomte Hooded Lantern mark" />
         <h1 id="hero-title">Agents write the code. Evidence decides what lands.</h1>
         <p class="lede">
-          Tomte is a change authorization engine that happens to employ coding agents. It runs a shift
-          of work while you are away and is built to finish that shift usefully, not to keep agents busy.
-          After a crash, a disconnect or a moved base branch, it still says exactly what remains
-          authorized, and refuses everything else.
+          Tomte is a change authorization engine that happens to employ coding agents. It is designed
+          to run a shift of work while you are away and to finish that shift usefully, not to keep agents
+          busy. After a crash, a disconnect or a moved base branch, it must still say exactly what remains
+          authorized, and refuse everything else.
         </p>
+        <dl class="status" aria-label="Project status">
+          {
+            status.map((s) => (
+              <div>
+                <dt>{s.stage}</dt>
+                <dd>{inline(s.text).map((p) => (p.code ? <code>{p.part}</code> : p.part))}</dd>
+              </div>
+            ))
+          }
+        </dl>
         <p class="actions">
           <a class="button primary" href="#install">Install</a>
           <a class="button" href={repoUrl}>Source on GitHub</a>
@@ -125,8 +135,12 @@ const quickstart = [
         <h2 class="panel-title">Install</h2>
         <InstallTabs />
         <p class="release">
-          <span class="dot" aria-hidden="true"></span>Pre-release: <strong>{release.version}</strong> is {release.status}.
-          These commands work once it is tagged. Linux only, x86_64 and aarch64.
+          <span class="dot" aria-hidden="true"></span>{
+            release.published
+              ? <>Latest release: <strong>{release.version}</strong>.</>
+              : <>Not published yet. Release binaries and the crates.io and npm packages become available
+                  once <strong>{release.version}</strong> is published.</>
+          } Linux only, x86_64 and aarch64.
         </p>
       </div>
     </section>
@@ -156,8 +170,8 @@ const quickstart = [
           }
         </ol>
         <p class="scope">
-          This is the roadmap. Slice 1 ({release.version}) ships the durable single-task core underneath
-          it, and a human lands every change.
+          This is the roadmap, not shipped behavior. Unattended overnight shifts arrive in S3. Slice 1
+          ({release.version}) builds the durable single-task core underneath them, and a human lands every change.
         </p>
       </div>
     </section>
@@ -165,7 +179,7 @@ const quickstart = [
     <section class="guarantees wrap" id="guarantees" aria-labelledby="guarantees-title">
       <div class="section-head">
         <h2 id="guarantees-title">What holds when things go wrong</h2>
-        <p>These are the rules the S1 core is built and tested against: twelve crash and reconciliation scenarios run against the release binary.</p>
+        <p>These are the rules the S1 core is being built against. {release.version} ships only when all twelve crash and reconciliation scenarios pass against the release binary.</p>
       </div>
       <dl class="rules">
         {
@@ -192,7 +206,7 @@ tm-4k2f  push intent      <span class="state">OutcomeUnknown</span>
       <div class="wrap">
         <div class="section-head">
           <h2 id="quickstart-title">S1 quickstart</h2>
-          <p>The {release.version} command line, run in a Git repository on a Linux host with systemd and bubblewrap.</p>
+          <p>The command line planned for {release.version}, run in a Git repository on a Linux host with systemd and bubblewrap. None of these commands exist yet; today the CLI answers only <code>tomte --version</code>.</p>
         </div>
         <ol class="steps">
           {
@@ -336,6 +350,28 @@ tm-4k2f  push intent      <span class="state">OutcomeUnknown</span>
     margin-top: 0.9rem;
     color: var(--ink-2);
     font-size: 0.875rem;
+  }
+  .status {
+    display: grid;
+    gap: 0.5rem;
+    margin: 1.75rem 0 0;
+    max-width: 54ch;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--rule);
+    font-size: 0.9375rem;
+  }
+  .status div {
+    display: grid;
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    gap: 1rem;
+  }
+  .status dt {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .status dd {
+    margin: 0;
+    color: var(--ink-2);
   }
   .release strong {
     color: var(--ink);
