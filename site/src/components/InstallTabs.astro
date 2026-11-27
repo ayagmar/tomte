@@ -1,0 +1,195 @@
+---
+import { installMethods } from "../data/site";
+---
+<div class="install" data-install>
+  <div class="tablist" role="tablist" aria-label="Install method">
+    {
+      installMethods.map((m, i) => (
+        <button
+          type="button"
+          role="tab"
+          id={`tab-${m.id}`}
+          aria-controls={`panel-${m.id}`}
+          aria-selected={i === 0 ? "true" : "false"}
+          tabindex={i === 0 ? 0 : -1}
+        >
+          {m.label}
+        </button>
+      ))
+    }
+  </div>
+  {
+    installMethods.map((m, i) => (
+      <div class="panel" role="tabpanel" id={`panel-${m.id}`} aria-labelledby={`tab-${m.id}`} hidden={i !== 0}>
+        <div class="command">
+          <pre tabindex="0"><code><span class="prompt" aria-hidden="true">$ </span><span data-command>{m.command.split(" ").map((token, t) => <>{t > 0 && " "}<span class="token">{token}</span></>)}</span></code></pre>
+          <button type="button" class="copy" data-copy aria-label={`Copy ${m.label} command`}>
+            <span data-copy-label>Copy</span>
+          </button>
+        </div>
+        <p class="note">{m.note}</p>
+      </div>
+    ))
+  }
+  <p class="visually-hidden" aria-live="polite" data-copy-status></p>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>("[data-install]")) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const status = root.querySelector<HTMLElement>("[data-copy-status]");
+
+    const select = (index: number, focus: boolean) => {
+      tabs.forEach((tab, i) => {
+        const on = i === index;
+        tab.setAttribute("aria-selected", String(on));
+        tab.tabIndex = on ? 0 : -1;
+        const panel = document.getElementById(tab.getAttribute("aria-controls") ?? "");
+        if (panel) panel.hidden = !on;
+        if (on && focus) tab.focus();
+      });
+    };
+
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => select(i, false));
+      tab.addEventListener("keydown", (event) => {
+        const last = tabs.length - 1;
+        const target =
+          event.key === "ArrowRight" ? (i === last ? 0 : i + 1)
+          : event.key === "ArrowLeft" ? (i === 0 ? last : i - 1)
+          : event.key === "Home" ? 0
+          : event.key === "End" ? last
+          : null;
+        if (target === null) return;
+        event.preventDefault();
+        select(target, true);
+      });
+    });
+
+    for (const button of root.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
+      const label = button.querySelector<HTMLElement>("[data-copy-label]");
+      const command = button.parentElement?.querySelector<HTMLElement>("[data-command]")?.textContent ?? "";
+      let reset: number | undefined;
+      button.addEventListener("click", async () => {
+        let message: string;
+        try {
+          await navigator.clipboard.writeText(command);
+          message = "Copied";
+        } catch {
+          message = "Select and copy";
+        }
+        if (label) label.textContent = message;
+        if (status) status.textContent = message === "Copied" ? "Command copied to clipboard" : "Clipboard unavailable. Select the command and copy it.";
+        button.dataset["state"] = message === "Copied" ? "done" : "error";
+        window.clearTimeout(reset);
+        reset = window.setTimeout(() => {
+          if (label) label.textContent = "Copy";
+          delete button.dataset["state"];
+        }, 1800);
+      });
+    }
+  }
+</script>
+
+<style>
+  .install {
+    border: 1px solid var(--rule);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .tablist {
+    display: flex;
+    gap: 0.25rem;
+    padding: 0.4rem 0.4rem 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  [role="tab"] {
+    position: relative;
+    padding: 0.55rem 0.85rem 0.65rem;
+    border: 0;
+    background: none;
+    color: var(--ink-2);
+    font: 500 0.875rem/1 var(--mono);
+    cursor: pointer;
+    transition: color var(--dur) var(--ease);
+  }
+  [role="tab"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0.6rem -1px;
+    height: 2px;
+    background: var(--accent);
+    transform: scaleX(0);
+    transition: transform var(--dur) var(--ease);
+  }
+  [role="tab"]:hover {
+    color: var(--ink);
+  }
+  [role="tab"][aria-selected="true"] {
+    color: var(--ink);
+  }
+  [role="tab"][aria-selected="true"]::after {
+    transform: scaleX(1);
+  }
+  [role="tab"]:focus-visible {
+    outline-offset: -2px;
+  }
+  .panel {
+    padding: 1rem;
+  }
+  .command {
+    display: flex;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+  pre {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: 0.8rem 0.9rem;
+    border-radius: 8px;
+    background: var(--code-bg);
+    font-size: 0.875rem;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    line-height: 1.5;
+  }
+  /* Wrap between tokens only, so a flag like --tlsv1.2 never splits at its hyphen. */
+  .token {
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .prompt {
+    color: var(--ink-2);
+    user-select: none;
+  }
+  .copy {
+    flex: none;
+    align-self: flex-start;
+    height: 2.6rem;
+    min-width: 5.5rem;
+    padding: 0 0.9rem;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ink);
+    font: 500 0.8125rem/1 var(--sans);
+    cursor: pointer;
+    transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+  }
+  .copy:hover {
+    border-color: var(--accent);
+  }
+  .copy[data-state="done"] {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  .note {
+    margin-top: 0.7rem;
+    color: var(--ink-2);
+    font-size: 0.875rem;
+  }
+</style>

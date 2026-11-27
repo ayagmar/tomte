@@ -1,0 +1,581 @@
+---
+import Base from "../layouts/Base.astro";
+import Lantern from "../components/Lantern.astro";
+import ThemeToggle from "../components/ThemeToggle.astro";
+import InstallTabs from "../components/InstallTabs.astro";
+import { repoUrl, release } from "../data/site";
+
+const shift = [
+  {
+    phase: "Daytime",
+    clock: "17:40",
+    title: "Name the outcome, rehearse the night",
+    body: [
+      "You say what you want and how you will recognize it. A planner checks dependencies, acceptance criteria and scope. Missing product judgment comes back as one concrete question.",
+      "Before you leave, a rehearsal runs the real admission rules against current capacity: what can finish by morning if the laptop is unavailable? You authorize the bounded shift once. Outages can narrow it, never widen it.",
+    ],
+  },
+  {
+    phase: "Overnight",
+    clock: "02:14",
+    title: "Finish work instead of starting it",
+    body: [
+      "Reviewer and CI capacity is reserved before another builder starts. Every push runs independent review and draft CI against the same immutable candidate, and neither lane's success hides the other's failure.",
+      "A failing check goes straight back to the builder that owns it. An ambiguous retry is reconciled, not guessed. A product question parks only its own item while the rest keeps moving.",
+    ],
+  },
+  {
+    phase: "Morning",
+    clock: "08:05",
+    title: "Ten seconds to know where you stand",
+    body: [
+      "The handoff answers three questions in order: what shipped, what needs me, is it safe to leave running. Recovered incidents sit underneath instead of in the inbox.",
+      "A head that passed both lanes is eligible to advance, not authorized to land. Delivery counts only after the forge reports the actual merge.",
+    ],
+  },
+];
+
+const guarantees = [
+  {
+    term: "Single authority per fact",
+    code: false,
+    body: "Git task refs own task specs. SQLite owns execution state and the journal. The forge owns pull requests and merges. There is no pretend two-phase commit between them: every ref update is journaled with its expected old and new object IDs first, and recovery reconciles what it can observe. If a ref moved in a way Tomte did not write, it raises an incident and leaves your work alone.",
+  },
+  {
+    term: "Fail-closed Linux isolation",
+    code: false,
+    body: "Every agent process starts through one registered Launch path with an explicit isolation manifest: bubblewrap namespaces, Landlock, a systemd scope and a private Git clone. If the host cannot enforce the manifest, the launch does not start. No forge or SSH credentials enter a launch. Outbound network is allowed in S1 and disclosed by `tomte init`.",
+  },
+  {
+    term: "TimedOut ≠ Failed",
+    code: true,
+    body: "A push or API call that times out may still have happened. Tomte records it as `OutcomeUnknown` and waits for an authoritative observer, such as the remote ref or the forge, to settle it. An agent saying it pushed settles nothing.",
+  },
+  {
+    term: "tomte why",
+    code: true,
+    body: "Any state can be explained from the persisted record: why an item is authorized, parked or refused, and what wakes it next. The explanation comes from the same core state machines that made the decision.",
+  },
+];
+
+// Backticks in copy mark code spans.
+const inline = (text: string) => text.split("`").map((part, i) => ({ part, code: i % 2 === 1 }));
+
+const quickstart = [
+  {
+    command: "tomte init",
+    body: "Sets up Tomte for the current repository and lists which hosted model providers will receive source, prompts and tool output.",
+  },
+  {
+    command: 'tomte try "Add a --json flag to the status command"',
+    body: "Starts one task: an isolated builder launch on a private clone, a brokered branch push and a pull request.",
+  },
+  {
+    command: "tomte status",
+    body: "Shows each active item with its next action and what will wake it.",
+  },
+  {
+    command: "tomte why <task>",
+    body: "Explains the current state from the journal, including outcomes that are still unknown.",
+  },
+  {
+    command: "tomte stop",
+    body: "Revokes launch tokens before stopping every launch scope, even when SQLite is wedged or the state disk is full.",
+  },
+];
+---
+<Base
+  title="Tomte: change authorization from evidence"
+  description="Tomte is a local-first Rust engine that employs coding agents and authorizes changes from evidence, not from agent claims. Linux first."
+>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href={import.meta.env.BASE_URL} aria-label="Tomte home">
+        <Lantern size={26} />
+        <span>Tomte</span>
+      </a>
+      <nav aria-label="Sections">
+        <a href="#shift">Shift</a>
+        <a href="#guarantees">Guarantees</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href={repoUrl}>GitHub</a>
+      </nav>
+      <ThemeToggle />
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <Lantern size={88} class="hero-mark" label="Tomte Hooded Lantern mark" />
+        <h1 id="hero-title">Agents write the code. Evidence decides what lands.</h1>
+        <p class="lede">
+          Tomte is a change authorization engine that happens to employ coding agents. It runs a shift
+          of work while you are away and is built to finish that shift usefully, not to keep agents busy.
+          After a crash, a disconnect or a moved base branch, it still says exactly what remains
+          authorized, and refuses everything else.
+        </p>
+        <p class="actions">
+          <a class="button primary" href="#install">Install</a>
+          <a class="button" href={repoUrl}>Source on GitHub</a>
+        </p>
+      </div>
+      <div class="hero-install" id="install">
+        <h2 class="panel-title">Install</h2>
+        <InstallTabs />
+        <p class="release">
+          <span class="dot" aria-hidden="true"></span>Pre-release: <strong>{release.version}</strong> is {release.status}.
+          These commands work once it is tagged. Linux only, x86_64 and aarch64.
+        </p>
+      </div>
+    </section>
+
+    <section class="shift" id="shift" aria-labelledby="shift-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="shift-title">One shift, start to finish</h2>
+          <p>
+            The design target is a whole working night. Every active item has a next action, someone
+            accountable for it, and a condition or deadline that wakes it. Otherwise it is parked with a
+            reason. Waiting for CI is fine. Waiting for someone to notice CI finished is a defect.
+          </p>
+        </div>
+        <ol class="timeline">
+          {
+            shift.map((s) => (
+              <li>
+                <p class="clock">
+                  <time>{s.clock}</time>
+                  <span>{s.phase}</span>
+                </p>
+                <h3>{s.title}</h3>
+                {s.body.map((para) => <p>{para}</p>)}
+              </li>
+            ))
+          }
+        </ol>
+        <p class="scope">
+          This is the roadmap. Slice 1 ({release.version}) ships the durable single-task core underneath
+          it, and a human lands every change.
+        </p>
+      </div>
+    </section>
+
+    <section class="guarantees wrap" id="guarantees" aria-labelledby="guarantees-title">
+      <div class="section-head">
+        <h2 id="guarantees-title">What holds when things go wrong</h2>
+        <p>These are the rules the S1 core is built and tested against: twelve crash and reconciliation scenarios run against the release binary.</p>
+      </div>
+      <dl class="rules">
+        {
+          guarantees.map((g) => (
+            <div class="rule">
+              <dt>{g.code ? <code>{g.term}</code> : g.term}</dt>
+              <dd>{inline(g.body).map((s) => (s.code ? <code>{s.part}</code> : s.part))}</dd>
+            </div>
+          ))
+        }
+      </dl>
+      <figure class="why">
+        <pre tabindex="0"><code><span class="muted">$</span> tomte why tm-4k2f
+tm-4k2f  push intent      <span class="state">OutcomeUnknown</span>
+├─ push to origin timed out after 30s
+├─ remote ref not yet observed at the expected oid
+├─ not retried: a timeout is not a failure
+└─ next: probe remote ref, attempt 2 of 5</code></pre>
+        <figcaption>Illustrative output. The S1 format is not final.</figcaption>
+      </figure>
+    </section>
+
+    <section class="quickstart" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="quickstart-title">S1 quickstart</h2>
+          <p>The {release.version} command line, run in a Git repository on a Linux host with systemd and bubblewrap.</p>
+        </div>
+        <ol class="steps">
+          {
+            quickstart.map((q) => (
+              <li>
+                <pre tabindex="0"><code><span class="muted" aria-hidden="true">$ </span>{q.command}</code></pre>
+                <p>{q.body}</p>
+              </li>
+            ))
+          }
+        </ol>
+        <p class="scope">Then review the pull request and merge it yourself. In S1 a human lands every change.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap foot">
+      <p class="brand">
+        <Lantern size={20} />
+        <span>Tomte</span>
+      </p>
+      <p>MIT OR Apache-2.0. Linux first.</p>
+      <p><a href={repoUrl}>github.com/ayagmar/tomte</a></p>
+    </div>
+  </footer>
+</Base>
+
+<style>
+  .skip {
+    position: absolute;
+    left: 1rem;
+    top: -3rem;
+    z-index: 10;
+    padding: 0.5rem 0.8rem;
+    background: var(--surface);
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+  }
+  .skip:focus {
+    top: 0.75rem;
+  }
+
+  .site-header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: color-mix(in srgb, var(--paper) 92%, transparent);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--rule);
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+    height: 3.75rem;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    text-decoration: none;
+  }
+  nav {
+    display: flex;
+    gap: 1.25rem;
+    margin-left: auto;
+    font-size: 0.9375rem;
+  }
+  nav a {
+    color: var(--ink-2);
+    text-decoration: none;
+  }
+  nav a:hover {
+    color: var(--ink);
+  }
+
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    gap: clamp(2.5rem, 6vw, 5rem);
+    align-items: end;
+    padding-block: clamp(3.5rem, 9vw, 7rem) clamp(3.5rem, 8vw, 6rem);
+  }
+  :global(.hero-mark) {
+    display: block;
+    margin-bottom: 2rem;
+  }
+  h1 {
+    font-size: clamp(2.4rem, 5.2vw, 4.25rem);
+    letter-spacing: -0.03em;
+    line-height: 1.04;
+    max-width: 14ch;
+  }
+  .lede {
+    margin-top: 1.5rem;
+    max-width: 54ch;
+    color: var(--ink-2);
+    font-size: 1.125rem;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 2rem;
+  }
+  .button {
+    display: inline-flex;
+    align-items: center;
+    height: 2.75rem;
+    padding: 0 1.15rem;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    font-weight: 500;
+    font-size: 0.9375rem;
+    text-decoration: none;
+    transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+  }
+  .button:hover {
+    border-color: var(--ink-2);
+  }
+  .button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  .button.primary:hover {
+    background: color-mix(in srgb, var(--accent) 86%, var(--ink));
+  }
+  .panel-title {
+    margin-bottom: 0.75rem;
+    font-size: 0.9375rem;
+    letter-spacing: 0;
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+  .release {
+    margin-top: 0.9rem;
+    color: var(--ink-2);
+    font-size: 0.875rem;
+  }
+  .release strong {
+    color: var(--ink);
+    font-family: var(--mono);
+    font-weight: 500;
+  }
+  .dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent);
+    display: inline-block;
+    margin-right: 0.5rem;
+    vertical-align: 0.08em;
+  }
+
+  section {
+    padding-block: clamp(4rem, 9vw, 6.5rem);
+  }
+  .section-head {
+    display: grid;
+    gap: 1rem;
+    max-width: var(--measure);
+    margin-bottom: 3rem;
+  }
+  .section-head h2 {
+    font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+  }
+  .section-head p {
+    color: var(--ink-2);
+  }
+  .scope {
+    margin-top: 2.5rem;
+    max-width: var(--measure);
+    color: var(--ink-2);
+    font-size: 0.9375rem;
+  }
+
+  .shift,
+  .quickstart {
+    background: var(--surface);
+    border-block: 1px solid var(--rule);
+  }
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0 clamp(1.5rem, 4vw, 3rem);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .timeline li {
+    display: grid;
+    align-content: start;
+    gap: 0.85rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--rule-strong);
+    position: relative;
+  }
+  .timeline li::before {
+    content: "";
+    position: absolute;
+    top: -5px;
+    left: 0;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--surface);
+    border: 2px solid var(--accent);
+  }
+  .timeline li:last-child::before {
+    background: var(--accent);
+  }
+  .clock {
+    display: flex;
+    gap: 0.75rem;
+    align-items: baseline;
+    font-family: var(--mono);
+    font-size: 0.8125rem;
+    color: var(--ink-2);
+  }
+  .clock time {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .timeline h3 {
+    font-size: 1.25rem;
+    margin-bottom: 0.15rem;
+  }
+  .timeline p:not(.clock) {
+    color: var(--ink-2);
+    font-size: 0.975rem;
+  }
+
+  .guarantees {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rules {
+    margin: 0;
+  }
+  .rule {
+    display: grid;
+    grid-template-columns: minmax(12rem, 18rem) minmax(0, var(--measure));
+    gap: 0.75rem 3rem;
+    padding-block: 1.75rem;
+    border-top: 1px solid var(--rule);
+  }
+  .rule:last-child {
+    border-bottom: 1px solid var(--rule);
+  }
+  .rule dt {
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .rule dt code {
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: 0.95rem;
+  }
+  .rule dd {
+    margin: 0;
+    color: var(--ink-2);
+  }
+  .why {
+    margin: 3rem 0 0;
+    max-width: 44rem;
+  }
+  .why pre,
+  .steps pre {
+    margin: 0;
+    padding: 1rem 1.15rem;
+    overflow-x: auto;
+    border-radius: 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--rule);
+    font-size: 0.875rem;
+    line-height: 1.65;
+  }
+  .muted {
+    color: var(--ink-2);
+  }
+  .state {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  figcaption {
+    margin-top: 0.6rem;
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+  }
+
+  .steps {
+    display: grid;
+    gap: 1.25rem;
+    max-width: 52rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    counter-reset: step;
+  }
+  .steps li {
+    display: grid;
+    grid-template-columns: 2rem minmax(0, 1fr);
+    gap: 0.5rem 1rem;
+    counter-increment: step;
+  }
+  .steps li::before {
+    content: counter(step);
+    grid-row: span 2;
+    padding-top: 0.9rem;
+    font-family: var(--mono);
+    font-size: 0.8125rem;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .steps pre {
+    padding-block: 0.75rem;
+    border-radius: 8px;
+  }
+  .steps p {
+    color: var(--ink-2);
+    font-size: 0.9375rem;
+  }
+
+  .site-footer {
+    padding-block: 2.5rem;
+    color: var(--ink-2);
+    font-size: 0.875rem;
+  }
+  .foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 2rem;
+  }
+  .foot .brand {
+    color: var(--ink);
+  }
+  .foot p:last-child {
+    margin-left: auto;
+  }
+
+  /* The one authored moment: the lantern kindles on load. */
+  @media (prefers-reduced-motion: no-preference) {
+    :global(.hero-mark .lantern-light) {
+      animation: kindle 900ms var(--ease) 200ms both;
+    }
+    @keyframes kindle {
+      from {
+        opacity: 0.25;
+        filter: blur(1.5px);
+      }
+      to {
+        opacity: 1;
+        filter: blur(0);
+      }
+    }
+  }
+
+  @media (max-width: 60rem) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      align-items: start;
+    }
+    .timeline {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2.5rem;
+    }
+    .rule {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 40rem) {
+    nav a:not(:last-child) {
+      display: none;
+    }
+    .foot p:last-child {
+      margin-left: 0;
+    }
+  }
+</style>

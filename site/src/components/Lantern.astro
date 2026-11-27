@@ -1,0 +1,33 @@
+---
+// Hooded Lantern mark: a triangular hood over a lit lantern body.
+interface Props {
+  size?: number;
+  class?: string;
+  label?: string;
+}
+const { size = 32, class: className, label } = Astro.props;
+---
+<svg
+  class:list={["lantern", className]}
+  width={size}
+  height={size}
+  viewBox="0 0 32 32"
+  role={label ? "img" : undefined}
+  aria-label={label}
+  aria-hidden={label ? undefined : "true"}
+>
+  <path class="lantern-hood" d="M16 3 29 27H3Z" />
+  <rect class="lantern-light" x="12.5" y="15" width="7" height="8.5" rx="1.5" />
+</svg>
+
+<style>
+  .lantern-hood {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 2.5;
+    stroke-linejoin: round;
+  }
+  .lantern-light {
+    fill: var(--accent);
+  }
+</style>
