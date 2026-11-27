@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/tomte-core", "crates/tomted", "crates/tomte"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+tomte-core = { path = "crates/tomte-core" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Hard rules only (deny). Diagnostic groups such as `nursery` or `pedantic`
+# stay out until a defect class is promoted here, because CI runs `-D warnings`.
+[workspace.lints.clippy]
+# Panics and unfinished code on daemon request paths. Tests are exempted in clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+panic_in_result_fn = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unchecked_time_subtraction = "deny"
+# Synchronous locks or RefCell borrows held across `.await`.
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+# Stdout pollution in protocol binaries. The `tomte` CLI opts back in at its crate root;
+# crates/tomted/clippy.toml also bans writing to stdout through std::io::stdout.
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+# Per-crate bans; the lists live in crates/tomte-core/clippy.toml and crates/tomted/clippy.toml.
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+debug = "line-tables-only"

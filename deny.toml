@@ -1,0 +1,33 @@
+# Workspace-wide supply-chain policy: `cargo deny --locked check`.
+# The pure-core crate bans live in crates/tomte-core/deny.toml, because
+# cargo-deny bans are graph-wide and tomted is expected to use tokio/rusqlite.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"]
+# The list anticipates S1-05 dependencies; do not fail while it is ahead of the graph.
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
