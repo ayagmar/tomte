@@ -86,6 +86,15 @@ test('first run installs the verified binary and passes args, exit code and stdo
     assert.strictEqual(first.status, 3);
     assert.match(first.stderr, /downloading/);
 
+    // Catches native/ keeping mkdtemp's 0700 mode, which breaks global installs for other users.
+    const mode = (p) => fs.statSync(p).mode & 0o777;
+    const native = path.join(pkg, 'native');
+    assert.strictEqual(mode(native), 0o755);
+    assert.strictEqual(mode(path.join(native, `tomte-${TARGET}`)), 0o755);
+    for (const bin of ['tomte', 'tomted']) {
+      assert.strictEqual(mode(path.join(native, `tomte-${TARGET}`, bin)), 0o755);
+    }
+
     const again = await runBin(pkg, 'tomte.js', base, ['--version']);
     assert.strictEqual(again.stdout, 'tomte 0.0.0-test --version\n');
     assert.doesNotMatch(again.stderr, /downloading/, 'second run must reuse the installed binary');

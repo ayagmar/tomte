@@ -75,6 +75,11 @@ async function install() {
     for (const b of BINARIES) {
       if (!fs.existsSync(path.join(staging, `tomte-${t}`, b))) throw new Error(`${asset} does not contain ${b}`);
     }
+    // mkdtemp makes staging 0700. Open it up only now, after verification and
+    // unpacking, so a global install is usable by every user.
+    fs.chmodSync(path.join(staging, `tomte-${t}`), 0o755);
+    for (const b of BINARIES) fs.chmodSync(path.join(staging, `tomte-${t}`, b), 0o755);
+    fs.chmodSync(staging, 0o755);
     try {
       fs.renameSync(staging, NATIVE_DIR);
     } catch (err) {

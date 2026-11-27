@@ -19,7 +19,7 @@
   "files": ["bin/", "lib/"],
   "scripts": {
     "postinstall": "node lib/install.js",
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "os": ["linux"],
   "cpu": ["x64", "arm64"],
