@@ -41,9 +41,12 @@ jobs:
       - name: cargo nextest
         run: cargo nextest run --workspace --locked
       - name: Binaries are linked by mold
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/mold-check
         run: |
+          cargo build --workspace --bins --locked
           for bin in tomte tomted; do
-            readelf -p .comment "target/debug/$bin" | grep -q mold \
+            readelf -p .comment "$CARGO_TARGET_DIR/debug/$bin" | grep -q mold \
               || { echo "$bin was not linked by mold"; exit 1; }
           done
 
