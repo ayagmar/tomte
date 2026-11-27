@@ -7,8 +7,9 @@ releases are described in [docs/release.md](docs/release.md).
 
 ## Install
 
-Linux only (x86_64 and aarch64). Each method installs `tomte`, `tomted` and the
-`tm` alias, and checks the release tarball against the release's `SHA256SUMS`.
+Linux only (x86_64 and aarch64). `install.sh` and the npm package install the
+GitHub Release binaries `tomte`, `tomted` and the `tm` alias, and check the
+release tarball against the release's `SHA256SUMS` before unpacking it.
 
 ```sh
 # Static binaries into ~/.local/bin (override with TOMTE_INSTALL_DIR)
@@ -22,8 +23,9 @@ cargo install --locked tomte tomted
 ```
 
 `install.sh` reads `TOMTE_VERSION` (a tag such as `v0.0.1`; default: latest
-release) and `TOMTE_INSTALL_DIR`. The `cargo` route builds the binaries and does
-not create the `tm` alias.
+release) and `TOMTE_INSTALL_DIR`. `cargo install` builds `tomte` and `tomted`
+from the crates.io sources instead; it does not download or check the release
+tarball, and it does not create the `tm` alias.
 
 ## License
 
