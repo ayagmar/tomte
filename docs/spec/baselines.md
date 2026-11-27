@@ -18,7 +18,7 @@ Re-record with `scripts/baseline.sh [rounds] [scratch-dir]`. It gives every run 
 
 A run counts only if all of these hold, otherwise the script exits non-zero:
 
-- the cold build compiled exactly 3 crates, the no-op build compiled 0, and the rebuild after `touch crates/tomte-core/src/lib.rs` compiled 3;
+- the cold build compiled at least as many crates as the workspace has members, the no-op build compiled none, and the rebuild after `touch crates/tomte-core/src/lib.rs` compiled at least tomte-core and every member that depends on it (counts come from `cargo metadata`; 3, 0 and 3 here);
 - `target/debug/tomte` and `target/debug/tomted` exist;
 - the `.comment` section of `tomte` names mold for mold variants, and names neither mold nor lld for the bfd variant (GNU ld leaves no signature).
 
@@ -37,17 +37,7 @@ Most of `target/` is `debug/deps` (37.7 MB): the two binaries plus four test har
 
 ## Gate timings
 
-The S1 gate, with an empty `CARGO_HOME` and target directory, run once cold and then once warm (1-minute load about 63):
-
-| Command | Cold | Warm |
-|---|---|---|
-| `cargo fmt --check` | 0.06 s | 0.05 s |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0.14 s | 0.09 s |
-| `cargo deny --locked check` (cold run includes the advisory-db fetch, 7.7 MB) | 0.99 s | 0.73 s |
-| `cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml --config crates/tomte-core/deny.toml check bans` | 0.12 s | 0.13 s |
-| `cargo nextest run --workspace --locked` | 0.65 s | 0.17 s |
-
-Target directory after the cold gate: 35 MB.
+Not recorded. A single cold and warm pass was taken while writing this file, but it was not repeated or checked for work done, so it is left out. Add gate timings to `scripts/baseline.sh` when they are needed to decide something.
 
 ## What this says
 

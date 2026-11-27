@@ -4,8 +4,10 @@
 # Each run gets a fresh target dir and an empty CARGO_HOME, so only the repo's
 # .cargo/config.toml applies (no user-level sccache or linker settings).
 # Variants run interleaved (ABAB...) so host-load drift hits both equally.
-# Every run is checked: 3 crates compiled, both binaries exist, and the
-# binary's .comment names the expected linker.
+# Every run is checked: the cold build compiled at least every workspace
+# member, the no-op build compiled nothing, the rebuild after touching
+# tomte-core compiled tomte-core and every member that depends on it, both
+# binaries exist, and the binary's .comment names the expected linker.
 #
 # Usage: scripts/baseline.sh [rounds] [scratch-dir]
 set -euo pipefail
@@ -52,9 +54,9 @@ run_variant() { # variant round
     compiled="$(grep -c '^ *Compiling ' "$log" || true)"
     noop_compiled="$(grep -c '^ *Compiling ' "$log.noop" || true)"
     touch_compiled="$(grep -c '^ *Compiling ' "$log.touch" || true)"
-    [[ "$compiled" == 3 ]] || { echo "$v/$r: expected 3 crates compiled, got $compiled" >&2; exit 1; }
+    (( compiled >= members )) || { echo "$v/$r: cold build compiled $compiled crates, workspace has $members" >&2; exit 1; }
     [[ "$noop_compiled" == 0 ]] || { echo "$v/$r: no-op build compiled $noop_compiled crates" >&2; exit 1; }
-    [[ "$touch_compiled" == 3 ]] || { echo "$v/$r: touch build compiled $touch_compiled crates" >&2; exit 1; }
+    (( touch_compiled >= core_and_dependents )) || { echo "$v/$r: touch build compiled $touch_compiled crates, expected >= $core_and_dependents" >&2; exit 1; }
     for bin in tomte tomted; do
         [[ -x "$target/debug/$bin" ]] || { echo "$v/$r: missing $bin" >&2; exit 1; }
     done
@@ -75,9 +77,18 @@ run_variant() { # variant round
 
 printf 'host\t%s\nnproc\t%s\nrustc\t%s\nstart-uptime\t%s\n' \
     "$(uname -sr)" "$(nproc)" "$(rustc --version)" "$(uptime)"
+# Warm the rustup toolchain and filesystem cache once, untimed, and read the
+# expected crate counts from the workspace instead of hardcoding them.
+metadata="$(cd "$root" && CARGO_HOME="$scratch/cargo-home" RUSTC_WRAPPER="" \
+    cargo metadata --locked --no-deps --format-version 1)"
+read -r members core_and_dependents < <(python3 -c '
+import json, sys
+pkgs = json.load(sys.stdin)["packages"]
+dependents = [p for p in pkgs if any(d["name"] == "tomte-core" and d.get("path") for d in p["dependencies"])]
+print(len(pkgs), 1 + len(dependents))
+' <<<"$metadata")
+printf 'workspace-members\t%s\ntomte-core-and-dependents\t%s\n' "$members" "$core_and_dependents"
 printf 'variant\tround\tload1\tcold_s\tnoop_s\ttouch_core_s\ttarget_bytes\ttomte_bin_bytes\n'
-# Warm the rustup toolchain and filesystem cache once, untimed.
-(cd "$root" && CARGO_HOME="$scratch/cargo-home" RUSTC_WRAPPER="" cargo metadata --locked --format-version 1 >/dev/null)
 for r in $(seq 1 "$rounds"); do
     if (( r % 2 )); then order=(mold bfd repo-config full-debug); else order=(full-debug repo-config bfd mold); fi
     for v in "${order[@]}"; do run_variant "$v" "$r"; done
