@@ -45,7 +45,10 @@ deny = [
     { crate = "nix", reason = "tomte-core is pure: OS calls live in tomted" },
     { crate = "rustix", reason = "tomte-core is pure: OS calls live in tomted" },
     { crate = "duct", reason = "tomte-core is pure: processes are spawned only by the Launch supervisor (ADR-0002)" },
-    { crate = "rand", reason = "tomte-core is deterministic: take randomness as an argument" },
+    # proptest (dev-only, default features off) needs rand's generator traits; with
+    # its `std` feature off it seeds from a fixed constant and never reaches
+    # getrandom, which stays banned below. Any other path to rand still fails.
+    { crate = "rand", wrappers = ["proptest"], reason = "tomte-core is deterministic: take randomness as an argument" },
     { crate = "getrandom", reason = "tomte-core is deterministic: take randomness as an argument" },
     { crate = "tracing-subscriber", reason = "tomte-core is pure: install subscribers in the binaries" },
 ]

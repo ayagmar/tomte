@@ -1,0 +1,256 @@
+//! Launch lifecycle and generation fencing: acceptance scenarios 8, 10 and 11,
+//! and invariants over generated event sequences with restarts.
+
+// Test helpers sit outside #[test] fns, where clippy's test allowances do not
+// reach; AGENTS.md exempts tests from the panic and indexing rules.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+mod common;
+
+use common::config;
+use proptest::prelude::*;
+use tomte_core::fence::{Admission, FenceRefusal, FenceTable};
+use tomte_core::ids::{AttemptId, Generation, LaunchId};
+use tomte_core::launch::{
+    ExitRecord, FailureReason, Launch, LaunchEffect, LaunchEvent, LaunchRefusal, LaunchState,
+    UnreachableOrigin,
+};
+
+const GEN: Generation = Generation(4);
+
+fn registered() -> Launch {
+    Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), GEN)
+}
+
+fn run(events: &[LaunchEvent]) -> (Launch, Vec<LaunchEffect>) {
+    let mut launch = registered();
+    let mut effects = Vec::new();
+    for event in events {
+        let step = launch.apply(*event).unwrap();
+        effects.extend(step.effects);
+        launch = step.launch;
+    }
+    (launch, effects)
+}
+
+use LaunchEvent as E;
+
+// Scenario 8a: restart between registration and spawn, three distinct outcomes.
+#[test]
+fn restart_while_preparing_resolves_by_scope_probe_only() {
+    let (gone, _) = run(&[E::DaemonRestarted, E::ScopeConfirmedGone]);
+    assert_eq!(gone.state(), LaunchState::Failed(FailureReason::Crash));
+
+    let (live, effects) = run(&[E::DaemonRestarted, E::ScopeConfirmedLive]);
+    assert_eq!(live.state(), LaunchState::Running);
+    assert_eq!(effects, vec![LaunchEffect::Authorize(GEN)]);
+
+    let (unidentified, effects) = run(&[E::DaemonRestarted, E::ProbeDeadlineExpired]);
+    assert_eq!(
+        unidentified.state(),
+        LaunchState::Failed(FailureReason::ReapUnconfirmed)
+    );
+    assert!(effects.contains(&LaunchEffect::Revoke(GEN)));
+}
+
+// Scenario 8b: steady-state restart; heartbeat timeouts never declare it dead.
+#[test]
+fn unreachable_is_never_declared_dead_by_heartbeat() {
+    let (mut launch, _) = run(&[E::ScopeSpawned, E::DaemonRestarted]);
+    for _ in 0..5 {
+        launch = launch.apply(E::HeartbeatTimedOut).unwrap().launch;
+        assert_eq!(
+            launch.state(),
+            LaunchState::Unreachable(UnreachableOrigin::RestartWhileRunning)
+        );
+    }
+    let gone = launch.apply(E::ScopeConfirmedGone).unwrap().launch;
+    assert_eq!(
+        gone.state(),
+        LaunchState::ExitedReportPending(ExitRecord::ScopeGone)
+    );
+}
+
+// Scenario 10b / normal exit: capability is revoked before the scope is touched.
+#[test]
+fn stop_and_normal_exit_revoke_before_signal_or_reap() {
+    let (stopped, effects) = run(&[E::ScopeSpawned, E::StopRequested, E::ScopeReaped]);
+    assert_eq!(stopped.state(), LaunchState::Failed(FailureReason::Stopped));
+    assert_eq!(
+        effects,
+        vec![
+            LaunchEffect::Authorize(GEN),
+            LaunchEffect::Revoke(GEN),
+            LaunchEffect::SignalScope
+        ]
+    );
+
+    let (done, effects) = run(&[
+        E::ScopeSpawned,
+        E::ProcessExited(0),
+        E::ScopeReaped,
+        E::ReportConsumed,
+    ]);
+    assert_eq!(done.state(), LaunchState::Completed);
+    assert_eq!(
+        effects,
+        vec![
+            LaunchEffect::Authorize(GEN),
+            LaunchEffect::Revoke(GEN),
+            LaunchEffect::ReapDescendants
+        ]
+    );
+}
+
+#[test]
+fn missing_isolation_fails_closed_before_spawn() {
+    let (failed, effects) = run(&[E::CapabilityProbeFailed]);
+    assert_eq!(
+        failed.state(),
+        LaunchState::Failed(FailureReason::IsolationUnsupported)
+    );
+    assert!(effects.is_empty());
+    assert_eq!(failed.apply(E::ScopeSpawned), Err(LaunchRefusal::Terminal));
+}
+
+// Scenario 11: a stop recorded only in memory survives restart, because the
+// fresh table denies the old token by default.
+#[test]
+fn restart_denies_pre_restart_tokens_by_default() {
+    let launch = LaunchId::new("ln-1");
+    let mut table = FenceTable::at_startup();
+    table.authorize(&launch, GEN).unwrap();
+    assert_eq!(table.admit(&launch, GEN), Admission::Admitted);
+    assert_eq!(
+        table.admit(&launch, Generation(3)),
+        Admission::Refused(FenceRefusal::StaleGeneration)
+    );
+    table.fence(&launch, GEN);
+    assert_eq!(table.authorize(&launch, GEN), Err(FenceRefusal::Fenced));
+
+    let restarted = FenceTable::at_startup();
+    assert_eq!(
+        restarted.admit(&launch, GEN),
+        Admission::Refused(FenceRefusal::NotAuthorized)
+    );
+}
+
+fn any_event() -> impl Strategy<Value = LaunchEvent> {
+    prop_oneof![
+        Just(E::CapabilityProbeFailed),
+        Just(E::SetupTimeout),
+        Just(E::StopRequested),
+        Just(E::DaemonRestarted),
+        Just(E::ScopeSpawned),
+        (-1i32..3).prop_map(E::ProcessExited),
+        Just(E::ProgressTimeout),
+        Just(E::HeartbeatTimedOut),
+        Just(E::ScopeConfirmedLive),
+        Just(E::ScopeConfirmedGone),
+        Just(E::ProbeDeadlineExpired),
+        Just(E::ScopeReaped),
+        Just(E::ReapDeadlineExpired),
+        Just(E::ReportConsumed),
+        Just(E::ReportMissing),
+        Just(E::ReportInvalid),
+        Just(E::AckDeadlineExpired),
+    ]
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// Over arbitrary event streams with restarts: the generation never
+    /// changes, capability is held only while `Running`, revocation precedes
+    /// any signal or reap, `Unreachable` fails only on its probe deadline, and
+    /// `Completed` requires a consumed report.
+    #[test]
+    fn launch_keeps_fencing_invariants(events in proptest::collection::vec(any_event(), 0..40)) {
+        let mut launch = registered();
+        let mut table = FenceTable::at_startup();
+        let id = launch.id().clone();
+        for event in events {
+            if event == E::DaemonRestarted {
+                table = FenceTable::at_startup();
+            }
+            let Ok(step) = launch.apply(event) else { continue };
+            prop_assert!(!launch.state().is_terminal());
+            prop_assert_eq!(step.launch.generation(), GEN);
+
+            let mut revoked = false;
+            for effect in &step.effects {
+                match effect {
+                    LaunchEffect::Authorize(g) => {
+                        prop_assert_eq!(*g, GEN);
+                        // The machine never reauthorizes a generation the
+                        // table fenced in this daemon lifetime.
+                        prop_assert!(table.authorize(&id, *g).is_ok());
+                    }
+                    LaunchEffect::Revoke(g) => {
+                        revoked = true;
+                        table.fence(&id, *g);
+                    }
+                    LaunchEffect::SignalScope | LaunchEffect::ReapDescendants => prop_assert!(revoked),
+                    LaunchEffect::RaiseIncident(_) => {}
+                }
+            }
+
+            if table.admit(&id, GEN) == Admission::Admitted {
+                prop_assert_eq!(step.launch.state(), LaunchState::Running);
+            }
+            if matches!(launch.state(), LaunchState::Unreachable(_)) && step.launch.state().is_terminal() {
+                prop_assert!(matches!(event, E::ProbeDeadlineExpired | E::ScopeConfirmedGone));
+            }
+            // A heartbeat timeout alone never changes the lifecycle.
+            if event == E::HeartbeatTimedOut {
+                prop_assert_eq!(step.launch.state(), launch.state());
+            }
+            if step.launch.state() == LaunchState::Running && launch.state() != LaunchState::Running {
+                prop_assert!(matches!(event, E::ScopeSpawned | E::ScopeConfirmedLive));
+            }
+            if step.launch.state() == LaunchState::Completed {
+                prop_assert!(matches!(launch.state(), LaunchState::ExitedReportPending(_)));
+                prop_assert_eq!(event, E::ReportConsumed);
+            }
+            launch = step.launch;
+        }
+    }
+
+    /// Admission implies an authorization at that exact generation since the
+    /// last restart and no fence since.
+    #[test]
+    fn fence_admits_only_authorized_unfenced_generation(
+        ops in proptest::collection::vec((0u8..4, 0u8..2, 1u64..3), 0..40)
+    ) {
+        let launches = [LaunchId::new("a"), LaunchId::new("b")];
+        let mut table = FenceTable::at_startup();
+        let mut authorized: Vec<(LaunchId, Generation)> = Vec::new();
+        let mut fenced: Vec<LaunchId> = Vec::new();
+        for (op, which, g) in ops {
+            let launch = &launches[usize::from(which)];
+            let generation = Generation(g);
+            match op {
+                0 => {
+                    table = FenceTable::at_startup();
+                    authorized.clear();
+                    fenced.clear();
+                }
+                1 => {
+                    if table.authorize(launch, generation).is_ok() {
+                        authorized.push((launch.clone(), generation));
+                    }
+                }
+                2 => {
+                    table.fence(launch, generation);
+                    fenced.push(launch.clone());
+                }
+                _ => {
+                    if table.admit(launch, generation) == Admission::Admitted {
+                        prop_assert!(authorized.contains(&(launch.clone(), generation)));
+                        prop_assert!(!fenced.contains(launch));
+                    }
+                }
+            }
+        }
+    }
+}
