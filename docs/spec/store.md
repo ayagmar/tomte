@@ -1,0 +1,214 @@
+# S1 Store: SQLite Journal, Git Task Refs and Backup
+
+Implements [ADR-0001](../adr/0001-authority-and-recovery.md) §2-§5 for S1-05.
+Code: `crates/tomted/src/` (`engine.rs`, `store.rs`, `git.rs`, `task.rs`,
+`quiescence.rs`, `codec.rs`, `backup.rs`). Acceptance tests:
+`crates/tomte/tests/store.rs` (scenarios 1, 2, 3, 4, 12a, 12b).
+
+## Process model (S1-05)
+
+The engine is the `tomted` library. The `tomte` CLI runs it in-process: each
+command takes an exclusive `flock` on `<home>/tomted.lock` for its whole run,
+so there is one writer at a time, and a second process fails with "another
+tomted process holds the writer lock". Taking the lock is a daemon start: the
+engine reconciles every unresolved intent before running the command. The
+long-running daemon and control socket arrive with S1-08/S1-10.
+
+A repository belongs to one state home. The engine also locks
+`<git-common-dir>/tomte.lock` and records its home in
+`<git-common-dir>/tomte-owner`; another home is refused before recovery or
+any sweep, so two journals never cover the same refs. Linked worktrees share
+the common directory. `tomte restore` takes the repository over.
+
+`<git-common-dir>/tomte-restore-fetch.lock` is the quiescence lock of a
+restore's `git fetch` child (below). Because it belongs to the repository,
+while a fetch child that outlived its restore holds it, every state home is
+refused, for open and for restore alike, after waiting up to
+`--quiescence-wait-ms`.
+
+## State home
+
+| Path | Content |
+|---|---|
+| `tomte.db` | SQLite database (WAL) |
+| `tomted.lock` | Single-writer lock |
+| `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
+| `restore-in-progress` | JSON restore marker, present only during a restore |
+
+The home is created with mode `0700`. The database records the repository's
+common Git directory and refuses to open against another repository. That
+check runs before the repository's ownership record is touched, so a refused
+open leaves another repository's owner as it was.
+
+## SQLite
+
+Settings are applied and read back on every open: `journal_mode = WAL`,
+`synchronous = FULL`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`,
+`busy_timeout = 5 s`. A `PASSIVE` checkpoint runs when the engine closes and
+before a backup. Every write, metadata included, is one `BEGIN IMMEDIATE`
+transaction.
+
+Schema migrations are an append-only list in `store.rs`, tracked by
+`PRAGMA user_version`; a database with a newer version is refused.
+
+| Table | Owner | Content |
+|---|---|---|
+| `intents` | SQLite | One row per intent: target, `supersedes`, derived `state`/`terminal` labels |
+| `intent_events` | SQLite | The journal: every accepted event, in order |
+| `divergences` | SQLite | Durable `UnexpectedRefDivergence` records |
+| `task_aliases` | SQLite | Display aliases `#N`, never reused, never rebuilt from Git |
+| `task_specs` | Git (projection) | Folded task specs; rebuilt by `tomte tasks reindex` |
+
+The journal is event-sourced. Loading an intent replays its events through
+`tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
+corrupt journal and fails loudly. An event is appended only after the core
+accepted it, in the same transaction as its effects. A partial unique index
+allows one non-terminal intent per serialization key, below the core's
+`check_journal_admission`.
+
+## Task refs
+
+`refs/tomte/tasks/<task_id>` (`tm-` plus 16 lowercase Crockford base32
+characters) is a linear commit log. Each commit's tree holds only `op.json`:
+
+```json
+{ "schema": 1, "op": { "kind": "create", "task_id": "tm-…", "title": "…",
+  "body": "…", "acceptance": ["…"], "deps": ["tm-…"] } }
+```
+
+The root commit is `create`; a later `tombstone` (`{"kind":"tombstone",
+"task_id":"…","reason":"…"}`) ends the log. Task refs are never deleted.
+Folding fails on a non-linear history, extra files, an unknown `schema`, a
+task id that does not match the ref, or an operation that does not fit.
+
+Git runs with `core.hooksPath=/dev/null`, `core.fsync=all`, `gc.auto=0`,
+`maintenance.auto=false`, system and global config ignored, and `GIT_DIR`-style
+variables removed. Every `update-ref` uses `--no-deref`. Ref reads fail,
+rather than report absence, on a symbolic ref under `refs/tomte/` or on any
+warning from `for-each-ref` (such as a broken ref it skipped).
+
+## Mutation protocol
+
+1. Write the operation commit; pin it as `refs/tomte/staging/<op_id>`.
+2. Transaction 1: admission check, then insert the intent with
+   `Dispatch(Admitted)`, so `Executing` is durable before the CAS.
+3. Create and `flock` `ops/<op_id>.lock`, then spawn
+   `git update-ref <ref> <new> <old>` (`<old>` is the zero id when the ref
+   must be absent) with that open file as its stdin.
+4. Transaction 2: exit 0 settles `ObservedApplied(LocalCasExitedOk)`. On
+   any other exit or a failed spawn, the engine drops its copy of the lock
+   and observes the ref only once it can take the lock itself (`ObservationTaken`
+   then `ObservationCommitted`); if something still holds it, it journals
+   `AmbiguousError` and leaves the intent to recovery. After 30 s the
+   dispatch is `TimedOut`: the child is killed and reaped, then the same
+   lock check applies. Settling applied also upserts the task projection and
+   its alias.
+5. A settled intent drops its staging pin and lock file.
+
+A mutation on a ref whose latest intent settled not applied journals the new
+intent with `supersedes_op_id` naming it, as the retry of that intent.
+
+## Quiescence
+
+`flock` belongs to the open file description, which the child shares through
+its stdin, so the lock stays held while the child lives, even after the
+engine is killed. Recovery takes the lock non-blocking, retrying for
+`--quiescence-wait-ms` (default 10 s). If it cannot, the child may still
+apply the CAS: no ref observation is journaled and the intent stays
+`OutcomeUnknown` (`tomte why` shows it waiting for the local child). A missing
+lock file means no child was spawned, because the file is created before
+the spawn.
+
+## Recovery at startup
+
+For each unresolved intent, oldest first:
+
+- `Pending` (never journaled alone by this build): `Dispatch(Refused(NotAuthorized))`,
+  because a restarted fence admits nothing and nothing was dispatched.
+- `Executing`: `DaemonRestarted`, giving `OutcomeUnknown(Probing)`.
+- `OutcomeUnknown`: `DaemonRestarted` only if it changes the state (it drops a
+  held observation).
+- Then, for a `GitRef` intent probing with nothing held: once quiescent, read
+  the ref and journal one take + commit. `expected_new` settles applied and
+  refreshes the projection; `expected_old` settles not applied; anything else
+  parks in `ParkedDivergence`, writes one `divergences` row and leaves the ref
+  alone. Later restarts do not probe a parked intent again.
+
+Staging pins and lock files of settled intents, or of ops with no journaled
+intent, are then removed.
+
+## Reindex
+
+`tomte tasks reindex` folds every `refs/tomte/tasks/*` ref first and then
+replaces all `task_specs` rows in one transaction, so a ref that fails to fold
+leaves the old projection in place. It is refused while any unresolved
+intent's op lock is still held, and when the task refs changed during the
+fold. Intents, events, divergences and aliases are not touched; a task
+without an alias gets the next one.
+
+## Backup and restore
+
+`tomte backup <dir>` (the directory must not exist; relative paths are
+resolved against the working directory) is refused while any unresolved
+intent's op lock is still held, or while a task projection does not match
+its ref. It
+writes, under the writer locks:
+
+| File | Content |
+|---|---|
+| `tomte.db` | SQLite online backup |
+| `refs.bundle` | `git bundle` of every `refs/tomte/*` ref (tasks and staging pins); omitted when there are none |
+| `backup.json` | `{"format":1,"tomte_version":…,"database":…,"bundle":…,"refs":[{"name","oid"}]}` |
+
+The refs are listed once; the projection is checked against that snapshot,
+and the backup fails if the bundle's heads, or the refs after bundling, differ
+from it.
+
+`tomte restore <dir>` requires a state home without a database and a
+repository without `refs/tomte/*`. Before writing anything it checks the
+bundle's heads against the manifest and opens a staged copy of the database
+(`tomte.db.restoring`), which rejects a newer schema. It then claims the
+repository for the home and writes the marker `restore-in-progress`:
+
+```json
+{ "format": 1, "manifest": "<blob id of backup.json>",
+  "database": "<blob id of the backup database>",
+  "repo": "<target common Git directory>", "phase": "fetching" }
+```
+
+It then fetches the bundle with the locked `tomte-restore-fetch.lock` as the
+fetch child's stdin (as for a CAS), checks the refs again, renames the database
+into place, sets `phase` to `installed`, rebinds the database, opens the
+engine (which reconciles), checks every task projection against its ref and
+only then removes the marker.
+
+While the marker exists a normal open is refused. Rerunning the restore
+resumes from any step, but only with the same backup (both blob ids) into
+the same repository, only once the previous fetch child has released the
+repository's fetch lock, and only if every
+`refs/tomte/*` ref present is at its backed-up value. An `installed` marker
+with no database, or an unreadable marker, is refused.
+
+## Not in S1-05
+
+- Disk-pressure limits from ADR-0001 §5: the 64 MB WAL soft target and the
+  incident when free space drops below 512 MB are not enforced. The WAL is
+  only bounded by `wal_autocheckpoint` and the `PASSIVE` checkpoint on close.
+  Deferred to S1-06 (data minimization) and S1-08 (full-disk stop path).
+- A SIGKILL inside Git's own ref transaction can leave
+  `<ref>.lock` behind. Recovery still settles correctly from the ref, but
+  later CAS attempts on that ref fail until the owner removes the stale lock.
+  Tomte does not detect or remove Git lock files yet.
+- `update-ref --no-deref` writes the named ref, but its old-value check does
+  not assert the ref is direct: an owner who turns a task ref into a symbolic
+  ref resolving to the expected old commit, between journaling and the CAS,
+  has the symbolic ref replaced.
+- A ref observation reads the ref's value, not its objects: a task ref
+  pointing at a missing object is observed at that value. Reindex and
+  folding still fail on the unreadable history.
+- The CAS exit status is trusted as `LocalCasExitedOk` without checking the
+  op lock; the engine spawns `git` directly and expects no descendant to
+  outlive it.
+- Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
+- Only `GitRef` intents are dispatched and reconciled; push and PR intents
+  arrive with S1-09.

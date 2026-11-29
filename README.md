@@ -27,6 +27,26 @@ release) and `TOMTE_INSTALL_DIR`. `cargo install` builds `tomte` and `tomted`
 from the crates.io sources instead; it does not download or check the release
 tarball, and it does not create the `tm` alias.
 
+## Native tasks
+
+Tasks live in the managed Git repository under `refs/tomte/tasks/<id>`;
+execution state lives in a SQLite database in the state home
+(`--home`, `TOMTE_HOME`, default `$XDG_STATE_HOME/tomte`). Run the commands
+from the repository or pass `--repo`.
+
+```sh
+tomte task add --title "Write the store" --accept "WAL is on" --dep '#1'
+tomte task show '#2'            # or the task id; --json for the exact spec
+tomte task rm '#2' --reason "superseded"   # tombstone; refs are never deleted
+tomte why '#2'                  # why the task's latest intent is in its state
+tomte tasks reindex             # rebuild task specs from the refs
+tomte backup ./tomte-backup     # database + bundle of refs/tomte/*
+tomte restore ./tomte-backup    # into an empty state home and repository
+```
+
+The storage layout and crash recovery are described in
+[docs/spec/store.md](docs/spec/store.md).
+
 ## Host requirements
 
 `tomted` runs each agent Launch in its own sandbox and refuses to start one

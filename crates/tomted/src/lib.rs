@@ -1,15 +1,33 @@
-//! `tomted` library: the Tier-1 Launch boundary (S1-07, ADR-0002 §1–2).
+//! `tomted` library.
 //!
+//! The engine (S1-05, ADR-0001) is the single writer of the SQLite WAL store
+//! and of the native Git task refs (`refs/tomte/tasks/*`), with the
+//! journal-before-CAS protocol and crash reconciliation. All lifecycle
+//! decisions are made by `tomte_core`; this crate performs the I/O around
+//! them.
+//!
+//! The Tier-1 Launch boundary (S1-07, ADR-0002 §1–2):
 //! - [`host`]: fail-closed host capability probe.
 //! - [`manifest`]: the explicit Isolation Manifest and its command line.
 //! - [`supervisor`]: the only spawn path for Launch processes.
 //! - [`sandbox`]: the in-sandbox Landlock helper (`tomted sandbox-exec`).
 //! - [`workspace`]: the private Git clone.
+//!
+//! Stdout is never written (workspace lints and `crates/tomted/clippy.toml`).
 
+pub mod backup;
+pub mod codec;
+pub mod engine;
+pub mod error;
+pub mod git;
 pub mod host;
+pub mod ids;
 pub mod manifest;
+pub mod quiescence;
 pub mod sandbox;
+pub mod store;
 pub mod supervisor;
+pub mod task;
 pub mod workspace;
 
 mod attach;
@@ -17,3 +35,5 @@ mod cmd;
 mod pty;
 
 pub use attach::{MAX_SOCKET_PATH, REPLAY_BYTES};
+pub use engine::{Config, Engine, Mutation, NewTask, RecoveryNote, TaskView};
+pub use error::{Error, Result};

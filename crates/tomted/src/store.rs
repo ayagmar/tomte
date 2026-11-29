@@ -1,0 +1,655 @@
+//! The SQLite WAL store: intent journal, task spec projection, display
+//! aliases and divergence records (ADR-0001 §1, §5).
+//!
+//! One `Store` owns the only connection, and the engine holds the state
+//! home's writer lock, so there is a single writer. Every write is one
+//! `BEGIN IMMEDIATE` transaction. The journal is event-sourced: an intent's
+//! state is never stored as truth, only replayed from its events through the
+//! core machine; the `state` column is a derived label for queries.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+use tomte_core::ids::OpId;
+use tomte_core::intent::{Intent, IntentEvent, JournalRefusal, SerialKey, check_journal_admission};
+
+use crate::codec;
+use crate::error::{Error, Result};
+use crate::task::TaskSpec;
+
+/// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
+/// applied migrations are never edited, only appended to.
+const MIGRATIONS: &[&str] = &[r"
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
+-- One row per journaled intent. `state` and `terminal` are derived from the
+-- replayed events and kept for queries only.
+CREATE TABLE intents (
+    op_id      TEXT PRIMARY KEY,
+    serial_key TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    supersedes TEXT REFERENCES intents(op_id),
+    state      TEXT NOT NULL,
+    terminal   INTEGER NOT NULL CHECK (terminal IN (0, 1)),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+-- Per-ref serialization, enforced again below the core admission check.
+CREATE UNIQUE INDEX intents_one_unresolved_per_key
+    ON intents (serial_key) WHERE terminal = 0;
+
+CREATE TABLE intent_events (
+    op_id       TEXT NOT NULL REFERENCES intents(op_id),
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    event       TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (op_id, seq)
+) STRICT;
+
+-- Durable UnexpectedRefDivergence records (S1's minimal incident).
+CREATE TABLE divergences (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id        TEXT NOT NULL REFERENCES intents(op_id),
+    ref_name     TEXT NOT NULL,
+    expected_old TEXT,
+    expected_new TEXT NOT NULL,
+    observed     TEXT,
+    recorded_at  INTEGER NOT NULL
+) STRICT;
+
+-- Derived from refs/tomte/tasks/*; `tomte tasks reindex` rebuilds it.
+CREATE TABLE task_specs (
+    task_id    TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    acceptance TEXT NOT NULL,
+    deps       TEXT NOT NULL,
+    tombstone  TEXT,
+    head_oid   TEXT NOT NULL,
+    op_count   INTEGER NOT NULL
+) STRICT;
+
+-- SQLite-owned display aliases (#N). Never rebuilt from Git, never reused.
+CREATE TABLE task_aliases (
+    alias   INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL UNIQUE
+) STRICT;
+"];
+
+/// The newest schema version this build knows.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// The state database.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+    path: PathBuf,
+}
+
+/// A recorded `UnexpectedRefDivergence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergenceRecord {
+    /// The intent.
+    pub op_id: String,
+    /// The ref.
+    pub ref_name: String,
+    /// Expected old value (`None` is absent).
+    pub expected_old: Option<String>,
+    /// Expected new value.
+    pub expected_new: String,
+    /// What was observed (`None` is absent).
+    pub observed: Option<String>,
+    /// When, in ms since the epoch.
+    pub recorded_at: u64,
+}
+
+/// What a projection rebuild kept and wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexCounts {
+    /// Task specs written.
+    pub tasks: u64,
+    /// Intents left untouched.
+    pub intents: u64,
+    /// Aliases left untouched (plus any assigned to unaliased tasks).
+    pub aliases: u64,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database at `path`, applies the
+    /// durability settings and migrates the schema.
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut conn = Connection::open(path)?;
+        configure(&conn)?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A metadata value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Sets a metadata value.
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads one intent by replaying its journal.
+    pub fn intent(&self, op: &OpId) -> Result<Option<Intent>> {
+        load_intent(&self.conn, op)
+    }
+
+    /// Every unresolved intent, oldest first.
+    pub fn unresolved(&self) -> Result<Vec<Intent>> {
+        let ops = op_ids(
+            &self.conn,
+            "SELECT op_id FROM intents WHERE terminal = 0 ORDER BY rowid",
+            [],
+        )?;
+        replay_all(&self.conn, ops)
+    }
+
+    /// The most recent intent on `key`.
+    pub fn latest_for(&self, key: &SerialKey) -> Result<Option<Intent>> {
+        let ops = op_ids(
+            &self.conn,
+            "SELECT op_id FROM intents WHERE serial_key = ?1
+             ORDER BY rowid DESC LIMIT 1",
+            [serial_key_text(key)],
+        )?;
+        Ok(replay_all(&self.conn, ops)?.into_iter().next())
+    }
+
+    /// Journals `intent` and its first `events` in one transaction, after
+    /// the core journal admission rule (per-ref serialization) accepts it.
+    pub fn journal(&mut self, intent: Intent, events: &[IntentEvent], now: u64) -> Result<Intent> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = serial_key_text(&intent.target().serial_key());
+        let related = op_ids(
+            &tx,
+            "SELECT op_id FROM intents
+             WHERE (serial_key = ?1 AND terminal = 0) OR op_id = ?2 OR op_id = ?3",
+            params![
+                key,
+                intent.op_id().as_str(),
+                intent.supersedes().map(OpId::as_str)
+            ],
+        )?;
+        let journal = replay_all(&tx, related)?;
+        check_journal_admission(&journal, &intent).map_err(|refusal| match refusal {
+            JournalRefusal::RefBusy(op) => Error::RefBusy {
+                ref_name: key.clone(),
+                op,
+            },
+            JournalRefusal::NotPending
+            | JournalRefusal::NoOpTarget
+            | JournalRefusal::DuplicateOpId
+            | JournalRefusal::SupersededUnknown
+            | JournalRefusal::SupersededNotTerminal
+            | JournalRefusal::SupersededOtherRef => Error::Admission(format!("{refusal:?}")),
+        })?;
+        tx.execute(
+            "INSERT INTO intents (op_id, serial_key, target, supersedes, state, terminal, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![
+                intent.op_id().as_str(),
+                key,
+                codec::encode_target(intent.target()),
+                intent.supersedes().map(OpId::as_str),
+                intent.why().state,
+                int(now)
+            ],
+        )?;
+        let mut current = intent;
+        let mut seq = 0u64;
+        for event in events {
+            current = append(&tx, &current, seq, event, now)?;
+            seq = seq.saturating_add(1);
+        }
+        tx.commit()?;
+        Ok(current)
+    }
+
+    /// Applies `event` to the journaled intent `op` and appends it, running
+    /// `effects(tx, before, after)` in the same transaction. A refused event
+    /// writes nothing.
+    pub fn record<F>(
+        &mut self,
+        op: &OpId,
+        event: &IntentEvent,
+        now: u64,
+        effects: F,
+    ) -> Result<Intent>
+    where
+        F: FnOnce(&Connection, &Intent, &Intent) -> Result<()>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = load_intent(&tx, op)?.ok_or_else(|| Error::NotFound(op.to_string()))?;
+        let seq = event_count(&tx, op)?;
+        let after = append(&tx, &before, seq, event, now)?;
+        effects(&tx, &before, &after)?;
+        tx.commit()?;
+        Ok(after)
+    }
+
+    /// The divergence records of `op`, oldest first.
+    pub fn divergences(&self, op: &OpId) -> Result<Vec<DivergenceRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, ref_name, expected_old, expected_new, observed, recorded_at
+             FROM divergences WHERE op_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([op.as_str()], |r| {
+            Ok(DivergenceRecord {
+                op_id: r.get(0)?,
+                ref_name: r.get(1)?,
+                expected_old: r.get(2)?,
+                expected_new: r.get(3)?,
+                observed: r.get(4)?,
+                recorded_at: uint(r.get(5)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The projected spec and alias of `task_id`.
+    pub fn task(&self, task_id: &str) -> Result<Option<(TaskSpec, Option<u64>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT s.task_id, s.title, s.body, s.acceptance, s.deps, s.tombstone,
+                        s.head_oid, s.op_count, a.alias
+                 FROM task_specs s LEFT JOIN task_aliases a USING (task_id)
+                 WHERE s.task_id = ?1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, u32>(7)?,
+                        r.get::<_, Option<i64>>(8)?.map(uint),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((task_id, title, body, acceptance, deps, tombstone, head_oid, op_count, alias)) =
+            row
+        else {
+            return Ok(None);
+        };
+        let list = |json: &str| {
+            serde_json::from_str::<Vec<String>>(json).map_err(|e| Error::CorruptTask {
+                ref_name: task_id.clone(),
+                detail: format!("projection row: {e}"),
+            })
+        };
+        let spec = TaskSpec {
+            acceptance: list(&acceptance)?,
+            deps: list(&deps)?,
+            task_id: task_id.clone(),
+            title,
+            body,
+            tombstone,
+            head_oid,
+            op_count,
+        };
+        Ok(Some((spec, alias)))
+    }
+
+    /// The task id behind display alias `#alias`.
+    pub fn task_for_alias(&self, alias: u64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT task_id FROM task_aliases WHERE alias = ?1",
+                [int(alias)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Replaces every task spec row with `specs` in one transaction, leaving
+    /// intents, events, divergences and aliases as they are.
+    pub fn reindex(&mut self, specs: &[TaskSpec]) -> Result<ReindexCounts> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM task_specs", [])?;
+        for spec in specs {
+            upsert_task(&tx, spec)?;
+            ensure_alias(&tx, &spec.task_id)?;
+        }
+        let count = |sql: &str| tx.query_row(sql, [], |r| r.get::<_, i64>(0).map(uint));
+        let counts = ReindexCounts {
+            tasks: count("SELECT count(*) FROM task_specs")?,
+            intents: count("SELECT count(*) FROM intents")?,
+            aliases: count("SELECT count(*) FROM task_aliases")?,
+        };
+        tx.commit()?;
+        Ok(counts)
+    }
+
+    /// Every projected task id with its head, sorted.
+    pub fn task_heads(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT task_id, head_oid FROM task_specs ORDER BY task_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Writes a consistent online backup of the database to `dest`.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        self.conn.backup(
+            rusqlite::MAIN_DB,
+            dest,
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        Ok(())
+    }
+
+    /// A `PASSIVE` WAL checkpoint (ADR-0001 §5); never blocks readers.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+}
+
+/// Upserts a projected task spec.
+pub fn upsert_task(conn: &Connection, spec: &TaskSpec) -> Result<()> {
+    let list = |v: &Vec<String>| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO task_specs (task_id, title, body, acceptance, deps, tombstone, head_oid, op_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (task_id) DO UPDATE SET
+            title = excluded.title, body = excluded.body, acceptance = excluded.acceptance,
+            deps = excluded.deps, tombstone = excluded.tombstone,
+            head_oid = excluded.head_oid, op_count = excluded.op_count",
+        params![
+            spec.task_id,
+            spec.title,
+            spec.body,
+            list(&spec.acceptance),
+            list(&spec.deps),
+            spec.tombstone,
+            spec.head_oid,
+            spec.op_count
+        ],
+    )?;
+    Ok(())
+}
+
+/// Gives `task_id` the next display alias if it has none.
+pub fn ensure_alias(conn: &Connection, task_id: &str) -> Result<()> {
+    conn.execute(
+        // An upsert would burn an AUTOINCREMENT value on conflict, so aliases
+        // would skip numbers; insert only when the task has none.
+        "INSERT INTO task_aliases (task_id)
+         SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM task_aliases WHERE task_id = ?1)",
+        [task_id],
+    )?;
+    Ok(())
+}
+
+/// Records an `UnexpectedRefDivergence`.
+pub fn record_divergence(conn: &Connection, record: &DivergenceRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO divergences (op_id, ref_name, expected_old, expected_new, observed, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            record.op_id,
+            record.ref_name,
+            record.expected_old,
+            record.expected_new,
+            record.observed,
+            int(record.recorded_at)
+        ],
+    )?;
+    Ok(())
+}
+
+/// The stored form of a serialization key.
+pub fn serial_key_text(key: &SerialKey) -> String {
+    let parts: Vec<&str> = match key {
+        SerialKey::LocalRef(name) => vec!["local-ref", name.as_str()],
+        SerialKey::RemoteBranch(remote, branch) => {
+            vec!["remote-branch", remote.as_str(), branch.as_str()]
+        }
+        SerialKey::PullRequest(repo, branch) => {
+            vec!["pull-request", repo.as_str(), branch.as_str()]
+        }
+    };
+    serde_json::to_string(&parts).unwrap_or_default()
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::Invalid(format!(
+            "state database refused WAL mode (journal_mode = {mode})"
+        )));
+    }
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+    let read = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    let applied = [
+        ("synchronous", read("synchronous")?, 2),
+        ("foreign_keys", read("foreign_keys")?, 1),
+        ("wal_autocheckpoint", read("wal_autocheckpoint")?, 1000),
+        ("busy_timeout", read("busy_timeout")?, 5000),
+    ];
+    if let Some((name, got, want)) = applied.iter().find(|(_, got, want)| got != want) {
+        return Err(Error::Invalid(format!(
+            "state database setting {name} is {got}, expected {want}"
+        )));
+    }
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if found > SCHEMA_VERSION {
+        return Err(Error::NewerSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let start = usize::try_from(found).unwrap_or(0);
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            i64::try_from(index.saturating_add(1)).unwrap_or(i64::MAX),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn append(
+    tx: &Transaction<'_>,
+    current: &Intent,
+    seq_before: u64,
+    event: &IntentEvent,
+    now: u64,
+) -> Result<Intent> {
+    let next = current.apply(event).map_err(|refusal| {
+        Error::Invalid(format!(
+            "intent {} refused {event:?}: {refusal:?}",
+            current.op_id()
+        ))
+    })?;
+    tx.execute(
+        "INSERT INTO intent_events (op_id, seq, event, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            current.op_id().as_str(),
+            int(seq_before.saturating_add(1)),
+            codec::encode_event(event),
+            int(now)
+        ],
+    )?;
+    tx.execute(
+        "UPDATE intents SET state = ?2, terminal = ?3 WHERE op_id = ?1",
+        params![
+            current.op_id().as_str(),
+            next.why().state,
+            next.state().is_terminal()
+        ],
+    )?;
+    Ok(next)
+}
+
+fn event_count(conn: &Connection, op: &OpId) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM intent_events WHERE op_id = ?1",
+        [op.as_str()],
+        |r| r.get::<_, i64>(0).map(uint),
+    )?)
+}
+
+fn op_ids<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> Result<Vec<OpId>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+    let mut ops = rows
+        .map(|r| r.map(OpId::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    ops.dedup();
+    Ok(ops)
+}
+
+fn replay_all(conn: &Connection, ops: Vec<OpId>) -> Result<Vec<Intent>> {
+    ops.iter()
+        .map(|op| load_intent(conn, op)?.ok_or_else(|| Error::NotFound(op.to_string())))
+        .collect()
+}
+
+fn load_intent(conn: &Connection, op: &OpId) -> Result<Option<Intent>> {
+    let corrupt = |detail: String| Error::CorruptJournal {
+        op: op.clone(),
+        detail,
+    };
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT target, supersedes FROM intents WHERE op_id = ?1",
+            [op.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((target, supersedes)) = row else {
+        return Ok(None);
+    };
+    let target = codec::decode_target(&target).map_err(corrupt)?;
+    let mut intent = Intent::new(op.clone(), target, supersedes.map(OpId::new));
+    let mut stmt =
+        conn.prepare("SELECT seq, event FROM intent_events WHERE op_id = ?1 ORDER BY seq")?;
+    let rows = stmt.query_map([op.as_str()], |r| {
+        Ok((uint(r.get::<_, i64>(0)?), r.get::<_, String>(1)?))
+    })?;
+    let mut expected_seq = 1u64;
+    for row in rows {
+        let (seq, json) = row?;
+        if seq != expected_seq {
+            return Err(corrupt(format!(
+                "event {seq} where {expected_seq} was expected"
+            )));
+        }
+        expected_seq = expected_seq.saturating_add(1);
+        let event = codec::decode_event(&json).map_err(|e| corrupt(format!("event {seq}: {e}")))?;
+        intent = intent
+            .apply(&event)
+            .map_err(|refusal| corrupt(format!("event {seq} refused on replay: {refusal:?}")))?;
+    }
+    Ok(Some(intent))
+}
+
+/// SQLite integers are signed; Tomte's counters and times fit in `i64`.
+fn int(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn uint(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tomte_core::fence::Admission;
+    use tomte_core::ids::{Oid, RefName, RefValue};
+    use tomte_core::intent::IntentTarget;
+
+    use super::*;
+
+    fn intent(op: &str, new: char) -> Intent {
+        Intent::new(
+            OpId::new(op),
+            IntentTarget::GitRef {
+                ref_name: RefName::new("refs/tomte/tasks/tm-0000000000000001"),
+                expected_old: RefValue::Absent,
+                expected_new: Oid::parse(&new.to_string().repeat(40)).unwrap(),
+            },
+            None,
+        )
+    }
+
+    /// Catches per-ref serialization depending on the CLI's early check: the
+    /// store refuses a second unresolved intent on the same ref and writes
+    /// nothing for it, and the partial unique index refuses it even when the
+    /// core admission check is bypassed.
+    #[test]
+    fn one_unresolved_intent_per_ref_is_enforced_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+        let dispatch = [IntentEvent::Dispatch(Admission::Admitted)];
+        store.journal(intent("op-a", 'a'), &dispatch, 1).unwrap();
+
+        let refused = store.journal(intent("op-b", 'b'), &dispatch, 2);
+        assert!(matches!(refused, Err(Error::RefBusy { ref op, .. }) if op.as_str() == "op-a"));
+        assert!(store.intent(&OpId::new("op-b")).unwrap().is_none());
+        assert_eq!(event_count(&store.conn, &OpId::new("op-b")).unwrap(), 0);
+
+        let key = serial_key_text(&intent("op-c", 'c').target().serial_key());
+        let raw = store.conn.execute(
+            "INSERT INTO intents (op_id, serial_key, target, state, terminal, created_at)
+             VALUES ('op-c', ?1, '{}', 'Executing', 0, 3)",
+            [key],
+        );
+        assert!(raw.is_err(), "the partial unique index must refuse it");
+    }
+}

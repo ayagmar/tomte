@@ -124,12 +124,11 @@ else
     pass "cargo-deny on tomte-core randomness: proptest's rand stays allowed"
 fi
 
-# 2. cargo-deny scoping: the same crates in tomted are allowed.
+# 2. cargo-deny scoping: the same crates in tomted are allowed. tomted already
+#    depends on the real rusqlite (S1-05), so only tokio is injected.
 fresh_copy
 stub_crate tokio
-stub_crate rusqlite
 add_dep tomted dependencies tokio
-add_dep tomted dependencies rusqlite
 relock
 run "$work/deny-daemon" core_deny
 expect_pass "cargo-deny allows tokio and rusqlite in tomted" "$work/deny-daemon"
