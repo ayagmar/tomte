@@ -1,18 +1,21 @@
 //! Data minimization (ADR-0001 §5): the three recording classes, the
 //! redaction applied before an excerpt is persisted, the per-Launch caps and
-//! their gap markers, and the storage-pressure rule.
+//! their gap markers, retention, and the storage-pressure rule.
 //!
-//! - [`RecordClass::Structured`]: journal events and replay capsules. They
-//!   hold ids, states, object ids and provenance only;
+//! - Class 1, structured: journal events and replay capsules. They hold
+//!   validated identifiers, states, object ids and provenance only;
 //!   [`check_structured_text`] refuses any string that looks like a raw
-//!   prompt, diff, terminal cast or secret.
-//! - [`RecordClass::Excerpt`]: diagnostic text, passed through [`redact`]
-//!   and then capped by [`plan_excerpt`] at [`EXCERPT_CAP_PER_LAUNCH`].
-//! - [`RecordClass::Raw`]: raw prompts and PTY output, recorded only under
-//!   [`RawRecording::Enabled`] and capped by [`plan_raw`].
+//!   prompt, diff, terminal cast or secret, and [`check_identifier`] refuses
+//!   anything multi-line, oversized or containing whitespace.
+//! - Class 2, [`GapClass::Excerpt`]: diagnostic text, redacted by [`redact`]
+//!   or a streaming [`ExcerptSanitizer`] into a [`Redacted`] (the only
+//!   excerpt input the store takes), capped by [`plan_excerpt`] at
+//!   [`EXCERPT_CAP_PER_LAUNCH`] and kept [`EXCERPT_RETENTION_MS`].
+//! - Class 3, [`GapClass::Raw`]: raw prompts and PTY output, recorded only
+//!   under [`RawRecording::Enabled`] and capped by [`plan_raw`].
 //!
-//! Whatever a cap or a policy keeps out is reported as a [`Gap`], so a
-//! reader can always tell missing data from absent data.
+//! Whatever a cap, a policy or retention keeps out is reported as a [`Gap`],
+//! so a reader can always tell missing data from absent data.
 
 /// Sanitized excerpt bytes stored per Launch.
 pub const EXCERPT_CAP_PER_LAUNCH: u64 = 64 * 1024;
@@ -26,15 +29,20 @@ pub const STRUCTURED_TEXT_MAX: usize = 1024;
 pub const WAL_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 /// Free space on the state volume below which writes are refused.
 pub const FREE_SPACE_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+/// How long a sanitized excerpt is kept: 14 days, in milliseconds.
+pub const EXCERPT_RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+/// The longest identifier (op, Launch, ref, branch, remote, repository).
+pub const ID_MAX: usize = 255;
+/// A streaming sanitizer flushes a line without a newline past this size.
+pub const SANITIZER_PENDING_MAX: usize = 8 * 1024;
 
-/// The three recording classes.
+/// The recording classes that can lose data, and so have gap markers.
+/// Structured records are never dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RecordClass {
-    /// Structured events: always retained, never raw content.
-    Structured,
-    /// Sanitized diagnostic excerpts: redacted and capped.
+pub enum GapClass {
+    /// Class 2, sanitized excerpts.
     Excerpt,
-    /// Raw prompts and terminal casts: opt-in and capped.
+    /// Class 3, raw prompts and PTY output.
     Raw,
 }
 
@@ -68,6 +76,13 @@ pub enum GapReason {
     RawDisabled,
     /// The state volume is below its free-space floor.
     DiskPressure,
+    /// Stored excerpts were pruned after [`EXCERPT_RETENTION_MS`].
+    Expired,
+}
+
+/// Excerpts recorded before this time have passed their retention.
+pub fn retention_cutoff(now_ms: u64) -> u64 {
+    now_ms.saturating_sub(EXCERPT_RETENTION_MS)
 }
 
 /// Bytes that were not recorded, and why.
@@ -161,6 +176,43 @@ pub enum Pressure {
     DiskLow,
 }
 
+/// A write the storage guard admits or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    /// A journaled ref mutation (task add or tombstone).
+    Mutation,
+    /// Sealing a replay capsule.
+    CapsuleSeal,
+    /// A class 2 or class 3 recording.
+    Recording,
+    /// Startup reconciliation of unresolved intents.
+    Recovery,
+}
+
+/// What the storage guard lets a write do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAdmission {
+    /// Write.
+    Write,
+    /// Store nothing but the gap marker (a few bytes).
+    GapOnly,
+    /// Refuse before writing anything.
+    Refuse,
+}
+
+/// The one write-admission table. Under disk pressure mutations and seals
+/// are refused, recordings shrink to their gap marker, and recovery still
+/// runs: it writes a few rows and settles state the owner needs, and an
+/// unreconciled intent would block its ref.
+pub fn admit_write(pressure: Pressure, kind: WriteKind) -> WriteAdmission {
+    match (pressure, kind) {
+        (Pressure::Normal | Pressure::WalOverTarget, _)
+        | (Pressure::DiskLow, WriteKind::Recovery) => WriteAdmission::Write,
+        (Pressure::DiskLow, WriteKind::Recording) => WriteAdmission::GapOnly,
+        (Pressure::DiskLow, WriteKind::Mutation | WriteKind::CapsuleSeal) => WriteAdmission::Refuse,
+    }
+}
+
 /// Classifies the measured WAL size and free space. Low disk wins: a
 /// checkpoint does not free space on the volume.
 pub fn assess(limits: StorageLimits, wal_bytes: u64, free_bytes: u64) -> Pressure {
@@ -186,6 +238,34 @@ pub enum RawContent {
     Secret,
 }
 
+/// Why a string is not an identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidId {
+    /// Empty.
+    Empty,
+    /// Longer than [`ID_MAX`] bytes.
+    TooLong,
+    /// Holds whitespace or a control character (so no line breaks).
+    Whitespace,
+    /// Holds raw content (a secret).
+    Raw(RawContent),
+}
+
+/// Checks an identifier: 1 to [`ID_MAX`] bytes, no whitespace or control
+/// characters, and structured text (so a URL with a token is refused).
+pub fn check_identifier(text: &str) -> Result<(), InvalidId> {
+    if text.is_empty() {
+        return Err(InvalidId::Empty);
+    }
+    if text.len() > ID_MAX {
+        return Err(InvalidId::TooLong);
+    }
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(InvalidId::Whitespace);
+    }
+    check_structured_text(text).map_err(InvalidId::Raw)
+}
+
 /// Checks one string bound for a structured record. Short owner text with
 /// newlines and tabs passes; terminal escapes, diffs and secrets do not.
 pub fn check_structured_text(text: &str) -> Result<(), RawContent> {
@@ -207,19 +287,140 @@ pub fn check_structured_text(text: &str) -> Result<(), RawContent> {
     if text.lines().any(diff_line) {
         return Err(RawContent::Diff);
     }
-    if redact(text).redactions > 0 {
+    if redact(text).redactions() > 0 {
         return Err(RawContent::Secret);
     }
     Ok(())
 }
 
-/// Redacted text and how many spans were replaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Redacted text and how many spans were replaced. Only [`redact`] and
+/// [`ExcerptSanitizer`] make one, so holding a `Redacted` proves the text
+/// went through redaction; the store takes excerpts only in this form.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Redacted {
+    text: String,
+    redactions: u32,
+}
+
+impl Redacted {
     /// The text with every detected secret replaced by `[REDACTED:<kind>]`.
-    pub text: String,
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Spans replaced.
-    pub redactions: u32,
+    pub fn redactions(&self) -> u32 {
+        self.redactions
+    }
+
+    fn append(&mut self, other: Self) {
+        self.text.push_str(&other.text);
+        self.redactions = self.redactions.saturating_add(other.redactions);
+    }
+}
+
+/// Line-buffered redaction of a stream (a Launch's stderr, say). It holds
+/// back an unfinished line, so a token or a `key: value` pair split across
+/// chunks is redacted whole, and it drops every line of a private key block
+/// that spans chunks. A line still unfinished past
+/// [`SANITIZER_PENDING_MAX`] bytes is flushed except its last two words.
+/// Call [`Self::finish`] at the end of the stream.
+#[derive(Debug, Clone, Default)]
+pub struct ExcerptSanitizer {
+    pending: String,
+    in_private_key: bool,
+}
+
+impl ExcerptSanitizer {
+    /// An empty sanitizer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds `chunk`; returns the redacted text of every line it finished.
+    pub fn push(&mut self, chunk: &str) -> Redacted {
+        self.pending.push_str(chunk);
+        let mut out = Redacted::default();
+        while let Some(newline) = self.pending.find('\n') {
+            let rest = self.pending.split_off(newline.saturating_add(1));
+            let line = core::mem::replace(&mut self.pending, rest);
+            out.append(self.line(&line));
+        }
+        if self.pending.len() > SANITIZER_PENDING_MAX {
+            if self.in_private_key {
+                self.pending.clear();
+            } else {
+                let cut = flush_point(&self.pending);
+                let rest = self.pending.split_off(cut);
+                let head = core::mem::replace(&mut self.pending, rest);
+                out.append(redact(&head));
+            }
+        }
+        out
+    }
+
+    /// Redacts whatever is still held.
+    pub fn finish(mut self) -> Redacted {
+        let rest = core::mem::take(&mut self.pending);
+        if self.in_private_key {
+            Redacted::default()
+        } else {
+            redact(&rest)
+        }
+    }
+
+    fn line(&mut self, line: &str) -> Redacted {
+        if self.in_private_key {
+            return match line.find("-----END ") {
+                Some(end) => {
+                    self.in_private_key = false;
+                    let after = line.get(end..).unwrap_or_default();
+                    let footer = after
+                        .get(9..)
+                        .and_then(|f| f.find("-----"))
+                        .map_or(after.len(), |f| f.saturating_add(14));
+                    // The marker line already ended the block.
+                    let rest = after.get(footer..).unwrap_or_default();
+                    redact(rest.strip_prefix('\n').unwrap_or(rest))
+                }
+                None => Redacted::default(),
+            };
+        }
+        let opens_key = line.find("-----BEGIN ").filter(|&begin| {
+            let after = line.get(begin..).unwrap_or_default();
+            after.contains("PRIVATE KEY") && !after.contains("-----END ")
+        });
+        match opens_key {
+            Some(begin) => {
+                self.in_private_key = true;
+                let mut out = redact(line.get(..begin).unwrap_or_default());
+                let mut count = out.redactions;
+                push_marker(&mut out.text, "private-key", &mut count);
+                out.text.push('\n');
+                out.redactions = count;
+                out
+            }
+            None => redact(line),
+        }
+    }
+}
+
+/// Where to cut an overlong unfinished line: before its last two words, so
+/// a token or a `key: value` pair is not split. Zero means "flush it all".
+fn flush_point(text: &str) -> usize {
+    let mut words = 0;
+    let mut in_word = false;
+    for (i, c) in text.char_indices().rev() {
+        let sep = is_separator(c);
+        if !sep && !in_word {
+            words += 1;
+        }
+        if sep && in_word && words == 2 {
+            return i.saturating_add(c.len_utf8());
+        }
+        in_word = !sep;
+    }
+    0
 }
 
 const MARKER_OPEN: &str = "[REDACTED:";
@@ -237,35 +438,55 @@ pub fn redact(text: &str) -> Redacted {
     let mut out = String::with_capacity(unpemmed.len());
     let mut pending: Option<Pending> = None;
     let mut prev_word: Option<&str> = None;
+    let mut last_sep = "";
+    // Inside a quoted secret value: skip words until the closing quote.
+    let mut quoted: Option<char> = None;
     for segment in segments(&unpemmed) {
         let word = match segment {
             Segment::Separator(sep) => {
-                out.push_str(sep);
+                match quoted {
+                    // The quote closes at its match or, unterminated, at
+                    // the end of the line.
+                    Some(q) => {
+                        if let Some(close) = sep.find([q, '\n']) {
+                            quoted = None;
+                            out.push_str(sep.get(close..).unwrap_or_default());
+                        }
+                    }
+                    None => out.push_str(sep),
+                }
+                last_sep = sep;
                 continue;
             }
             Segment::Word(word) => word,
         };
+        if quoted.is_some() {
+            continue;
+        }
         let prev = prev_word.replace(word);
+        let opening = last_sep.chars().last().filter(|c| matches!(c, '"' | '\''));
         if let Some(next) = pending.take() {
             match next {
                 Pending::AfterAuthorization if is_auth_scheme(word) => {
                     out.push_str(word);
-                    pending = Some(Pending::Value("credentials"));
+                    pending = Some(Pending::Value("credentials", opening));
                     continue;
                 }
                 Pending::Bearer if !token_like(word, 8) => {}
-                Pending::AfterAuthorization | Pending::Bearer | Pending::Value(_)
+                Pending::AfterAuthorization | Pending::Bearer | Pending::Value(..)
                     if is_marker(word) => {}
                 Pending::AfterAuthorization => {
                     push_marker(&mut out, "credentials", &mut count);
+                    quoted = opening;
                     continue;
                 }
                 Pending::Bearer => {
                     push_marker(&mut out, "bearer", &mut count);
                     continue;
                 }
-                Pending::Value(kind) => {
+                Pending::Value(kind, quote) => {
                     push_marker(&mut out, kind, &mut count);
+                    quoted = quote.or(opening);
                     continue;
                 }
             }
@@ -286,8 +507,9 @@ enum Pending {
     AfterAuthorization,
     /// After the word `Bearer`: a token-like word.
     Bearer,
-    /// After `<secret key>:` or `<secret key>=`: the value.
-    Value(&'static str),
+    /// After `<secret key>:` or `<secret key>=`: the value, quoted if the
+    /// quote opened before an auth scheme word.
+    Value(&'static str, Option<char>),
 }
 
 /// What the word after `word` is, given the word before it. A lone `:` or
@@ -306,7 +528,7 @@ fn pending_after(word: &str, prev: Option<&str>) -> Option<Pending> {
     {
         Some(Pending::AfterAuthorization)
     } else if sensitive_key(key) {
-        Some(Pending::Value("secret"))
+        Some(Pending::Value("secret", None))
     } else {
         None
     }

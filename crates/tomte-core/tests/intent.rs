@@ -272,14 +272,14 @@ fn all_zero_oid_is_refused() {
 #[test]
 fn no_op_targets_are_refused_at_admission() {
     let local = IntentTarget::GitRef {
-        ref_name: RefName::new("refs/tomte/tasks/tm-01"),
+        ref_name: RefName::new("refs/tomte/tasks/tm-01").unwrap(),
         expected_old: at(OID1),
         expected_new: oid(OID1),
     };
     let remote = IntentTarget::RemotePush {
-        remote: Remote::new("origin"),
-        repo: Repo::new("owner/fixture"),
-        branch: BranchName::new("tomte/tm-01"),
+        remote: Remote::new("origin").unwrap(),
+        repo: Repo::new("owner/fixture").unwrap(),
+        branch: BranchName::new("tomte/tm-01").unwrap(),
         expected_remote_old: at(CANDIDATE),
         candidate: oid(CANDIDATE),
     };
@@ -308,10 +308,10 @@ fn lost_push_response_reconciles_from_remote_oid() {
 fn our_pr(marker: &str, head: u8) -> PrLookup {
     PrLookup::One {
         pr: PR,
-        repo: Repo::new("owner/fixture"),
-        head_branch: BranchName::new("tomte/tm-01"),
-        base_branch: BranchName::new("main"),
-        marker: OpId::new(marker),
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
+        marker: OpId::new(marker).unwrap(),
         head: oid(head),
     }
 }
@@ -442,10 +442,14 @@ fn one_unresolved_intent_per_ref_and_retries_supersede_settled_intents() {
     let first = intent("op-1", git_ref_target());
     assert_eq!(check_journal_admission(&[], &first), Ok(()));
     let journal = vec![first.clone()];
-    let second = Intent::new(OpId::new("op-2"), git_ref_target(), Some(OpId::new("op-1")));
+    let second = Intent::new(
+        OpId::new("op-2").unwrap(),
+        git_ref_target(),
+        Some(OpId::new("op-1").unwrap()),
+    );
     assert_eq!(
         check_journal_admission(&journal, &second),
-        Err(JournalRefusal::RefBusy(OpId::new("op-1")))
+        Err(JournalRefusal::RefBusy(OpId::new("op-1").unwrap()))
     );
     assert_eq!(
         check_journal_admission(&journal, &intent("op-3", push_target())),
@@ -860,7 +864,7 @@ proptest! {
             }
             let target = targets[usize::from(which)].clone();
             let supersedes = if supersede { journal.get(pick).map(|i| i.op_id().clone()) } else { None };
-            let candidate = Intent::new(OpId::new(format!("op-{n}")), target, supersedes);
+            let candidate = Intent::new(OpId::new(format!("op-{n}")).unwrap(), target, supersedes);
             if check_journal_admission(&journal, &candidate).is_ok() {
                 journal.push(candidate);
             }

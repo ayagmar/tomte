@@ -13,6 +13,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use tomte_core::ids::OpId;
 use tomte_core::intent::{Intent, IntentEvent, JournalRefusal, SerialKey, check_journal_admission};
+use tomte_core::record::RawRecording;
 
 use crate::codec;
 use crate::error::{Error, Result};
@@ -21,8 +22,8 @@ use crate::task::TaskSpec;
 mod recording;
 
 pub use recording::{
-    Excerpt, GapClass, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
-    gap_reason_text, guard_structured, guard_value,
+    Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
+    gap_reason_text, guard_structured, guard_text, guard_value,
 };
 
 /// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
@@ -124,20 +125,23 @@ WHEN (SELECT coalesce(sum(length(data)), 0) FROM raw_records WHERE launch_id = N
        + length(NEW.data) > 10485760
 BEGIN SELECT RAISE(ABORT, 'raw cap exceeded'); END;
 
--- Gap markers: what a cap, the raw policy or disk pressure kept out. One
--- row per Launch, class and reason; `after_seq` is the last record stored
--- before the gap began (0 for none), a truncated record included.
+-- Gap markers: what a cap, the raw policy, disk pressure or retention kept
+-- out. `after_seq` is the last record stored before the gap began (0 for
+-- none), a truncated record included; drops with the same reason and
+-- nothing stored in between share a row. `expired` rows (after_seq 0) say
+-- excerpts 1..through_seq were pruned.
 CREATE TABLE recording_gaps (
     launch_id      TEXT NOT NULL,
     class          TEXT NOT NULL CHECK (class IN ('excerpt', 'raw')),
-    reason         TEXT NOT NULL
-        CHECK (reason IN ('launch_cap', 'project_cap', 'raw_disabled', 'disk_pressure')),
+    reason         TEXT NOT NULL CHECK (reason IN
+        ('launch_cap', 'project_cap', 'raw_disabled', 'disk_pressure', 'expired')),
     after_seq      INTEGER NOT NULL CHECK (after_seq >= 0),
+    through_seq    INTEGER CHECK ((reason = 'expired') = (through_seq IS NOT NULL)),
     dropped_bytes  INTEGER NOT NULL CHECK (dropped_bytes > 0),
     dropped_chunks INTEGER NOT NULL CHECK (dropped_chunks > 0),
     first_at       INTEGER NOT NULL,
     last_at        INTEGER NOT NULL,
-    PRIMARY KEY (launch_id, class, reason)
+    PRIMARY KEY (launch_id, class, reason, after_seq)
 ) STRICT;
 
 -- Sealed replay capsules: canonical JSON, validated before insert.
@@ -160,6 +164,35 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    raw: RawRecording,
+}
+
+/// How a store is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreOptions {
+    /// WAL target (`journal_size_limit`).
+    pub wal_target_bytes: u64,
+    /// The class 3 policy every raw write follows.
+    pub raw: RawRecording,
+}
+
+/// What one `PASSIVE` checkpoint did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Frames in the WAL.
+    pub log_frames: u64,
+    /// Frames copied into the database.
+    pub checkpointed_frames: u64,
+}
+
+impl Checkpoint {
+    /// Whether every frame was copied, so the next write restarts the WAL.
+    /// A reader holding an older snapshot leaves it incomplete; the WAL
+    /// then keeps growing until that reader ends and a later checkpoint
+    /// completes, while the free-space floor still refuses writes.
+    pub fn complete(&self) -> bool {
+        self.checkpointed_frames >= self.log_frames
+    }
 }
 
 /// A recorded `UnexpectedRefDivergence`.
@@ -194,18 +227,26 @@ impl Store {
     /// Opens (creating if needed) the database at `path`, applies the
     /// durability settings and migrates the schema. The WAL is truncated
     /// back to the default 64 MB target after each checkpoint.
+    /// Raw recording is disabled.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_wal_target(path, tomte_core::record::WAL_TARGET_BYTES)
+        Self::open_with(
+            path,
+            StoreOptions {
+                wal_target_bytes: tomte_core::record::WAL_TARGET_BYTES,
+                raw: RawRecording::Disabled,
+            },
+        )
     }
 
-    /// [`Self::open`] with another WAL target (`journal_size_limit`).
-    pub fn open_with_wal_target(path: &Path, wal_target_bytes: u64) -> Result<Self> {
+    /// [`Self::open`] with explicit options.
+    pub fn open_with(path: &Path, options: StoreOptions) -> Result<Self> {
         let mut conn = Connection::open(path)?;
-        configure(&conn, int(wal_target_bytes))?;
+        configure(&conn, int(options.wal_target_bytes))?;
         migrate(&mut conn)?;
         Ok(Self {
             conn,
             path: path.to_path_buf(),
+            raw: options.raw,
         })
     }
 
@@ -294,6 +335,11 @@ impl Store {
         })?;
         let target = codec::encode_target(intent.target());
         guard_structured("intent target", &target)?;
+        guard_text("op id", intent.op_id().as_str())?;
+        guard_text("serial key", &key)?;
+        if let Some(supersedes) = intent.supersedes() {
+            guard_text("supersedes", supersedes.as_str())?;
+        }
         tx.execute(
             "INSERT INTO intents (op_id, serial_key, target, supersedes, state, terminal, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
@@ -463,10 +509,18 @@ impl Store {
     /// A `PASSIVE` WAL checkpoint (ADR-0001 §5); never blocks readers.
     /// After it, the next write restarts the WAL and truncates it to the
     /// target (`journal_size_limit`).
-    pub fn checkpoint(&self) -> Result<()> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
-        Ok(())
+    pub fn checkpoint(&self) -> Result<Checkpoint> {
+        // Columns: busy (always 0 for PASSIVE), WAL frames, frames copied;
+        // -1 when the database is not in WAL mode.
+        let (log, done): (i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(1)?, r.get(2)?))
+                })?;
+        Ok(Checkpoint {
+            log_frames: uint(log),
+            checkpointed_frames: uint(done),
+        })
     }
 
     /// The WAL file's current size in bytes (0 when there is none).
@@ -519,6 +573,20 @@ pub fn ensure_alias(conn: &Connection, task_id: &str) -> Result<()> {
 
 /// Records an `UnexpectedRefDivergence`.
 pub fn record_divergence(conn: &Connection, record: &DivergenceRecord) -> Result<()> {
+    for (what, value) in [
+        ("divergence op id", Some(record.op_id.as_str())),
+        ("divergence ref", Some(record.ref_name.as_str())),
+        ("divergence expected old", record.expected_old.as_deref()),
+        (
+            "divergence expected new",
+            Some(record.expected_new.as_str()),
+        ),
+        ("divergence observed", record.observed.as_deref()),
+    ] {
+        if let Some(value) = value {
+            guard_text(what, value)?;
+        }
+    }
     conn.execute(
         "INSERT INTO divergences (op_id, ref_name, expected_old, expected_new, observed, recorded_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -617,6 +685,7 @@ fn append(
     })?;
     let encoded = codec::encode_event(event);
     guard_structured("intent event", &encoded)?;
+    guard_text("intent state", next.why().state)?;
     tx.execute(
         "INSERT INTO intent_events (op_id, seq, event, recorded_at) VALUES (?1, ?2, ?3, ?4)",
         params![
@@ -648,9 +717,10 @@ fn event_count(conn: &Connection, op: &OpId) -> Result<u64> {
 fn op_ids<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> Result<Vec<OpId>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
-    let mut ops = rows
-        .map(|r| r.map(OpId::new))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut ops = Vec::new();
+    for row in rows {
+        ops.push(OpId::new(row?)?);
+    }
     ops.dedup();
     Ok(ops)
 }
@@ -677,7 +747,11 @@ fn load_intent(conn: &Connection, op: &OpId) -> Result<Option<Intent>> {
         return Ok(None);
     };
     let target = codec::decode_target(&target).map_err(corrupt)?;
-    let mut intent = Intent::new(op.clone(), target, supersedes.map(OpId::new));
+    let supersedes = supersedes
+        .map(OpId::new)
+        .transpose()
+        .map_err(|e| corrupt(format!("supersedes: {e:?}")))?;
+    let mut intent = Intent::new(op.clone(), target, supersedes);
     let mut stmt =
         conn.prepare("SELECT seq, event FROM intent_events WHERE op_id = ?1 ORDER BY seq")?;
     let rows = stmt.query_map([op.as_str()], |r| {
@@ -719,9 +793,9 @@ mod tests {
 
     fn intent(op: &str, new: char) -> Intent {
         Intent::new(
-            OpId::new(op),
+            OpId::new(op).unwrap(),
             IntentTarget::GitRef {
-                ref_name: RefName::new("refs/tomte/tasks/tm-0000000000000001"),
+                ref_name: RefName::new("refs/tomte/tasks/tm-0000000000000001").unwrap(),
                 expected_old: RefValue::Absent,
                 expected_new: Oid::parse(&new.to_string().repeat(40)).unwrap(),
             },
@@ -742,8 +816,11 @@ mod tests {
 
         let refused = store.journal(intent("op-b", 'b'), &dispatch, 2);
         assert!(matches!(refused, Err(Error::RefBusy { ref op, .. }) if op.as_str() == "op-a"));
-        assert!(store.intent(&OpId::new("op-b")).unwrap().is_none());
-        assert_eq!(event_count(&store.conn, &OpId::new("op-b")).unwrap(), 0);
+        assert!(store.intent(&OpId::new("op-b").unwrap()).unwrap().is_none());
+        assert_eq!(
+            event_count(&store.conn, &OpId::new("op-b").unwrap()).unwrap(),
+            0
+        );
 
         let key = serial_key_text(&intent("op-c", 'c').target().serial_key());
         let raw = store.conn.execute(
@@ -812,9 +889,101 @@ mod tests {
         );
         assert!(
             store
-                .gaps(&tomte_core::ids::LaunchId::new("l"))
+                .gaps(&tomte_core::ids::LaunchId::new("l").unwrap())
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn launch(n: usize) -> tomte_core::ids::LaunchId {
+        tomte_core::ids::LaunchId::new(format!("launch-{n}")).unwrap()
+    }
+
+    /// Retention is what frees the 10 MiB project budget: a full project
+    /// refuses new excerpts (a `project_cap` gap), and once the old ones
+    /// pass 14 days they are pruned into one `expired` marker per Launch,
+    /// the space is reused, and numbering continues after the pruned seqs.
+    #[test]
+    fn retention_reclaims_project_capacity() {
+        use tomte_core::record::{
+            EXCERPT_CAP_PER_LAUNCH, EXCERPT_CAP_PER_PROJECT, EXCERPT_RETENTION_MS, GapReason,
+            redact,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+        let full = redact(&"x".repeat(usize::try_from(EXCERPT_CAP_PER_LAUNCH).unwrap()));
+        let launches = usize::try_from(EXCERPT_CAP_PER_PROJECT / EXCERPT_CAP_PER_LAUNCH).unwrap();
+        let t0 = 1_000;
+        for n in 0..launches {
+            assert_eq!(
+                store.record_excerpt(&launch(n), &full, t0).unwrap().seq,
+                Some(1)
+            );
+        }
+        let late = launch(launches);
+        let refused = store.record_excerpt(&late, &redact("new"), t0 + 1).unwrap();
+        assert_eq!(refused.seq, None);
+        assert_eq!(store.gaps(&late).unwrap()[0].reason, GapReason::ProjectCap);
+
+        let later = t0 + EXCERPT_RETENTION_MS + 1;
+        let kept = store.record_excerpt(&late, &redact("new"), later).unwrap();
+        assert_eq!(kept.seq, Some(1));
+        let gaps = store.gaps(&launch(0)).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(
+            (gaps[0].reason, gaps[0].through_seq, gaps[0].dropped_bytes),
+            (GapReason::Expired, Some(1), EXCERPT_CAP_PER_LAUNCH)
+        );
+        assert!(store.excerpts(&launch(0)).unwrap().is_empty());
+        let next = store
+            .record_excerpt(&launch(0), &redact("again"), later)
+            .unwrap();
+        assert_eq!(next.seq, Some(2));
+        assert_eq!(store.prune_expired(later).unwrap(), 0);
+    }
+
+    /// Gap markers keep their position: two disk-pressure drops separated
+    /// by a stored excerpt are two markers, and back-to-back drops are one.
+    #[test]
+    fn gaps_coalesce_only_when_contiguous() {
+        use tomte_core::record::{GapClass, GapReason, redact};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+        let l = launch(0);
+        let drop = |store: &mut Store, len| {
+            store
+                .record_dropped(&l, GapClass::Excerpt, len, GapReason::DiskPressure, 1)
+                .unwrap();
+        };
+        drop(&mut store, 3);
+        drop(&mut store, 4);
+        store.record_excerpt(&l, &redact("kept"), 2).unwrap();
+        drop(&mut store, 5);
+        let gaps: Vec<_> = store
+            .gaps(&l)
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.after_seq, g.dropped_bytes, g.dropped_chunks))
+            .collect();
+        assert_eq!(gaps, [(0, 7, 2), (1, 5, 1)]);
+    }
+
+    /// A reader on an older snapshot keeps a checkpoint from copying every
+    /// frame; the result says so instead of claiming the WAL was reset.
+    #[test]
+    fn checkpoint_reports_an_active_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let mut store = Store::open(&path).unwrap();
+        store.set_meta("a", "1").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM meta", [], |r| r.get(0))
+            .unwrap();
+        store.set_meta("b", "2").unwrap();
+        assert!(!store.checkpoint().unwrap().complete());
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(store.checkpoint().unwrap().complete());
     }
 }

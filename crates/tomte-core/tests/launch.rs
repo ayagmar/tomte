@@ -19,7 +19,11 @@ use tomte_core::launch::{
 const GEN: Generation = Generation(4);
 
 fn registered() -> Launch {
-    Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), GEN)
+    Launch::registered(
+        LaunchId::new("ln-1").unwrap(),
+        AttemptId::new("at-1").unwrap(),
+        GEN,
+    )
 }
 
 fn run(events: &[LaunchEvent]) -> (Launch, Vec<LaunchEffect>) {
@@ -128,7 +132,7 @@ fn missing_isolation_fails_closed_before_spawn() {
 // fresh table denies the old token by default.
 #[test]
 fn restart_denies_pre_restart_tokens_by_default() {
-    let launch = LaunchId::new("ln-1");
+    let launch = LaunchId::new("ln-1").unwrap();
     let mut table = FenceTable::at_startup();
     table.authorize(&launch, GEN).unwrap();
     assert_eq!(table.admit(&launch, GEN), Admission::Admitted);
@@ -152,7 +156,7 @@ fn restart_denies_pre_restart_tokens_by_default() {
 // fenced and stopped.
 #[test]
 fn live_scope_after_memory_only_stop_stays_denied() {
-    let id = LaunchId::new("ln-1");
+    let id = LaunchId::new("ln-1").unwrap();
     let (running, effects) = run(&[E::ScopeSpawned]);
     let mut table = FenceTable::at_startup();
     for effect in effects {
@@ -289,7 +293,7 @@ proptest! {
     fn fence_admits_only_authorized_unfenced_generation(
         ops in proptest::collection::vec((0u8..4, 0u8..2, 1u64..3), 0..40)
     ) {
-        let launches = [LaunchId::new("a"), LaunchId::new("b")];
+        let launches = [LaunchId::new("a").unwrap(), LaunchId::new("b").unwrap()];
         let mut table = FenceTable::at_startup();
         let mut authorized: Vec<(LaunchId, Generation)> = Vec::new();
         let mut fenced: Vec<LaunchId> = Vec::new();
@@ -330,7 +334,7 @@ fn launch_ids_must_be_unit_safe() {
     let longest = "x".repeat(tomte_core::launch::MAX_LAUNCH_ID_LEN);
     for good in ["a", "L-1_b", longest.as_str()] {
         assert!(
-            tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(good)),
+            tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(good).unwrap()),
             "{good:?}"
         );
     }
@@ -346,8 +350,10 @@ fn launch_ids_must_be_unit_safe() {
         "é",
         too_long.as_str(),
     ] {
+        // Refused as an identifier already, or as a unit name.
         assert!(
-            !tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(bad)),
+            LaunchId::new(bad).is_err_and(|_| matches!(bad, "" | "a b"))
+                || !tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(bad).unwrap()),
             "{bad:?}"
         );
     }

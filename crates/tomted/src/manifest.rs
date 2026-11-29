@@ -372,10 +372,10 @@ mod tests {
 
     fn render(tiocsti: Tiocsti) -> (Vec<String>, LaunchDirs) {
         let host = VerifiedHost::assumed(HostTools::system("/opt/tomted".into()), tiocsti);
-        let dirs = LaunchDirs::new(Path::new("/state/launches"), &LaunchId::new("L1"));
+        let dirs = LaunchDirs::new(Path::new("/state/launches"), &LaunchId::new("L1").unwrap());
         let manifest = IsolationManifest::tier1(
             &host,
-            LaunchId::new("L1"),
+            LaunchId::new("L1").unwrap(),
             Generation(3),
             dirs.clone(),
             vec!["/bin/sh".into()],

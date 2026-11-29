@@ -9,12 +9,14 @@ mod common;
 use common::config;
 use proptest::prelude::*;
 use tomte_core::record::{
-    EXCERPT_CAP_PER_LAUNCH, EXCERPT_CAP_PER_PROJECT, Gap, GapReason, Plan, Pressure,
-    RAW_CAP_PER_LAUNCH, RawContent, RawRecording, STRUCTURED_TEXT_MAX, StorageLimits, assess,
-    check_structured_text, plan_excerpt, plan_raw, redact,
+    EXCERPT_CAP_PER_LAUNCH, EXCERPT_CAP_PER_PROJECT, EXCERPT_RETENTION_MS, ExcerptSanitizer, Gap,
+    GapReason, ID_MAX, InvalidId, Plan, Pressure, RAW_CAP_PER_LAUNCH, RawContent, RawRecording,
+    SANITIZER_PENDING_MAX, STRUCTURED_TEXT_MAX, StorageLimits, WriteAdmission, WriteKind,
+    admit_write, assess, check_identifier, check_structured_text, plan_excerpt, plan_raw, redact,
+    retention_cutoff,
 };
 
-const GITHUB: &str = "ghp_R4nd0mT0k3nValue0123456789abcdef";
+const GITHUB: &str = "ghp_FakeT0kenValue0123456789abcdefgh";
 const ANTHROPIC: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
 const AWS_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
 const JWT: &str =
@@ -63,17 +65,21 @@ fn redacts_every_supported_secret_shape() {
     for (text, secret) in cases {
         let out = redact(text);
         assert!(
-            !out.text.contains(secret),
+            !out.text().contains(secret),
             "{text:?} leaked {secret:?}: {:?}",
-            out.text
+            out.text()
         );
-        assert!(out.redactions >= 1, "{text:?}");
-        assert!(out.text.contains("[REDACTED:"), "{text:?}: {:?}", out.text);
+        assert!(out.redactions() >= 1, "{text:?}");
+        assert!(
+            out.text().contains("[REDACTED:"),
+            "{text:?}: {:?}",
+            out.text()
+        );
     }
     let pem = redact(
         "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nxyz\n-----END OPENSSH PRIVATE KEY-----\ndone",
     );
-    assert_eq!(pem.text, "a\n[REDACTED:private-key]\ndone");
+    assert_eq!(pem.text(), "a\n[REDACTED:private-key]\ndone");
 }
 
 /// Over-redaction hides the diagnostics an owner needs: ordinary build
@@ -92,8 +98,8 @@ fn leaves_ordinary_output_alone() {
         "",
     ] {
         let out = redact(text);
-        assert_eq!(out.text, text);
-        assert_eq!(out.redactions, 0, "{text:?}");
+        assert_eq!(out.text(), text);
+        assert_eq!(out.redactions(), 0, "{text:?}");
     }
 }
 
@@ -218,7 +224,103 @@ fn storage_pressure_prefers_low_disk() {
     assert_eq!(assess(limits, 128 * mib, 0), Pressure::DiskLow);
 }
 
-/// Fragments a log line is built from: secrets, near misses and separators.
+/// Multi-part credential shapes: quoted values with spaces, auth headers
+/// with a scheme word (bare, in JSON, quoted), and a presigned query on a
+/// relative URL.
+#[test]
+fn redacts_multi_part_credentials() {
+    for (text, secrets) in [
+        ("export TOKEN=\"two words\" ok", &["two", "words"][..]),
+        ("PASSWORD='a b c' next", &["a b c"][..]),
+        (
+            "{\"password\": \"pass phrase\", \"user\": \"me\"}",
+            &["pass phrase"][..],
+        ),
+        ("Authorization: Basic dXNlcjpwYXNz", &["dXNlcjpwYXNz"][..]),
+        (
+            "{\"Authorization\": \"Bearer abc def\"}",
+            &["abc", "def"][..],
+        ),
+        (
+            "GET /b/k?X-Amz-Signature=cafe1234&X-Amz-Date=1",
+            &["cafe1234"][..],
+        ),
+    ] {
+        let out = redact(text);
+        for secret in secrets {
+            assert!(!out.text().contains(secret), "{text:?} -> {:?}", out.text());
+        }
+    }
+    // Text after the closing quote survives, and an unterminated quote stops
+    // at the end of its line.
+    assert_eq!(
+        redact("TOKEN=\"x y\" ok").text(),
+        "TOKEN=\"[REDACTED:secret]\" ok"
+    );
+    assert_eq!(
+        redact("TOKEN=\"x y\nnext").text(),
+        "TOKEN=\"[REDACTED:secret]\nnext"
+    );
+    assert!(
+        redact("{\"password\": \"pass phrase\", \"user\": \"me\"}")
+            .text()
+            .ends_with("\"user\": \"me\"}")
+    );
+}
+
+#[test]
+fn identifiers_are_single_short_lines_without_secrets() {
+    assert_eq!(
+        check_identifier("refs/tomte/tasks/tm-0123456789abcdef"),
+        Ok(())
+    );
+    assert_eq!(check_identifier("git@github.com:o/r.git"), Ok(()));
+    assert_eq!(check_identifier(""), Err(InvalidId::Empty));
+    assert_eq!(
+        check_identifier(&"a".repeat(ID_MAX + 1)),
+        Err(InvalidId::TooLong)
+    );
+    for bad in ["a b", "a\nb", "a\tb", "a\u{1b}b"] {
+        assert_eq!(check_identifier(bad), Err(InvalidId::Whitespace), "{bad:?}");
+    }
+    assert_eq!(
+        check_identifier(&format!("https://u:{OPAQUE}@h/r")),
+        Err(InvalidId::Raw(RawContent::Secret))
+    );
+}
+
+/// One table decides every write under pressure; recovery is the stated
+/// exception, and nothing is refused while there is room.
+#[test]
+fn write_admission_table() {
+    use Pressure::{DiskLow, Normal, WalOverTarget};
+    use WriteKind::{CapsuleSeal, Mutation, Recording, Recovery};
+    for kind in [Mutation, CapsuleSeal, Recording, Recovery] {
+        assert_eq!(admit_write(Normal, kind), WriteAdmission::Write);
+        assert_eq!(admit_write(WalOverTarget, kind), WriteAdmission::Write);
+    }
+    assert_eq!(admit_write(DiskLow, Mutation), WriteAdmission::Refuse);
+    assert_eq!(admit_write(DiskLow, CapsuleSeal), WriteAdmission::Refuse);
+    assert_eq!(admit_write(DiskLow, Recording), WriteAdmission::GapOnly);
+    assert_eq!(admit_write(DiskLow, Recovery), WriteAdmission::Write);
+    assert_eq!(retention_cutoff(EXCERPT_RETENTION_MS + 5), 5);
+    assert_eq!(retention_cutoff(3), 0);
+}
+
+/// A line that never ends is flushed in bounded pieces, but the last two
+/// words stay held so a `key: value` pair is not cut apart.
+#[test]
+fn sanitizer_bounds_an_unfinished_line_without_splitting_a_pair() {
+    let mut sanitizer = ExcerptSanitizer::new();
+    let filler = "w ".repeat(SANITIZER_PENDING_MAX / 2);
+    let flushed = sanitizer.push(&format!("{filler}password:"));
+    assert!(!flushed.text().is_empty());
+    assert!(!flushed.text().contains("password"));
+    let rest = sanitizer.push(" hunter2\n");
+    assert_eq!(rest.text(), "w password: [REDACTED:secret]\n");
+}
+
+/// Fragments a log line is built from/// Fragments a log line is built from: secrets, near misses and separators.
 fn fragment() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec![
         GITHUB,
@@ -262,13 +364,13 @@ proptest! {
     fn redaction_is_idempotent_and_removes_tokens(parts in prop::collection::vec(fragment(), 0..24)) {
         let text: String = parts.concat();
         let once = redact(&text);
-        let twice = redact(&once.text);
-        prop_assert_eq!(&twice.text, &once.text, "input {:?}", text);
-        prop_assert_eq!(twice.redactions, 0);
+        let twice = redact(once.text());
+        prop_assert_eq!(&twice.text(), &once.text(), "input {:?}", text);
+        prop_assert_eq!(twice.redactions(), 0);
         for secret in [GITHUB, ANTHROPIC, JWT] {
             let alone = format!(" {secret} ");
             if text.contains(&alone) {
-                prop_assert!(!once.text.contains(&alone), "{:?} -> {:?}", text, once.text);
+                prop_assert!(!once.text().contains(&alone), "{:?} -> {:?}", text, once.text());
             }
         }
     }
@@ -298,5 +400,41 @@ proptest! {
             prop_assert!(used <= EXCERPT_CAP_PER_LAUNCH);
         }
         prop_assert_eq!(used, offered.min(EXCERPT_CAP_PER_LAUNCH));
+    }
+
+    /// However a stream is chunked, the sanitizer emits the same text as
+    /// for the stream in one piece, and no planted token survives.
+    #[test]
+    fn sanitizer_output_does_not_depend_on_chunking(
+        parts in prop::collection::vec(fragment(), 0..24),
+        cuts in prop::collection::vec(0usize..400, 0..6),
+    ) {
+        let text: String = parts.concat();
+        let whole = {
+            let mut s = ExcerptSanitizer::new();
+            let mut out = s.push(&text).text().to_owned();
+            out.push_str(s.finish().text());
+            out
+        };
+        let mut points: Vec<usize> = cuts
+            .into_iter()
+            .map(|c| text.floor_char_boundary(c.min(text.len())))
+            .collect();
+        points.sort_unstable();
+        let mut s = ExcerptSanitizer::new();
+        let mut chunked = String::new();
+        let mut from = 0;
+        for at in points.into_iter().chain([text.len()]) {
+            chunked.push_str(s.push(text.get(from..at).unwrap()).text());
+            from = at;
+        }
+        chunked.push_str(s.finish().text());
+        prop_assert_eq!(&chunked, &whole, "input {:?}", text);
+        for secret in [GITHUB, ANTHROPIC, JWT] {
+            let alone = format!(" {secret} ");
+            if text.contains(&alone) {
+                prop_assert!(!chunked.contains(&alone));
+            }
+        }
     }
 }

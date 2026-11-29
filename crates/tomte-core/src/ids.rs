@@ -5,6 +5,8 @@
 
 use core::fmt;
 
+pub use crate::record::InvalidId;
+
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -12,9 +14,12 @@ macro_rules! string_id {
         pub struct $name(String);
 
         impl $name {
-            /// Wraps an identifier assigned by `tomted`.
-            pub fn new(value: impl Into<String>) -> Self {
-                Self(value.into())
+            /// Accepts an identifier (`record::check_identifier`): one line,
+            /// at most `record::ID_MAX` bytes, no whitespace, no secret.
+            pub fn new(value: impl Into<String>) -> Result<Self, InvalidId> {
+                let value = value.into();
+                crate::record::check_identifier(&value)?;
+                Ok(Self(value))
             }
 
             /// The identifier text.

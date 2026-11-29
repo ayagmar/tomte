@@ -58,7 +58,7 @@ pub fn nonce() -> String {
 }
 
 pub fn launch_id(tag: &str) -> LaunchId {
-    LaunchId::new(format!("{tag}-{}", nonce()))
+    LaunchId::new(format!("{tag}-{}", nonce())).unwrap()
 }
 
 pub fn tools() -> HostTools {
@@ -108,7 +108,7 @@ pub fn fixture_repo(dir: &Path) -> PathBuf {
 pub fn spec(launch: &LaunchId, repo: &Path, command: &[&str]) -> LaunchSpec {
     LaunchSpec {
         launch: launch.clone(),
-        attempt: AttemptId::new(format!("att-{launch}")),
+        attempt: AttemptId::new(format!("att-{launch}")).unwrap(),
         generation: GEN,
         source_repo: repo.to_owned(),
         command: command.iter().map(Into::into).collect(),

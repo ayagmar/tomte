@@ -33,9 +33,9 @@ const OTHER_PR: PrNumber = PrNumber(8);
 
 fn landing(merged_head: u8) -> LandingObserved {
     LandingObserved {
-        repo: Repo::new("owner/fixture"),
+        repo: Repo::new("owner/fixture").unwrap(),
         pr_number: PR,
-        target_ref: RefName::new("refs/heads/main"),
+        target_ref: RefName::new("refs/heads/main").unwrap(),
         merged_pr_head_oid: oid(merged_head),
         landed_sha: oid(0x5a),
         observed_at: ObservedAt(1_000),
@@ -54,9 +54,9 @@ fn open_change() -> Change {
 
 fn push_with(head: u8, repo: &str) -> IntentTarget {
     IntentTarget::RemotePush {
-        remote: Remote::new("origin"),
-        repo: Repo::new(repo),
-        branch: BranchName::new("tomte/tm-01"),
+        remote: Remote::new("origin").unwrap(),
+        repo: Repo::new(repo).unwrap(),
+        branch: BranchName::new("tomte/tm-01").unwrap(),
         expected_remote_old: at(REMOTE_OLD),
         candidate: oid(head),
     }
@@ -86,7 +86,11 @@ fn applied(target: IntentTarget, op: &str) -> Intent {
 }
 
 fn launch() -> Launch {
-    Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(1))
+    Launch::registered(
+        LaunchId::new("ln-1").unwrap(),
+        AttemptId::new("at-1").unwrap(),
+        Generation(1),
+    )
 }
 
 fn finished_launch() -> Launch {
@@ -110,7 +114,7 @@ fn view<'a>(launches: &'a [Launch], intents: &'a [Intent], change: &'a Change) -
 
 fn submit(intents: &[Intent], change: &Change) -> Result<AttemptState, AttemptRefusal> {
     let launches = [finished_launch()];
-    Attempt::new(AttemptId::new("at-1"))
+    Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::CandidateSubmitted,
             &view(&launches, intents, change),
@@ -127,7 +131,7 @@ fn landing_credits_only_the_matching_head() {
         applied(pr_target(), "op-pr"),
     ];
     let open = open_change();
-    let attempt = Attempt::new(AttemptId::new("at-1"))
+    let attempt = Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::CandidateSubmitted,
             &view(&launches, &intents, &open),
@@ -244,7 +248,7 @@ fn launch_must_be_terminal_and_parking_stops_it() {
         applied(pr_target(), "op-pr"),
     ];
     let launches = [running];
-    let attempt = Attempt::new(AttemptId::new("at-1"));
+    let attempt = Attempt::new(AttemptId::new("at-1").unwrap());
     let v = view(&launches, &both, &change);
     assert_eq!(
         attempt.apply(AttemptEvent::CandidateSubmitted, &v),
@@ -253,7 +257,7 @@ fn launch_must_be_terminal_and_parking_stops_it() {
     let step = attempt.apply(AttemptEvent::OwnerParked, &v).unwrap();
     assert_eq!(
         step.effects,
-        vec![AttemptEffect::StopLaunch(LaunchId::new("ln-1"))]
+        vec![AttemptEffect::StopLaunch(LaunchId::new("ln-1").unwrap())]
     );
 }
 
@@ -264,7 +268,7 @@ fn timed_out_push() -> Intent {
 }
 
 fn ambiguous(launches: &[Launch], intents: &[Intent], change: &Change) -> Attempt {
-    Attempt::new(AttemptId::new("at-1"))
+    Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::IntentAmbiguous,
             &view(launches, intents, change),
@@ -339,7 +343,7 @@ fn draining_for_exhaustion_exits_in_either_arrival_order() {
     let finished = [finished_launch()];
     let change = Change::drafting();
     let unknown = [timed_out_push()];
-    let draining = Attempt::new(AttemptId::new("at-1"))
+    let draining = Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::BudgetExhausted,
             &view(&running, &unknown, &change),
@@ -421,9 +425,9 @@ fn superseding_retry_becomes_the_bound_push() {
         ))
         .unwrap();
     let retry = Intent::new(
-        OpId::new("op-push-r1"),
+        OpId::new("op-push-r1").unwrap(),
         push_target(),
-        Some(OpId::new("op-push")),
+        Some(OpId::new("op-push").unwrap()),
     );
     assert_eq!(
         check_journal_admission(std::slice::from_ref(&rejected), &retry),
@@ -524,9 +528,9 @@ fn action() -> impl Strategy<Value = Action> {
 fn lookup(op: &OpId, head: u8) -> PrLookup {
     PrLookup::One {
         pr: PR,
-        repo: Repo::new("owner/fixture"),
-        head_branch: BranchName::new("tomte/tm-01"),
-        base_branch: BranchName::new("main"),
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
         marker: op.clone(),
         head: oid(head),
     }
@@ -782,7 +786,7 @@ impl Sim {
             launches: vec![launch()],
             intents: vec![intent("op-0", push_target())],
             change: Change::drafting(),
-            attempt: Attempt::new(AttemptId::new("at-1")),
+            attempt: Attempt::new(AttemptId::new("at-1").unwrap()),
             ops: 0,
         }
     }
@@ -801,7 +805,7 @@ impl Sim {
     ) -> Result<(), TestCaseError> {
         self.ops += 1;
         let candidate = Intent::new(
-            OpId::new(format!("op-{}", self.ops)),
+            OpId::new(format!("op-{}", self.ops)).unwrap(),
             target,
             supersedes.clone(),
         );
@@ -1054,7 +1058,7 @@ fn swapping_in_another_candidate_after_preparing_is_not_credited() {
         applied(push_target(), "op-push"),
         applied(pr_target(), "op-pr"),
     ];
-    let prepared_a = Attempt::new(AttemptId::new("at-1"))
+    let prepared_a = Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::CandidateSubmitted,
             &view(&launches, &intents_a, &open_change()),
@@ -1067,9 +1071,9 @@ fn swapping_in_another_candidate_after_preparing_is_not_credited() {
     );
 
     let b = IntentTarget::PrCreate {
-        repo: Repo::new("owner/fixture"),
-        head_branch: BranchName::new("tomte/tm-01"),
-        base_branch: BranchName::new("main"),
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
         candidate: oid(OID_EXT),
     };
     let pr_b = dispatched("op-pr-b", b)

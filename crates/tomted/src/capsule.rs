@@ -10,19 +10,21 @@
 //! Capsules hold ids, states, object ids, timestamps and sizes only. The
 //! encoding is canonical: fields in declaration order, objects inside events
 //! with sorted keys, no whitespace. [`Capsule::from_json`] accepts only a
-//! canonical document of a known `schema_version` whose strings pass the
-//! structured-text guard and whose intents replay through the core machine
-//! to their recorded states.
+//! canonical document of a known `schema_version` that passes
+//! [`Capsule::validate`]; the store also checks a capsule's references
+//! against what it holds when sealing and loading.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tomte_core::ids::{LaunchId, OpId};
-use tomte_core::intent::Intent;
-use tomte_core::record::GapReason;
+use tomte_core::intent::{
+    Divergence, Intent, IntentState, IntentTarget, Unknown, UnknownPhase, check_journal_admission,
+};
+use tomte_core::record::{GapClass, GapReason};
 
-use crate::codec;
+use crate::codec::{self, ref_value_out};
 use crate::error::{Error, Result};
-use crate::store::{GapClass, Store, gap_class_text, gap_reason_text, guard_value};
+use crate::store::{Store, gap_class_text, gap_reason_text, guard_value};
 
 /// The capsule format this build writes and reads.
 pub const CAPSULE_SCHEMA_VERSION: u32 = 1;
@@ -149,10 +151,13 @@ pub struct ExcerptRef {
 pub struct CapsuleGap {
     /// `excerpt` or `raw`.
     pub class: String,
-    /// `launch_cap`, `project_cap`, `raw_disabled` or `disk_pressure`.
+    /// `launch_cap`, `project_cap`, `raw_disabled`, `disk_pressure` or
+    /// `expired`.
     pub reason: String,
     /// The last record stored before the gap began (0 for none).
     pub after_seq: u64,
+    /// For `expired`: excerpts `1..=through_seq` were pruned.
+    pub through_seq: Option<u64>,
     /// Bytes dropped.
     pub dropped_bytes: u64,
     /// Chunks that lost bytes.
@@ -172,7 +177,7 @@ impl Capsule {
         };
         match subject {
             Subject::Intent { op_id } => {
-                let mut next = Some(OpId::new(op_id.as_str()));
+                let mut next = Some(OpId::new(op_id.as_str())?);
                 while let Some(op) = next.take() {
                     if capsule.intents.iter().any(|i| i.op_id == op.as_str()) {
                         return Err(Error::Capsule(format!("supersedes cycle at {op}")));
@@ -202,7 +207,7 @@ impl Capsule {
                         .collect::<Vec<_>>();
                     divergences.append(&mut capsule.divergences);
                     capsule.divergences = divergences;
-                    next = rows.supersedes.as_deref().map(OpId::new);
+                    next = rows.supersedes.as_deref().map(OpId::new).transpose()?;
                     capsule.intents.insert(
                         0,
                         CapsuleIntent {
@@ -216,14 +221,14 @@ impl Capsule {
                 }
             }
             Subject::Launch { launch_id } => {
-                let launch = LaunchId::new(launch_id.as_str());
+                let launch = LaunchId::new(launch_id.as_str())?;
                 capsule.excerpts = store
                     .excerpt_sizes(&launch)?
                     .into_iter()
-                    .map(|(seq, bytes, redactions)| ExcerptRef {
-                        seq,
-                        bytes,
-                        redactions,
+                    .map(|e| ExcerptRef {
+                        seq: e.seq,
+                        bytes: e.bytes,
+                        redactions: e.redactions,
                     })
                     .collect();
                 capsule.gaps = store
@@ -233,6 +238,7 @@ impl Capsule {
                         class: gap_class_text(g.class).to_owned(),
                         reason: gap_reason_text(g.reason).to_owned(),
                         after_seq: g.after_seq,
+                        through_seq: g.through_seq,
                         dropped_bytes: g.dropped_bytes,
                         dropped_chunks: g.dropped_chunks,
                     })
@@ -267,7 +273,18 @@ impl Capsule {
         Ok(capsule)
     }
 
-    /// Checks the capsule's invariants (module docs).
+    /// Checks everything a capsule says about itself:
+    /// - every string is structured text;
+    /// - the subject matches the content (an intent capsule ends with its
+    ///   intent and carries no recordings; a Launch capsule no intents);
+    /// - the intents pass `check_journal_admission` in order, form one
+    ///   `supersedes` chain, and replay to their recorded states;
+    /// - each divergence belongs to a `GitRef` intent of the capsule, names
+    ///   its ref and expected values, and observed a value at which that
+    ///   intent's replay parked, no more often than it parked;
+    /// - excerpt references are in order and after any pruned prefix, and
+    ///   gap markers are known, ordered, and point at positions inside the
+    ///   referenced stream.
     pub fn validate(&self) -> Result<()> {
         let bad = |detail: String| Err(Error::Capsule(detail));
         let value =
@@ -288,45 +305,128 @@ impl Capsule {
                 }
             }
         }
-        let mut previous: Option<&str> = None;
+        let mut journal: Vec<Intent> = Vec::new();
+        let mut parked: Vec<(String, Option<String>)> = Vec::new();
         for intent in &self.intents {
-            if intent.supersedes.as_deref() != previous {
+            if intent.supersedes.as_deref() != journal.last().map(|i| i.op_id().as_str()) {
                 return bad(format!(
-                    "{} supersedes {:?}, expected {previous:?}",
+                    "{} supersedes {:?}, expected the intent before it",
                     intent.op_id, intent.supersedes
                 ));
             }
-            replay(intent)?;
-            previous = Some(&intent.op_id);
+            let replayed = replay(intent, &journal, &mut parked)?;
+            journal.push(replayed);
         }
-        if let Some(d) = self
+        self.validate_divergences(&journal, parked)?;
+        self.validate_recordings()
+    }
+
+    fn validate_divergences(
+        &self,
+        journal: &[Intent],
+        mut parked: Vec<(String, Option<String>)>,
+    ) -> Result<()> {
+        let bad = |detail: String| Err(Error::Capsule(detail));
+        if !self
             .divergences
-            .iter()
-            .find(|d| !self.intents.iter().any(|i| i.op_id == d.op_id))
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.recorded_at <= b.recorded_at))
         {
-            return bad(format!("divergence of {} outside the capsule", d.op_id));
+            return bad("divergences out of order".into());
         }
-        if !self.excerpts.windows(2).all(|w| match w {
-            [a, b] => a.seq < b.seq,
-            _ => true,
-        }) {
-            return bad("excerpt refs out of order".into());
+        for d in &self.divergences {
+            let Some(intent) = journal.iter().find(|i| i.op_id().as_str() == d.op_id) else {
+                return bad(format!("divergence of {} outside the capsule", d.op_id));
+            };
+            let IntentTarget::GitRef {
+                ref_name,
+                expected_old,
+                expected_new,
+            } = intent.target()
+            else {
+                return bad(format!(
+                    "divergence of {}, which is not a ref intent",
+                    d.op_id
+                ));
+            };
+            if d.ref_name != ref_name.as_str()
+                || d.expected_old != ref_value_out(expected_old)
+                || d.expected_new != expected_new.as_str()
+            {
+                return bad(format!(
+                    "divergence of {} does not match its target",
+                    d.op_id
+                ));
+            }
+            let Some(at) = parked
+                .iter()
+                .position(|(op, observed)| op == &d.op_id && observed == &d.observed)
+            else {
+                return bad(format!(
+                    "divergence of {} observed {:?}, where its journal never parked",
+                    d.op_id, d.observed
+                ));
+            };
+            parked.remove(at);
         }
+        Ok(())
+    }
+
+    fn validate_recordings(&self) -> Result<()> {
+        let bad = |detail: String| Err(Error::Capsule(detail));
+        let pruned_through = self
+            .gaps
+            .iter()
+            .filter_map(|g| g.through_seq)
+            .max()
+            .unwrap_or(0);
+        if !self
+            .excerpts
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if a.seq < b.seq))
+            || self
+                .excerpts
+                .first()
+                .is_some_and(|e| e.seq <= pruned_through)
+        {
+            return bad("excerpt refs out of order or inside the pruned prefix".into());
+        }
+        let last_excerpt = self
+            .excerpts
+            .last()
+            .map_or(0, |e| e.seq)
+            .max(pruned_through);
+        let mut previous: Option<(&str, u64, &str)> = None;
         for gap in &self.gaps {
-            let known = [GapClass::Excerpt, GapClass::Raw]
-                .iter()
-                .any(|c| gap_class_text(*c) == gap.class)
-                && [
-                    GapReason::LaunchCap,
-                    GapReason::ProjectCap,
-                    GapReason::RawDisabled,
-                    GapReason::DiskPressure,
-                ]
-                .iter()
-                .any(|r| gap_reason_text(*r) == gap.reason);
-            if !known || gap.dropped_bytes == 0 || gap.dropped_chunks == 0 {
+            let class = [GapClass::Excerpt, GapClass::Raw]
+                .into_iter()
+                .find(|c| gap_class_text(*c) == gap.class);
+            let reason = [
+                GapReason::LaunchCap,
+                GapReason::ProjectCap,
+                GapReason::RawDisabled,
+                GapReason::DiskPressure,
+                GapReason::Expired,
+            ]
+            .into_iter()
+            .find(|r| gap_reason_text(*r) == gap.reason);
+            let (Some(class), Some(reason)) = (class, reason) else {
+                return bad(format!("unknown gap {gap:?}"));
+            };
+            let expired = reason == GapReason::Expired;
+            let shape_ok = gap.dropped_bytes > 0
+                && gap.dropped_chunks > 0
+                && expired == gap.through_seq.is_some()
+                && (!expired || (class == GapClass::Excerpt && gap.after_seq == 0));
+            let dangling = class == GapClass::Excerpt && gap.after_seq > last_excerpt;
+            if !shape_ok || dangling {
                 return bad(format!("invalid gap {gap:?}"));
             }
+            let key = (gap.class.as_str(), gap.after_seq, gap.reason.as_str());
+            if previous.is_some_and(|p| p >= key) {
+                return bad("gaps out of order".into());
+            }
+            previous = Some(key);
         }
         Ok(())
     }
@@ -336,16 +436,21 @@ fn parse(json: &str) -> Result<Value> {
     serde_json::from_str(json).map_err(|e| Error::Capsule(format!("stored record: {e}")))
 }
 
-/// Replays one intent's events through the core machine and checks that it
-/// reaches the recorded state.
-fn replay(intent: &CapsuleIntent) -> Result<()> {
+/// Admits one intent against the capsule's earlier intents, replays its
+/// events through the core machine, checks it reaches the recorded state,
+/// and notes every value at which it parked on a ref divergence.
+fn replay(
+    intent: &CapsuleIntent,
+    journal: &[Intent],
+    parked: &mut Vec<(String, Option<String>)>,
+) -> Result<Intent> {
     let bad = |detail: String| Error::Capsule(format!("{}: {detail}", intent.op_id));
     let target = codec::decode_target(&intent.target.to_string()).map_err(bad)?;
-    let mut current = Intent::new(
-        OpId::new(intent.op_id.as_str()),
-        target,
-        intent.supersedes.as_deref().map(OpId::new),
-    );
+    let op = OpId::new(intent.op_id.as_str())?;
+    let supersedes = intent.supersedes.as_deref().map(OpId::new).transpose()?;
+    let mut current = Intent::new(op, target, supersedes);
+    check_journal_admission(journal, &current)
+        .map_err(|refusal| bad(format!("journal admission refused: {refusal:?}")))?;
     for (index, record) in intent.events.iter().enumerate() {
         let expected = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
         if record.seq != expected {
@@ -355,9 +460,13 @@ fn replay(intent: &CapsuleIntent) -> Result<()> {
             )));
         }
         let event = codec::decode_event(&record.event.to_string()).map_err(bad)?;
-        current = current
+        let next = current
             .apply(&event)
             .map_err(|refusal| bad(format!("event {expected} refused: {refusal:?}")))?;
+        if let (None, Some(observed)) = (parked_on(&current), parked_on(&next)) {
+            parked.push((intent.op_id.clone(), observed));
+        }
+        current = next;
     }
     if current.why().state != intent.state {
         return Err(bad(format!(
@@ -366,5 +475,21 @@ fn replay(intent: &CapsuleIntent) -> Result<()> {
             intent.state
         )));
     }
-    Ok(())
+    Ok(current)
+}
+
+/// The observed ref value of an intent parked on a ref divergence.
+fn parked_on(intent: &Intent) -> Option<Option<String>> {
+    match intent.state() {
+        IntentState::OutcomeUnknown(Unknown {
+            phase: UnknownPhase::ParkedDivergence(Divergence::Ref { observed }),
+            ..
+        }) => Some(ref_value_out(observed)),
+        IntentState::Pending
+        | IntentState::Executing(_)
+        | IntentState::OutcomeUnknown(_)
+        | IntentState::ObservedApplied(_)
+        | IntentState::ObservedNotApplied(_)
+        | IntentState::ResolvedByOwner(_) => None,
+    }
 }

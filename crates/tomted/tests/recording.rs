@@ -8,13 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tempfile::TempDir;
-use tomte_core::ids::{BranchName, LaunchId, Oid, OpId, RefValue, Remote, Repo};
-use tomte_core::intent::{Intent, IntentTarget};
+use tomte_core::ids::{BranchName, LaunchId, OpId, Remote, Repo};
+use tomte_core::record::GapClass;
 use tomte_core::record::{
     EXCERPT_CAP_PER_LAUNCH, GapReason, RAW_CAP_PER_LAUNCH, RawKind, RawRecording,
 };
 use tomted::capsule::{Capsule, Subject};
-use tomted::store::{GapClass, Store};
 use tomted::{Config, Engine, Error, NewTask};
 
 const TOKEN: &str = "ghp_S3cr3tT0k3nThatMustNeverBeStored00";
@@ -92,7 +91,7 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 #[test]
 fn excerpts_are_redacted_before_they_reach_disk() {
     let fx = Fixture::new();
-    let launch = LaunchId::new("launch-a");
+    let launch = LaunchId::new("launch-a").unwrap();
     let mut engine = fx.open();
     let recorded = engine
         .record_excerpt(
@@ -118,8 +117,8 @@ fn excerpts_are_redacted_before_they_reach_disk() {
 #[test]
 fn excerpt_cap_is_exact_per_launch_with_gap_markers() {
     let fx = Fixture::new();
-    let a = LaunchId::new("launch-a");
-    let b = LaunchId::new("launch-b");
+    let a = LaunchId::new("launch-a").unwrap();
+    let b = LaunchId::new("launch-b").unwrap();
     let mut engine = fx.open();
     let chunk = "x".repeat(10_000);
     let mut kept = 0;
@@ -159,7 +158,7 @@ fn excerpt_cap_is_exact_per_launch_with_gap_markers() {
 #[test]
 fn raw_recording_is_disabled_by_default() {
     let fx = Fixture::new();
-    let launch = LaunchId::new("launch-a");
+    let launch = LaunchId::new("launch-a").unwrap();
     assert_eq!(fx.config().raw_recording, RawRecording::Disabled);
     let mut engine = fx.open();
     let prompt = format!("{PROMPT} using {TOKEN}");
@@ -190,7 +189,7 @@ fn raw_recording_is_disabled_by_default() {
 #[test]
 fn enabled_raw_recording_is_capped_with_a_gap() {
     let fx = Fixture::new();
-    let launch = LaunchId::new("launch-a");
+    let launch = LaunchId::new("launch-a").unwrap();
     let mut config = fx.config();
     config.raw_recording = RawRecording::Enabled;
     let mut engine = Engine::open(config).unwrap();
@@ -214,32 +213,29 @@ fn enabled_raw_recording_is_capped_with_a_gap() {
     );
 }
 
-/// Class 1 refuses raw content at the store, below the types: a remote
-/// URL carrying a token is not journaled, and nothing is written for it.
+/// Class 1 identifiers are validated when built, so a remote URL carrying
+/// a token, a multi-line branch or an oversized op id never reaches a
+/// journal row; the store's column guard refuses the same content if it
+/// arrives as encoded JSON.
 #[test]
-fn structured_journal_refuses_secrets_in_free_text_fields() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
-    let op = OpId::new("op-leak");
-    let intent = Intent::new(
-        op.clone(),
-        IntentTarget::RemotePush {
-            remote: Remote::new(format!("https://x-access-token:{TOKEN}@github.com/o/r.git")),
-            repo: Repo::new("o/r"),
-            branch: BranchName::new("tm/feature"),
-            expected_remote_old: RefValue::Absent,
-            candidate: Oid::parse(&"a".repeat(40)).unwrap(),
-        },
-        None,
+fn structured_identifiers_and_columns_refuse_raw_content() {
+    use tomte_core::ids::InvalidId;
+    use tomte_core::record::RawContent;
+    let url = format!("https://x-access-token:{TOKEN}@github.com/o/r.git");
+    assert_eq!(
+        Remote::new(url.as_str()),
+        Err(InvalidId::Raw(RawContent::Secret))
     );
-    let refused = store.journal(intent, &[], 1);
-    assert!(
-        matches!(refused, Err(Error::RawContent { .. })),
-        "{refused:?}"
-    );
-    assert!(store.intent(&op).unwrap().is_none());
-    drop(store);
-    assert!(!contains(&home_bytes(dir.path()), TOKEN));
+    assert_eq!(BranchName::new("tm/a\nb"), Err(InvalidId::Whitespace));
+    assert_eq!(OpId::new("o".repeat(256)), Err(InvalidId::TooLong));
+    assert_eq!(Repo::new(""), Err(InvalidId::Empty));
+    let target = format!("{{\"kind\":\"remote_push\",\"remote\":\"{url}\"}}");
+    assert!(matches!(
+        tomted::store::guard_structured("intent target", &target),
+        Err(Error::RawContent { .. })
+    ));
+    let escape = "{\"rationale\":\"\\u001b[31m\"}";
+    assert!(tomted::store::guard_structured("intent event", escape).is_err());
 }
 
 /// A capsule is deterministic (sealing the same facts twice yields the same
@@ -294,7 +290,7 @@ fn intent_capsule_is_deterministic_and_validated() {
 #[test]
 fn capsules_and_recordings_survive_backup_and_restore() {
     let fx = Fixture::new();
-    let launch = LaunchId::new("launch-a");
+    let launch = LaunchId::new("launch-a").unwrap();
     let mut engine = fx.open();
     let added = engine.add_task(task("first")).unwrap();
     engine
@@ -335,7 +331,7 @@ fn capsules_and_recordings_survive_backup_and_restore() {
 #[test]
 fn disk_pressure_refuses_mutations_and_marks_recordings() {
     let fx = Fixture::new();
-    let launch = LaunchId::new("launch-a");
+    let launch = LaunchId::new("launch-a").unwrap();
     let mut config = fx.config();
     config.storage.free_floor_bytes = u64::MAX;
     let mut engine = Engine::open(config).unwrap();
@@ -378,7 +374,7 @@ fn wal_guard_keeps_the_wal_near_its_target() {
         let line = "y".repeat(300);
         for i in 0..150 {
             engine
-                .record_excerpt(&LaunchId::new(format!("launch-{}", i % 3)), &line)
+                .record_excerpt(&LaunchId::new(format!("launch-{}", i % 3)).unwrap(), &line)
                 .unwrap();
         }
         engine.storage_status().unwrap().wal_bytes
@@ -387,4 +383,147 @@ fn wal_guard_keeps_the_wal_near_its_target() {
     let guarded = wal_after(Some(64 * 1024));
     assert!(unguarded > 512 * 1024, "control WAL only {unguarded} bytes");
     assert!(guarded <= 128 * 1024, "guarded WAL {guarded} bytes");
+}
+
+/// A backup whose sealed capsule no longer validates (an edited state, or
+/// an excerpt it references removed) is refused before anything is
+/// installed: no database, no staged copy, no fetched refs.
+#[test]
+fn restore_refuses_a_backup_with_an_invalid_capsule() {
+    let edits = [
+        "UPDATE replay_capsules SET body = replace(body, 'ObservedApplied', 'ObservedNotApplied')",
+        "DELETE FROM excerpts",
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        let fx = Fixture::new();
+        let launch = LaunchId::new("launch-a").unwrap();
+        let mut engine = fx.open();
+        let added = engine.add_task(task("first")).unwrap();
+        engine.record_excerpt(&launch, "warning: unused").unwrap();
+        engine
+            .seal_capsule(&Subject::intent(added.intent.op_id()))
+            .unwrap();
+        engine.seal_capsule(&Subject::launch(&launch)).unwrap();
+        let backup = fx.root.join("backup");
+        engine.backup(&backup).unwrap();
+        drop(engine);
+        let db = rusqlite::Connection::open(backup.join("tomte.db")).unwrap();
+        assert!(
+            db.execute(edit, []).unwrap() > 0,
+            "edit {n} changed nothing"
+        );
+        drop(db);
+
+        let repo = fx.init_repo("repo2");
+        let refused = Engine::restore(fx.config_at("state2", "repo2"), &backup);
+        assert!(
+            matches!(refused, Err(Error::Capsule(_))),
+            "edit {n}: {refused:?}"
+        );
+        assert!(!fx.root.join("state2/tomte.db").exists());
+        assert!(!fx.root.join("state2/tomte.db.restoring").exists());
+        let refs = Command::new("git")
+            .args(["for-each-ref", "refs/tomte/"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(refs.stdout.is_empty(), "edit {n}");
+    }
+}
+
+/// A backup carries the journal and excerpts: other local users must not
+/// read it.
+#[test]
+fn backup_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::new();
+    let mut engine = fx.open();
+    engine.add_task(task("first")).unwrap();
+    let backup = fx.root.join("nested/backup");
+    engine.backup(&backup).unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&backup), 0o700);
+    for file in ["tomte.db", "refs.bundle", "backup.json"] {
+        assert_eq!(mode(&backup.join(file)), 0o600, "{file}");
+    }
+}
+
+/// Capsule validation checks content against the journal, not only its
+/// shape: a divergence the journal never parked on, or a gap after the
+/// last excerpt it references, is refused.
+#[test]
+fn capsule_refuses_forged_divergences_and_dangling_gaps() {
+    let fx = Fixture::new();
+    let launch = LaunchId::new("launch-a").unwrap();
+    let mut engine = fx.open();
+    let added = engine.add_task(task("first")).unwrap();
+    let sealed = engine
+        .seal_capsule(&Subject::intent(added.intent.op_id()))
+        .unwrap();
+    let target = &sealed.capsule.intents[0].target;
+    let forged = format!(
+        "\"divergences\":[{{\"op_id\":\"{}\",\"ref_name\":{},\"expected_old\":null,\"expected_new\":{},\"observed\":\"{}\",\"recorded_at\":1}}]",
+        added.intent.op_id(),
+        target["ref_name"],
+        target["expected_new"],
+        "b".repeat(40)
+    );
+    let json = sealed.json.replace("\"divergences\":[]", &forged);
+    assert_ne!(json, sealed.json);
+    assert!(matches!(Capsule::from_json(&json), Err(Error::Capsule(_))));
+
+    let chunk = "z".repeat(40_000);
+    engine.record_excerpt(&launch, &chunk).unwrap();
+    engine.record_excerpt(&launch, &chunk).unwrap();
+    let sealed = engine.seal_capsule(&Subject::launch(&launch)).unwrap();
+    assert!(sealed.json.contains("\"after_seq\":2"), "{}", sealed.json);
+    let dangling = sealed.json.replace("\"after_seq\":2", "\"after_seq\":3");
+    assert!(matches!(
+        Capsule::from_json(&dangling),
+        Err(Error::Capsule(_))
+    ));
+}
+
+/// A token and a `key: value` pair split across stream chunks, and a
+/// private key block spread over several chunks, still never reach disk.
+#[test]
+fn streamed_excerpts_are_redacted_across_chunk_boundaries() {
+    use tomte_core::record::ExcerptSanitizer;
+    let fx = Fixture::new();
+    let launch = LaunchId::new("launch-a").unwrap();
+    let mut engine = fx.open();
+    let (head, tail) = TOKEN.split_at(10);
+    let chunks = [
+        "remote: using ",
+        head,
+        tail,
+        " for push\npassword",
+        ": hunter2-horse\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNz",
+        "aC1rZXkt\n-----END OPENSSH PRIVATE KEY-----\ndone",
+    ];
+    let mut sanitizer = ExcerptSanitizer::new();
+    for chunk in chunks {
+        let ready = sanitizer.push(chunk);
+        if !ready.text().is_empty() {
+            engine.record_redacted(&launch, &ready).unwrap();
+        }
+    }
+    engine
+        .record_redacted(&launch, &sanitizer.finish())
+        .unwrap();
+    let text: String = engine
+        .excerpts(&launch)
+        .unwrap()
+        .iter()
+        .map(|e| e.text.clone())
+        .collect();
+    assert_eq!(
+        text,
+        "remote: using [REDACTED:token] for push\npassword: [REDACTED:secret]\n[REDACTED:private-key]\ndone"
+    );
+    drop(engine);
+    let bytes = home_bytes(&fx.root.join("state"));
+    for secret in [TOKEN, "hunter2", "b3BlbnNz", "aC1rZXkt"] {
+        assert!(!contains(&bytes, secret), "{secret}");
+    }
 }

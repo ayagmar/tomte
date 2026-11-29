@@ -33,7 +33,7 @@ pub const OID_EXT: u8 = 0xee;
 
 pub fn git_ref_target() -> IntentTarget {
     IntentTarget::GitRef {
-        ref_name: RefName::new("refs/tomte/tasks/tm-01"),
+        ref_name: RefName::new("refs/tomte/tasks/tm-01").unwrap(),
         expected_old: at(OID0),
         expected_new: oid(OID1),
     }
@@ -44,9 +44,9 @@ pub const REMOTE_OLD: u8 = 0xb0;
 
 pub fn push_target() -> IntentTarget {
     IntentTarget::RemotePush {
-        remote: Remote::new("origin"),
-        repo: Repo::new("owner/fixture"),
-        branch: BranchName::new("tomte/tm-01"),
+        remote: Remote::new("origin").unwrap(),
+        repo: Repo::new("owner/fixture").unwrap(),
+        branch: BranchName::new("tomte/tm-01").unwrap(),
         expected_remote_old: at(REMOTE_OLD),
         candidate: oid(CANDIDATE),
     }
@@ -54,22 +54,22 @@ pub fn push_target() -> IntentTarget {
 
 pub fn pr_target() -> IntentTarget {
     IntentTarget::PrCreate {
-        repo: Repo::new("owner/fixture"),
-        head_branch: BranchName::new("tomte/tm-01"),
-        base_branch: BranchName::new("main"),
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
         candidate: oid(CANDIDATE),
     }
 }
 
 pub fn intent(op: &str, target: IntentTarget) -> Intent {
-    Intent::new(OpId::new(op), target, None)
+    Intent::new(OpId::new(op).unwrap(), target, None)
 }
 
 pub const PR: PrNumber = PrNumber(7);
 
 pub fn candidate() -> CandidateEvaluated {
     CandidateEvaluated {
-        repo: Repo::new("owner/fixture"),
+        repo: Repo::new("owner/fixture").unwrap(),
         pr_number: PR,
         pr_head_oid: oid(CANDIDATE),
         tree_oid: oid(0xd0),
@@ -89,8 +89,8 @@ pub fn observe(i: &Intent, observation: Observation) -> Result<Intent, IntentRef
 pub fn prepared() -> tomte_core::attempt::PreparedCandidate {
     tomte_core::attempt::PreparedCandidate {
         candidate: oid(CANDIDATE),
-        branch: BranchName::new("tomte/tm-01"),
-        repo: Repo::new("owner/fixture"),
+        branch: BranchName::new("tomte/tm-01").unwrap(),
+        repo: Repo::new("owner/fixture").unwrap(),
         pr: PR,
     }
 }

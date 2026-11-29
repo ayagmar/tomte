@@ -152,7 +152,8 @@ without an alias gets the next one.
 ## Backup and restore
 
 `tomte backup <dir>` (the directory must not exist; relative paths are
-resolved against the working directory) is refused while any unresolved
+resolved against the working directory; it is created mode `0700` and its
+files `0600`) is refused while any unresolved
 intent's op lock is still held, or while a task projection does not match
 its ref. It
 writes, under the writer locks:
@@ -170,7 +171,8 @@ from it.
 `tomte restore <dir>` requires a state home without a database and a
 repository without `refs/tomte/*`. Before writing anything it checks the
 bundle's heads against the manifest and opens a staged copy of the database
-(`tomte.db.restoring`), which rejects a newer schema. It then claims the
+(`tomte.db.restoring`), which rejects a newer schema or an invalid sealed
+replay capsule ([recording.md](recording.md#replay-capsule)). It then claims the
 repository for the home and writes the marker `restore-in-progress`:
 
 ```json

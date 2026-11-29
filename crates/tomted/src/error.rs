@@ -120,6 +120,12 @@ pub enum Error {
     Capsule(String),
 }
 
+impl From<tomte_core::ids::InvalidId> for Error {
+    fn from(e: tomte_core::ids::InvalidId) -> Self {
+        Self::Invalid(format!("invalid identifier: {e:?}"))
+    }
+}
+
 /// Engine result.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

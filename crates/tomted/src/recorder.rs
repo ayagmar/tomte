@@ -1,22 +1,25 @@
 //! The engine's recording API (ADR-0001 §5): sanitized excerpts, opt-in raw
-//! records, sealed replay capsules, and the storage-pressure guard run
-//! before writes.
+//! records, sealed replay capsules, and the storage guard run before writes.
 //!
-//! Under disk pressure a ref mutation or a capsule seal is refused with
-//! [`Error::DiskPressure`] before anything is written, and a recording
-//! becomes a `disk_pressure` gap marker. Over the WAL target the store is
-//! checkpointed first; the next write then truncates the WAL to the target.
+//! Every write asks `tomte_core::record::admit_write` once: under disk
+//! pressure a ref mutation or a capsule seal is refused with
+//! [`Error::DiskPressure`] before anything is written, a recording shrinks
+//! to its gap marker, and startup recovery still runs. Over the WAL target
+//! the store is checkpointed first; the next write then truncates the WAL
+//! to the target.
 
 use std::path::Path;
 
 use tomte_core::ids::LaunchId;
-use tomte_core::record::{self, GapReason, Pressure, RawKind, RawRecording};
+use tomte_core::record::{
+    self, GapClass, GapReason, Pressure, RawKind, RawRecording, Redacted, WriteAdmission, WriteKind,
+};
 
-use crate::capsule::{CAPSULE_SCHEMA_VERSION, Capsule, Subject};
+use crate::capsule::{Capsule, Subject};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::ids::now_ms;
-use crate::store::{Excerpt, GapClass, GapRecord, RawRecord, Recorded, guard_structured};
+use crate::store::{Checkpoint, Excerpt, GapRecord, RawRecord, Recorded};
 
 /// The measured state of the state volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,43 +44,52 @@ pub struct SealedCapsule {
 }
 
 impl Engine {
-    /// Redacts `text` and stores what the excerpt caps allow; the rest
-    /// becomes a gap marker.
+    /// Redacts `text` as one complete chunk and records it. Streams use an
+    /// [`record::ExcerptSanitizer`] and [`Self::record_redacted`].
     pub fn record_excerpt(&mut self, launch: &LaunchId, text: &str) -> Result<Recorded> {
-        check_launch(launch)?;
-        let sanitized = record::redact(text);
-        if self.guard_storage()? == Pressure::DiskLow {
-            return self.store.record_dropped(
-                launch,
-                GapClass::Excerpt,
-                sanitized.text.len(),
-                GapReason::DiskPressure,
-                now_ms(),
-            );
-        }
-        self.store.record_excerpt(launch, &sanitized, now_ms())
+        self.record_redacted(launch, &record::redact(text))
     }
 
-    /// Stores a raw prompt or PTY chunk if raw recording is enabled, up to
-    /// its cap; otherwise records a gap marker.
+    /// Stores what the excerpt caps allow of a redacted excerpt; the rest
+    /// becomes a gap marker.
+    pub fn record_redacted(&mut self, launch: &LaunchId, excerpt: &Redacted) -> Result<Recorded> {
+        let now = now_ms();
+        match self.admit(WriteKind::Recording)? {
+            WriteAdmission::Write => self.store.record_excerpt(launch, excerpt, now),
+            WriteAdmission::GapOnly | WriteAdmission::Refuse => self.store.record_dropped(
+                launch,
+                GapClass::Excerpt,
+                excerpt.text().len(),
+                GapReason::DiskPressure,
+                now,
+            ),
+        }
+    }
+
+    /// Records a raw prompt or PTY chunk under the configured raw policy:
+    /// disabled, only a `raw_disabled` gap marker is written.
     pub fn record_raw(
         &mut self,
         launch: &LaunchId,
         kind: RawKind,
         data: &[u8],
     ) -> Result<Recorded> {
-        check_launch(launch)?;
-        let policy = self.config.raw_recording;
-        if policy == RawRecording::Enabled && self.guard_storage()? == Pressure::DiskLow {
-            return self.store.record_dropped(
-                launch,
-                GapClass::Raw,
-                data.len(),
-                GapReason::DiskPressure,
-                now_ms(),
-            );
+        let now = now_ms();
+        let admission = self.admit(WriteKind::Recording)?;
+        match (self.config.raw_recording, admission) {
+            (RawRecording::Disabled, _) | (RawRecording::Enabled, WriteAdmission::Write) => {
+                self.store.record_raw(launch, kind, data, now)
+            }
+            (RawRecording::Enabled, WriteAdmission::GapOnly | WriteAdmission::Refuse) => {
+                self.store.record_dropped(
+                    launch,
+                    GapClass::Raw,
+                    data.len(),
+                    GapReason::DiskPressure,
+                    now,
+                )
+            }
         }
-        self.store.record_raw(launch, kind, data, policy, now_ms())
     }
 
     /// The stored excerpts of `launch`.
@@ -98,46 +110,22 @@ impl Engine {
     /// Builds, round-trips and stores the capsule of `subject`. Sealing the
     /// same facts again returns the same row.
     pub fn seal_capsule(&mut self, subject: &Subject) -> Result<SealedCapsule> {
-        self.require_disk()?;
+        self.require_admitted(WriteKind::CapsuleSeal)?;
         let capsule = Capsule::build(&self.store, subject)?;
         let json = capsule.to_json()?;
         if Capsule::from_json(&json)? != capsule {
             return Err(Error::Capsule("does not round-trip".into()));
         }
-        let id =
-            self.store
-                .insert_capsule(&subject.key(), CAPSULE_SCHEMA_VERSION, &json, now_ms())?;
+        let id = self.store.insert_capsule(&capsule, now_ms())?;
         Ok(SealedCapsule { id, capsule, json })
     }
 
-    /// Loads and validates sealed capsule `id`, checking that every excerpt
-    /// it references is still stored at the recorded size.
+    /// Loads and validates sealed capsule `id` against the stored data.
     pub fn capsule(&self, id: u64) -> Result<SealedCapsule> {
-        let (subject, json) = self
+        let (capsule, json) = self
             .store
-            .capsule_body(id)?
+            .capsule(id)?
             .ok_or_else(|| Error::NotFound(format!("capsule {id}")))?;
-        let capsule = Capsule::from_json(&json)?;
-        if capsule.subject.key() != subject {
-            return Err(Error::Capsule(format!(
-                "capsule {id} is filed under {subject}"
-            )));
-        }
-        if let Subject::Launch { launch_id } = &capsule.subject {
-            let stored = self
-                .store
-                .excerpt_sizes(&LaunchId::new(launch_id.as_str()))?;
-            if let Some(missing) = capsule
-                .excerpts
-                .iter()
-                .find(|r| !stored.contains(&(r.seq, r.bytes, r.redactions)))
-            {
-                return Err(Error::Capsule(format!(
-                    "capsule {id} references excerpt {} that is not stored",
-                    missing.seq
-                )));
-            }
-        }
         Ok(SealedCapsule { id, capsule, json })
     }
 
@@ -152,37 +140,30 @@ impl Engine {
         })
     }
 
-    /// Checkpoints when the WAL is over its target, and reports the pressure.
-    pub(crate) fn guard_storage(&self) -> Result<Pressure> {
+    /// Measures, checkpoints when the WAL is over its target, and returns
+    /// what [`record::admit_write`] allows for `kind`. An incomplete
+    /// checkpoint (a reader on an older snapshot) is retried on the next
+    /// write; until then the WAL may stay above its target.
+    pub(crate) fn admit(&self, kind: WriteKind) -> Result<WriteAdmission> {
         let pressure = self.storage_status()?.pressure;
         if pressure == Pressure::WalOverTarget {
-            self.store.checkpoint()?;
+            let _: Checkpoint = self.store.checkpoint()?;
         }
-        Ok(pressure)
+        Ok(record::admit_write(pressure, kind))
     }
 
-    /// Refuses a write that must not be dropped while the disk is low.
-    pub(crate) fn require_disk(&self) -> Result<()> {
-        if self.guard_storage()? != Pressure::DiskLow {
-            return Ok(());
+    /// [`Self::admit`], failing with [`Error::DiskPressure`] unless the
+    /// write may go ahead in full.
+    pub(crate) fn require_admitted(&self, kind: WriteKind) -> Result<()> {
+        match self.admit(kind)? {
+            WriteAdmission::Write => Ok(()),
+            WriteAdmission::GapOnly | WriteAdmission::Refuse => Err(Error::DiskPressure {
+                path: self.config.home.clone(),
+                free_bytes: free_bytes(&self.config.home)?,
+                floor_bytes: self.config.storage.free_floor_bytes,
+            }),
         }
-        Err(Error::DiskPressure {
-            path: self.config.home.clone(),
-            free_bytes: free_bytes(&self.config.home)?,
-            floor_bytes: self.config.storage.free_floor_bytes,
-        })
     }
-}
-
-/// A Launch id ends up in gap markers and capsules, so it is structured text.
-fn check_launch(launch: &LaunchId) -> Result<()> {
-    let json = serde_json::to_string(launch.as_str())
-        .map_err(|e| Error::Invalid(format!("launch id: {e}")))?;
-    guard_structured("launch id", &json)?;
-    if launch.as_str().is_empty() || launch.as_str().contains('\n') {
-        return Err(Error::Invalid(format!("invalid launch id {launch:?}")));
-    }
-    Ok(())
 }
 
 fn free_bytes(dir: &Path) -> Result<u64> {

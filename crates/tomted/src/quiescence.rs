@@ -73,7 +73,7 @@ impl OpLocks {
                 .to_str()
                 .and_then(|name| name.strip_suffix(".lock"))
             {
-                ops.push(OpId::new(op));
+                ops.push(OpId::new(op)?);
             }
         }
         ops.sort();
