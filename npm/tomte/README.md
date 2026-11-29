@@ -13,4 +13,4 @@ downloads the matching `v<version>` release tarball from GitHub Releases and
 checks it against the release's `SHA256SUMS` before unpacking. A mismatch
 aborts without installing anything.
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under the MIT License.

@@ -68,4 +68,4 @@ external outcomes are still unknown. If `tomted` itself is dead, run
 
 ## License
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under the MIT License. See [LICENSE](LICENSE).
