@@ -193,7 +193,7 @@ impl Git {
                     "{refname} is a symbolic ref to {symref}; Tomte refs must be direct"
                 )));
             }
-            refs.push((RefName::new(refname), parse_oid(oid)?));
+            refs.push((RefName::new(refname)?, parse_oid(oid)?));
         }
         Ok(refs)
     }
@@ -343,7 +343,7 @@ impl Git {
                 args: "bundle list-heads".into(),
                 detail: format!("unexpected line {line:?}"),
             })?;
-            heads.push((RefName::new(name), parse_oid(oid)?));
+            heads.push((RefName::new(name)?, parse_oid(oid)?));
         }
         heads.sort();
         Ok(heads)

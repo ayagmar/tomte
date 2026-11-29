@@ -20,6 +20,10 @@ use tomte_core::intent::{
 /// Why a stored value does not decode.
 pub type DecodeError = String;
 
+fn id<T>(parsed: Result<T, tomte_core::ids::InvalidId>) -> Result<T, DecodeError> {
+    parsed.map_err(|e| format!("invalid identifier: {e:?}"))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TargetDto {
@@ -178,7 +182,7 @@ pub fn decode_target(json: &str) -> Result<IntentTarget, DecodeError> {
             expected_old,
             expected_new,
         } => IntentTarget::GitRef {
-            ref_name: RefName::new(ref_name),
+            ref_name: id(RefName::new(ref_name))?,
             expected_old: ref_value_in(expected_old)?,
             expected_new: oid_in(&expected_new)?,
         },
@@ -189,9 +193,9 @@ pub fn decode_target(json: &str) -> Result<IntentTarget, DecodeError> {
             expected_remote_old,
             candidate,
         } => IntentTarget::RemotePush {
-            remote: Remote::new(remote),
-            repo: Repo::new(repo),
-            branch: BranchName::new(branch),
+            remote: id(Remote::new(remote))?,
+            repo: id(Repo::new(repo))?,
+            branch: id(BranchName::new(branch))?,
             expected_remote_old: ref_value_in(expected_remote_old)?,
             candidate: oid_in(&candidate)?,
         },
@@ -201,9 +205,9 @@ pub fn decode_target(json: &str) -> Result<IntentTarget, DecodeError> {
             base_branch,
             candidate,
         } => IntentTarget::PrCreate {
-            repo: Repo::new(repo),
-            head_branch: BranchName::new(head_branch),
-            base_branch: BranchName::new(base_branch),
+            repo: id(Repo::new(repo))?,
+            head_branch: id(BranchName::new(head_branch))?,
+            base_branch: id(BranchName::new(base_branch))?,
             candidate: oid_in(&candidate)?,
         },
     })
@@ -315,7 +319,7 @@ pub fn decode_event(json: &str) -> Result<IntentEvent, DecodeError> {
                 DecisionDto::Applied => OwnerDecision::Applied,
                 DecisionDto::NotApplied => OwnerDecision::NotApplied,
             },
-            rationale: Rationale::new(rationale).map_err(|_| "blank rationale".to_owned())?,
+            rationale: Rationale::new(rationale).map_err(|e| format!("rationale: {e:?}"))?,
             local_child: quiescent_in(local_child_quiescent),
             evidence: pr.map_or(OwnerEvidence::None, |n| OwnerEvidence::Pr(PrNumber(n))),
         },
@@ -373,10 +377,10 @@ fn observation_in(dto: ObservationDto) -> Result<Observation, DecodeError> {
                 head,
             } => PrLookup::One {
                 pr: PrNumber(pr),
-                repo: Repo::new(repo),
-                head_branch: BranchName::new(head_branch),
-                base_branch: BranchName::new(base_branch),
-                marker: OpId::new(marker),
+                repo: id(Repo::new(repo))?,
+                head_branch: id(BranchName::new(head_branch))?,
+                base_branch: id(BranchName::new(base_branch))?,
+                marker: id(OpId::new(marker))?,
                 head: oid_in(&head)?,
             },
             PrLookupDto::Ambiguous => PrLookup::Ambiguous,
@@ -454,10 +458,10 @@ mod tests {
                 probe: ProbeSeq(4),
                 observation: Observation::Pr(PrLookup::One {
                     pr: PrNumber(9),
-                    repo: Repo::new("o/r"),
-                    head_branch: BranchName::new("h"),
-                    base_branch: BranchName::new("main"),
-                    marker: OpId::new("op-x"),
+                    repo: Repo::new("o/r").unwrap(),
+                    head_branch: BranchName::new("h").unwrap(),
+                    base_branch: BranchName::new("main").unwrap(),
+                    marker: OpId::new("op-x").unwrap(),
                     head: oid.clone(),
                 }),
             },
@@ -478,21 +482,21 @@ mod tests {
         }
         let targets = vec![
             IntentTarget::GitRef {
-                ref_name: RefName::new("refs/tomte/tasks/tm-1"),
+                ref_name: RefName::new("refs/tomte/tasks/tm-1").unwrap(),
                 expected_old: RefValue::Absent,
                 expected_new: oid.clone(),
             },
             IntentTarget::RemotePush {
-                remote: Remote::new("origin"),
-                repo: Repo::new("o/r"),
-                branch: BranchName::new("b"),
+                remote: Remote::new("origin").unwrap(),
+                repo: Repo::new("o/r").unwrap(),
+                branch: BranchName::new("b").unwrap(),
                 expected_remote_old: RefValue::At(oid.clone()),
                 candidate: Oid::parse(&"b".repeat(40)).unwrap(),
             },
             IntentTarget::PrCreate {
-                repo: Repo::new("o/r"),
-                head_branch: BranchName::new("b"),
-                base_branch: BranchName::new("main"),
+                repo: Repo::new("o/r").unwrap(),
+                head_branch: BranchName::new("b").unwrap(),
+                base_branch: BranchName::new("main").unwrap(),
                 candidate: oid,
             },
         ];

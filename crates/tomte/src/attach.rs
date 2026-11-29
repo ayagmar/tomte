@@ -37,7 +37,7 @@ impl Args {
             match arg.to_str() {
                 Some("--state-dir") => state_dir = Some(PathBuf::from(args.next()?)),
                 Some(id) if launch.is_none() && !id.starts_with('-') => {
-                    launch = Some(LaunchId::new(id));
+                    launch = Some(LaunchId::new(id).ok()?);
                 }
                 _ => return None,
             }

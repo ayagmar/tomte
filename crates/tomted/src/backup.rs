@@ -8,8 +8,9 @@
 //! unsettled intents are included, so a restored intent still has its
 //! `expected_new` commit.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -75,9 +76,19 @@ impl Engine {
                 dest.display()
             )));
         }
-        fs::create_dir_all(&dest).map_err(io_at(&dest))?;
+        // The backup holds the journal and excerpts: owner-only, like the
+        // state home.
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(io_at(parent))?;
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dest)
+            .map_err(io_at(&dest))?;
         self.store.checkpoint()?;
-        self.store.backup_to(&dest.join(DB_FILE))?;
+        let db_path = dest.join(DB_FILE);
+        self.store.backup_to(&db_path)?;
+        owner_only(&db_path)?;
         let changed = || {
             Error::Backup(format!(
                 "refs changed while backing up; {} is incomplete, remove it and retry",
@@ -93,6 +104,7 @@ impl Engine {
             let names: Vec<_> = refs.iter().map(|(name, _)| name.clone()).collect();
             let path = dest.join(BUNDLE);
             self.git.bundle_create(&path, &names)?;
+            owner_only(&path)?;
             // The bundle names refs, not objects: check it captured exactly
             // the values the manifest records.
             if self.git.bundle_heads(&path)? != refs || self.git.list_refs(REF_ROOT)? != refs {
@@ -110,7 +122,12 @@ impl Engine {
         let path = dest.join(MANIFEST);
         let json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| Error::Backup(format!("cannot encode manifest: {e}")))?;
-        let mut file = File::create(&path).map_err(io_at(&path))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_at(&path))?;
         file.write_all(&json)
             .and_then(|()| file.sync_all())
             .map_err(io_at(&path))?;
@@ -207,8 +224,14 @@ impl Engine {
         if !db.exists() {
             fs::copy(&source_db, &staged).map_err(io_at(&source_db))?;
             // Opening checks the schema version and applies the durability
-            // settings; a newer or corrupt database fails here.
-            drop(Store::open(&staged)?);
+            // settings; a newer or corrupt database fails here, and so does
+            // any sealed capsule that no longer validates against the
+            // backed-up journal and recordings. Nothing is installed then.
+            let checked = Store::open(&staged).and_then(|store| store.verify_capsules());
+            if let Err(e) = checked {
+                let _ = fs::remove_file(&staged);
+                return Err(e);
+            }
         }
 
         let present: Vec<_> = locks
@@ -357,4 +380,9 @@ fn manifest_ref((name, oid): &(RefName, Oid)) -> ManifestRef {
         name: name.to_string(),
         oid: oid.to_string(),
     }
+}
+
+/// Makes a backup file readable by its owner only.
+fn owner_only(path: &Path) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io_at(path))
 }

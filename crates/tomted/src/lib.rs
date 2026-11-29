@@ -19,10 +19,15 @@
 //! - [`reconcile`]: restart probing of registered Launches by scope name.
 //! - [`daemon`] and [`control`]: `tomted serve` and its owner sockets.
 //!
+//! Data minimization (S1-06, ADR-0001 §5):
+//! - [`recorder`]: sanitized excerpts, opt-in raw records, the storage guard.
+//! - [`capsule`]: the versioned replay capsule format.
+//!
 //! Stdout is never written (workspace lints and `crates/tomted/clippy.toml`).
 
 pub mod backup;
 pub mod broker;
+pub mod capsule;
 pub mod codec;
 pub mod control;
 pub mod daemon;
@@ -35,6 +40,7 @@ pub mod ids;
 pub mod manifest;
 pub mod quiescence;
 pub mod reconcile;
+pub mod recorder;
 pub mod sandbox;
 pub mod store;
 pub mod supervisor;

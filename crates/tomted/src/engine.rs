@@ -30,6 +30,7 @@ use tomte_core::intent::{
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
 };
 use tomte_core::launch::{Launch, LaunchEvent};
+use tomte_core::record::{RawRecording, StorageLimits, WriteKind};
 
 use crate::supervisor::may_have_scope;
 
@@ -38,7 +39,7 @@ use crate::error::{Error, Result, io_at};
 use crate::git::Git;
 use crate::ids::{self, now_ms};
 use crate::quiescence::{OpLocks, probe_file};
-use crate::store::{self, DivergenceRecord, Store};
+use crate::store::{self, DivergenceRecord, Store, StoreOptions};
 use crate::task::{self, TASK_PREFIX, TaskOp, TaskSpec, task_ref};
 
 /// Retention refs pinning an unsettled intent's new commit.
@@ -68,16 +69,23 @@ pub struct Config {
     pub quiescence_wait: Duration,
     /// How long a CAS child may run before the dispatch counts as timed out.
     pub cas_timeout: Duration,
+    /// Whether raw prompts and PTY output are recorded (class 3).
+    pub raw_recording: RawRecording,
+    /// The WAL target and free-space floor.
+    pub storage: StorageLimits,
 }
 
 impl Config {
-    /// Defaults: wait 10 s for quiescence, time a CAS out after 30 s.
+    /// Defaults: wait 10 s for quiescence, time a CAS out after 30 s, no
+    /// raw recording, ADR-0001 storage limits.
     pub fn new(home: PathBuf, repo: PathBuf) -> Self {
         Self {
             home,
             repo,
             quiescence_wait: Duration::from_secs(10),
             cas_timeout: Duration::from_secs(30),
+            raw_recording: RawRecording::Disabled,
+            storage: StorageLimits::default(),
         }
     }
 }
@@ -172,7 +180,13 @@ impl Engine {
     pub(crate) fn open_locked(config: Config, locks: Locks, rebind: bool) -> Result<Self> {
         let Locks { writer, repo, git } = locks;
         let common = git.common_dir()?;
-        let mut store = Store::open(&config.home.join(DB_FILE))?;
+        let mut store = Store::open_with(
+            &config.home.join(DB_FILE),
+            StoreOptions {
+                wal_target_bytes: config.storage.wal_target_bytes,
+                raw: config.raw_recording,
+            },
+        )?;
         let git_dir = common.to_string_lossy().into_owned();
         // Check this home's binding before touching the repository's
         // ownership record, so a refused open leaves the repository as it was.
@@ -200,7 +214,11 @@ impl Engine {
             _writer: writer,
             _repo_lock: repo,
         };
+        // Recovery is admitted under disk pressure (`record::admit_write`):
+        // it writes a few rows and settles intents that block their refs.
         engine.recover()?;
+        // Retention frees space, so it runs whatever the pressure.
+        engine.store.prune_expired(now_ms())?;
         Ok(engine)
     }
 
@@ -227,6 +245,7 @@ impl Engine {
 
     /// Creates a task: one journaled CAS from absent to its `create` commit.
     pub fn add_task(&mut self, new: NewTask) -> Result<Mutation> {
+        self.require_admitted(WriteKind::Mutation)?;
         let title = new.title.trim().to_owned();
         if title.is_empty() {
             return Err(Error::Invalid("task title must not be blank".into()));
@@ -252,18 +271,19 @@ impl Engine {
             deps,
         };
         let commit = task::write_op_commit(&self.git, &op, None)?;
-        let intent = self.mutate_ref(task_ref(&task_id), RefValue::Absent, commit)?;
+        let intent = self.mutate_ref(task_ref(&task_id)?, RefValue::Absent, commit)?;
         Ok(Mutation { task_id, intent })
     }
 
     /// Retires a task with a `tombstone` commit. Task refs are never deleted.
     pub fn tombstone_task(&mut self, task: &str, reason: &str) -> Result<Mutation> {
+        self.require_admitted(WriteKind::Mutation)?;
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(Error::Invalid("tombstone reason must not be blank".into()));
         }
         let task_id = self.resolve_task(task)?;
-        let ref_name = task_ref(&task_id);
+        let ref_name = task_ref(&task_id)?;
         // The journal admission below is the authority; this only gives a
         // clear error before reading a ref that may be mid-mutation.
         if let Some(busy) = self
@@ -307,12 +327,12 @@ impl Engine {
         if ids::is_op_id(target) {
             return self
                 .store
-                .intent(&OpId::new(target))?
+                .intent(&OpId::new(target)?)?
                 .ok_or_else(|| Error::NotFound(format!("intent {target}")));
         }
         let task_id = self.resolve_task(target)?;
         self.store
-            .latest_for(&SerialKey::LocalRef(task_ref(&task_id)))?
+            .latest_for(&SerialKey::LocalRef(task_ref(&task_id)?))?
             .ok_or_else(|| Error::NotFound(format!("intent on task {task_id}")))
     }
 
@@ -323,9 +343,10 @@ impl Engine {
 
     /// Rebuilds the task spec projection from `refs/tomte/tasks/*`, keeping
     /// intents and aliases. Fails without writing anything if any ref does
-    /// not fold.
+    /// not fold, or with [`Error::DiskPressure`] under low disk.
     pub fn reindex(&mut self) -> Result<store::ReindexCounts> {
         self.require_quiescent("reindex")?;
+        self.require_admitted(WriteKind::Reindex)?;
         let refs = self.git.list_refs(TASK_PREFIX)?;
         let specs = refs
             .iter()
@@ -372,7 +393,8 @@ impl Engine {
             }
         }
         for (task_id, head) in &projected {
-            if !refs.iter().any(|(name, _)| name == &task_ref(task_id)) {
+            let ref_name = task_ref(task_id)?;
+            if !refs.iter().any(|(name, _)| name == &ref_name) {
                 mismatches.push(format!("projected task {task_id} ({head}) has no ref"));
             }
         }
@@ -407,7 +429,7 @@ impl Engine {
         new: Oid,
     ) -> Result<Intent> {
         let op = ids::new_op_id()?;
-        let staging = RefName::new(format!("{STAGING_PREFIX}{op}"));
+        let staging = RefName::new(format!("{STAGING_PREFIX}{op}"))?;
         self.git
             .create_ref(&staging, &new, &format!("tomte pin {op}"))?;
         let target = IntentTarget::GitRef {
@@ -524,7 +546,7 @@ impl Engine {
         if !intent.state().is_terminal() {
             return Ok(());
         }
-        let staging = RefName::new(format!("{STAGING_PREFIX}{}", intent.op_id()));
+        let staging = RefName::new(format!("{STAGING_PREFIX}{}", intent.op_id()))?;
         if let RefValue::At(pinned) = self.git.read_ref(&staging)? {
             self.git.delete_retention_ref(&staging, &pinned)?;
         }
@@ -585,7 +607,7 @@ impl Engine {
                 name.as_str()
                     .strip_prefix(STAGING_PREFIX)
                     .unwrap_or_default(),
-            );
+            )?;
             if !unresolved(&op)? {
                 self.git.delete_retention_ref(&name, &oid)?;
             }

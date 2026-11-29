@@ -226,9 +226,12 @@ fn answer(
     if let Err(refusal) = fences.check(launch, &token) {
         return format!("refused {}", refusal.as_str());
     }
+    let Ok(op) = OpId::new(op) else {
+        return "error malformed request".into();
+    };
     let call = BrokerCall {
         launch: launch.clone(),
-        op: OpId::new(op),
+        op,
         verb: verb.to_owned(),
     };
     if let Err(err) = dispatcher.prepare(&call) {

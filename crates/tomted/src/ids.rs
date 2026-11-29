@@ -50,7 +50,7 @@ pub fn new_task_id() -> Result<String> {
 
 /// A fresh op id, `op-<26 chars>`.
 pub fn new_op_id() -> Result<OpId> {
-    Ok(OpId::new(format!("op-{}", ulid()?)))
+    Ok(OpId::new(format!("op-{}", ulid()?))?)
 }
 
 /// Whether `id` has the task id shape (`tm-` and 16 base32 characters).

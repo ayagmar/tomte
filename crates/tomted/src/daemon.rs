@@ -158,9 +158,12 @@ fn answer(conn: UnixStream, handler: impl FnOnce(&str) -> Value) -> io::Result<(
 fn stop_request(line: &str, sup: &Supervisor) -> Value {
     let mut words = line.split_ascii_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("stop"), Some(id), None) => match sup.stop(&LaunchId::new(id)) {
-            Ok(report) => StopAnswer::reports([&report]).to_json(),
-            Err(err) => error_json(err),
+        (Some("stop"), Some(id), None) => match LaunchId::new(id) {
+            Err(err) => error_json(Error::from(err)),
+            Ok(id) => match sup.stop(&id) {
+                Ok(report) => StopAnswer::reports([&report]).to_json(),
+                Err(err) => error_json(err),
+            },
         },
         (Some("stop-all"), None, None) => StopAnswer::reports(&sup.stop_all()).to_json(),
         (Some("status"), None, None) => {
@@ -189,9 +192,14 @@ fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
         Ok(start) => start,
         Err(err) => return error_json(format!("bad start request: {err}")),
     };
+    let ids = LaunchId::new(start.launch).and_then(|l| Ok((l, AttemptId::new(start.attempt)?)));
+    let (launch, attempt) = match ids {
+        Ok(ids) => ids,
+        Err(err) => return error_json(Error::from(err)),
+    };
     let spec = LaunchSpec {
-        launch: LaunchId::new(start.launch),
-        attempt: AttemptId::new(start.attempt),
+        launch,
+        attempt,
         generation: Generation(start.generation),
         source_repo: repo.to_path_buf(),
         command: start.command.into_iter().map(Into::into).collect(),

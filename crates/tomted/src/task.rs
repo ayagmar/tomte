@@ -20,8 +20,8 @@ pub const OP_SCHEMA: u32 = 1;
 pub const TASK_PREFIX: &str = "refs/tomte/tasks/";
 
 /// The ref of `task_id`.
-pub fn task_ref(task_id: &str) -> RefName {
-    RefName::new(format!("{TASK_PREFIX}{task_id}"))
+pub fn task_ref(task_id: &str) -> Result<RefName> {
+    Ok(RefName::new(format!("{TASK_PREFIX}{task_id}"))?)
 }
 
 /// One task operation.

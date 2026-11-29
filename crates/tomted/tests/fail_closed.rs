@@ -123,7 +123,7 @@ fn foreign_scope_unit_is_never_adopted() {
     let other = TempDir::new("other-home");
     let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
     let id = launch_id("F");
-    let launch = Launch::registered(id.clone(), AttemptId::new("att"), GEN)
+    let launch = Launch::registered(id.clone(), AttemptId::new("att").unwrap(), GEN)
         .apply(LaunchEvent::DaemonRestarted)
         .unwrap()
         .launch;

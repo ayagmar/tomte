@@ -22,11 +22,14 @@ pub fn run(home: &Path, launch: Option<&str>, json: bool) -> ExitCode {
     let answer = match control::request(&socket, &line) {
         Ok(answer) => answer,
         Err(err) => {
-            let unit = match (launch, state_home_tag(home)) {
-                (Some(id), Ok(tag)) => scope_unit(&LaunchId::new(id), &tag),
-                (None, Ok(tag)) => scope_unit(&LaunchId::new("<launch-id>"), &tag),
-                (_, Err(_)) => "tomte-launch-<launch-id>-<home-hash>.scope".to_owned(),
-            };
+            // An unreadable home or an invalid id gets the generic name.
+            let unit = state_home_tag(home)
+                .ok()
+                .zip(LaunchId::new(launch.unwrap_or("<launch-id>")).ok())
+                .map_or_else(
+                    || "tomte-launch-<launch-id>-<home-hash>.scope".to_owned(),
+                    |(tag, id)| scope_unit(&id, &tag),
+                );
             eprintln!(
                 "tomte: stop: cannot reach tomted at {}: {err}\n\
                  tomte: if tomted is dead, stop the scope with `systemctl --user stop {unit}`",

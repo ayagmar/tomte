@@ -130,7 +130,7 @@ fn scenario_10b_dispatch_wins_ambiguous_outcome_stays_unknown() {
     releaser.join().unwrap();
     assert!(report.fenced, "{report:?}");
     assert_eq!(report.scope, ScopeStop::Reaped, "{report:?}");
-    assert_eq!(report.outcomes_unknown, vec![OpId::new("op-b")]);
+    assert_eq!(report.outcomes_unknown, vec![OpId::new("op-b").unwrap()]);
     assert_eq!(units_left(&id), "");
     assert_broker_retired(&sup, &id, &token);
 
@@ -142,9 +142,9 @@ fn scenario_10b_dispatch_wins_ambiguous_outcome_stays_unknown() {
     assert_eq!(unknown[0].phase, DispatchPhase::OutcomeUnknown);
     assert_eq!(
         sup.stop(&id).unwrap().outcomes_unknown,
-        vec![OpId::new("op-b")]
+        vec![OpId::new("op-b").unwrap()]
     );
-    assert!(sup.fences().settle(&id, &OpId::new("op-b")));
+    assert!(sup.fences().settle(&id, &OpId::new("op-b").unwrap()));
     assert!(sup.stop(&id).unwrap().outcomes_unknown.is_empty());
 
     let out = launch.wait().unwrap();

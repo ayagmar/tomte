@@ -119,7 +119,7 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter()
             .map(|(id, unit)| {
-                let id = LaunchId::new(id);
+                let id = LaunchId::new(id)?;
                 let launch = self
                     .launch(&id)?
                     .ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
@@ -149,7 +149,7 @@ fn load_launch(conn: &Connection, id: &LaunchId) -> Result<Option<(Launch, u64)>
     let generation = u64::try_from(generation)
         .map_err(|_| corrupt(format!("negative generation {generation}")))?;
     let mut launch =
-        Launch::registered(id.clone(), AttemptId::new(attempt), Generation(generation));
+        Launch::registered(id.clone(), AttemptId::new(attempt)?, Generation(generation));
     let mut stmt =
         conn.prepare("SELECT seq, event FROM launch_events WHERE launch_id = ?1 ORDER BY seq")?;
     let rows = stmt.query_map([id.as_str()], |r| {
@@ -238,7 +238,11 @@ mod tests {
     }
 
     fn launch(id: &str) -> Launch {
-        Launch::registered(LaunchId::new(id), AttemptId::new("att"), Generation(5))
+        Launch::registered(
+            LaunchId::new(id).unwrap(),
+            AttemptId::new("att").unwrap(),
+            Generation(5),
+        )
     }
 
     /// Catches a restart that loses a registered-but-unspawned Launch, or
@@ -303,14 +307,18 @@ mod tests {
     fn generation_round_trips_at_the_boundary_and_is_refused_above_it() {
         let (_dir, mut store) = store();
         let max = Launch::registered(
-            LaunchId::new("M"),
-            AttemptId::new("att"),
+            LaunchId::new("M").unwrap(),
+            AttemptId::new("att").unwrap(),
             Generation(i64::MAX as u64),
         );
         store.register_launch(&max, "um", "[]", 1).unwrap();
         assert_eq!(store.launch(max.id()).unwrap(), Some(max));
         for g in [i64::MAX as u64 + 1, u64::MAX] {
-            let over = Launch::registered(LaunchId::new("O"), AttemptId::new("att"), Generation(g));
+            let over = Launch::registered(
+                LaunchId::new("O").unwrap(),
+                AttemptId::new("att").unwrap(),
+                Generation(g),
+            );
             assert!(store.register_launch(&over, "uo", "[]", 1).is_err(), "{g}");
             assert_eq!(store.launch(over.id()).unwrap(), None);
         }

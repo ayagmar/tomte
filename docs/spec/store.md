@@ -49,8 +49,10 @@ open leaves another repository's owner as it was.
 
 Settings are applied and read back on every open: `journal_mode = WAL`,
 `synchronous = FULL`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`,
-`busy_timeout = 5 s`. A `PASSIVE` checkpoint runs when the engine closes and
-before a backup. Every write, metadata included, is one `BEGIN IMMEDIATE`
+`journal_size_limit` = the 64 MB WAL target, `busy_timeout = 5 s`. A
+`PASSIVE` checkpoint runs when the engine closes, before a backup, and
+before a write once the WAL passes its target; writes are refused below
+512 MB free ([recording.md](recording.md#storage-pressure)). Every write, metadata included, is one `BEGIN IMMEDIATE`
 transaction.
 
 Schema migrations are an append-only list in `store.rs`, tracked by
@@ -66,6 +68,7 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `task_specs` | Git (projection) | Folded task specs; rebuilt by `tomte tasks reindex` |
 | `launches` | SQLite | One row per registered Launch: attempt, generation (at most `i64::MAX`; larger is refused, never clamped), scope unit (`tomte-launch-<id>-<home-hash>.scope`, used as recorded after a restart), manifest, derived `state`/`terminal` (schema version 2) |
 | `launch_events` | SQLite | Every accepted Launch event, in order |
+| `excerpts`, `raw_records`, `recording_gaps`, `replay_capsules` | SQLite | Recording classes 2 and 3, gap markers and sealed capsules (schema version 3, [recording.md](recording.md)) |
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
@@ -157,7 +160,8 @@ without an alias gets the next one.
 ## Backup and restore
 
 `tomte backup <dir>` (the directory must not exist; relative paths are
-resolved against the working directory) is refused while any unresolved
+resolved against the working directory; it is created mode `0700` and its
+files `0600`) is refused while any unresolved
 intent's op lock is still held, or while a task projection does not match
 its ref. It
 writes, under the writer locks:
@@ -175,7 +179,8 @@ from it.
 `tomte restore <dir>` requires a state home without a database and a
 repository without `refs/tomte/*`. Before writing anything it checks the
 bundle's heads against the manifest and opens a staged copy of the database
-(`tomte.db.restoring`), which rejects a newer schema. It then claims the
+(`tomte.db.restoring`), which rejects a newer schema or an invalid sealed
+replay capsule ([recording.md](recording.md#replay-capsule)). It then claims the
 repository for the home and writes the marker `restore-in-progress`:
 
 ```json
@@ -199,11 +204,9 @@ with no database, or an unreadable marker, is refused.
 
 ## Not in S1-05
 
-- Disk-pressure limits from ADR-0001 §5: the 64 MB WAL soft target and the
-  incident when free space drops below 512 MB are not enforced. The WAL is
-  only bounded by `wal_autocheckpoint` and the `PASSIVE` checkpoint on close.
-  Deferred to S1-06 (data minimization). The full-disk stop path itself is
-  S1-08: stopping needs no SQLite write.
+- The full-disk stop path is S1-08 (stopping needs no SQLite write); the
+  WAL target and free-space floor arrived with S1-06
+  ([recording.md](recording.md#storage-pressure)).
 - A SIGKILL inside Git's own ref transaction can leave
   `<ref>.lock` behind. Recovery still settles correctly from the ref, but
   later CAS attempts on that ref fail until the owner removes the stale lock.

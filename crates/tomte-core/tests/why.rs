@@ -35,13 +35,17 @@ fn view<'a>(launches: &'a [Launch], intents: &'a [Intent], change: &'a Change) -
 }
 
 fn awaiting_reconciliation() -> (Attempt, Vec<Launch>, Vec<Intent>, Change) {
-    let launch = Launch::registered(LaunchId::new("ln-1"), AttemptId::new("at-1"), Generation(2))
-        .apply(LaunchEvent::ScopeSpawned)
-        .unwrap()
-        .launch
-        .apply(LaunchEvent::DaemonRestarted)
-        .unwrap()
-        .launch;
+    let launch = Launch::registered(
+        LaunchId::new("ln-1").unwrap(),
+        AttemptId::new("at-1").unwrap(),
+        Generation(2),
+    )
+    .apply(LaunchEvent::ScopeSpawned)
+    .unwrap()
+    .launch
+    .apply(LaunchEvent::DaemonRestarted)
+    .unwrap()
+    .launch;
     // Insertion order is the reverse of op-id order on purpose.
     let diverged = observe(
         &timed_out("op-b-push", push_target()),
@@ -54,7 +58,7 @@ fn awaiting_reconciliation() -> (Attempt, Vec<Launch>, Vec<Intent>, Change) {
     let intents = vec![diverged, timed_out("op-a-pr", pr_target())];
     let change = Change::drafting();
     let launches = vec![launch];
-    let attempt = Attempt::new(AttemptId::new("at-1"))
+    let attempt = Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::IntentAmbiguous,
             &view(&launches, &intents, &change),
@@ -159,10 +163,10 @@ fn budget_parked_intent_also_wakes_on_a_conclusive_observation() {
 // the fenced generation is refused, and why names the unknown intent.
 #[test]
 fn stop_during_dispatch_explains_the_unknown_push() {
-    let id = LaunchId::new("ln-1");
+    let id = LaunchId::new("ln-1").unwrap();
     let generation = Generation(2);
     let mut table = FenceTable::at_startup();
-    let spawned = Launch::registered(id.clone(), AttemptId::new("at-1"), generation)
+    let spawned = Launch::registered(id.clone(), AttemptId::new("at-1").unwrap(), generation)
         .apply(LaunchEvent::ScopeSpawned)
         .unwrap();
     assert_eq!(spawned.effects, vec![LaunchEffect::Authorize(generation)]);
@@ -177,7 +181,7 @@ fn stop_during_dispatch_explains_the_unknown_push() {
     // The owner parks the Attempt while its Launch runs; parking stops it.
     let change = Change::drafting();
     let running = [spawned.launch.clone()];
-    let parking = Attempt::new(AttemptId::new("at-1"))
+    let parking = Attempt::new(AttemptId::new("at-1").unwrap())
         .apply(
             AttemptEvent::OwnerParked,
             &view(&running, std::slice::from_ref(&push), &change),

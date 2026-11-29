@@ -623,6 +623,15 @@ fn scenario_4_unexpected_ref_edit_is_recorded_and_never_overwritten() {
         .unwrap();
     assert_eq!(count, 1);
 
+    // The parked intent's replay capsule carries its divergence, replays to
+    // its parked state, and is the same bytes when sealed again.
+    let capsule_text = f.ok(&["capsule", &op]);
+    let capsule: Value = serde_json::from_str(&capsule_text).unwrap();
+    assert_eq!(capsule["schema_version"], 1);
+    assert_eq!(capsule["intents"][0]["state"], "OutcomeUnknown");
+    assert_eq!(capsule["divergences"][0]["observed"], oid_ext.as_str());
+    assert_eq!(f.ok(&["capsule", &paused.task_id]), capsule_text);
+
     // The ref stays serialized behind the parked intent; other tasks do not.
     let stderr = f.fails(&["task", "rm", &paused.task_id, "--reason", "retry"]);
     assert!(stderr.contains("unresolved intent"), "{stderr}");

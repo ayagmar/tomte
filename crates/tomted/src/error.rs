@@ -95,6 +95,35 @@ pub enum Error {
     /// A backup or restore precondition failed.
     #[error("{0}")]
     Backup(String),
+    /// A structured record would carry raw content (ADR-0001 §5 class 1).
+    #[error("refusing to store {what} in a structured record: {reason:?}")]
+    RawContent {
+        /// The value refused.
+        what: String,
+        /// What it looked like.
+        reason: tomte_core::record::RawContent,
+    },
+    /// The state volume is below its free-space floor (ADR-0001 §5).
+    #[error(
+        "state volume {} has {free_bytes} bytes free, below the {floor_bytes}-byte floor; free space and retry", path.display()
+    )]
+    DiskPressure {
+        /// The state home.
+        path: PathBuf,
+        /// Free bytes available to Tomte.
+        free_bytes: u64,
+        /// The floor.
+        floor_bytes: u64,
+    },
+    /// A replay capsule failed validation.
+    #[error("replay capsule: {0}")]
+    Capsule(String),
+}
+
+impl From<tomte_core::ids::InvalidId> for Error {
+    fn from(e: tomte_core::ids::InvalidId) -> Self {
+        Self::Invalid(format!("invalid identifier: {e:?}"))
+    }
 }
 
 /// Engine result.

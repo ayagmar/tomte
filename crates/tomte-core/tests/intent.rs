@@ -244,8 +244,21 @@ fn redelivered_probe_does_not_spend_budget() {
 }
 
 #[test]
-fn blank_rationale_is_unrepresentable() {
-    assert!(Rationale::new("  \n").is_err());
+fn blank_or_raw_rationale_is_unrepresentable() {
+    use tomte_core::ids::InvalidRationale;
+    use tomte_core::record::RawContent;
+    assert_eq!(Rationale::new("  \n"), Err(InvalidRationale::Blank));
+    // The rationale is journaled: an owner pasting a token or a diff into it
+    // must not put that into the structured record.
+    assert_eq!(
+        Rationale::new("used ghp_0123456789abcdefghij0123456789 to check"),
+        Err(InvalidRationale::Raw(RawContent::Secret))
+    );
+    assert_eq!(
+        Rationale::new("diff --git a/x b/x\n@@ -1 +1 @@"),
+        Err(InvalidRationale::Raw(RawContent::Diff))
+    );
+    assert!(Rationale::new("checked the ref by hand\nit was moved back").is_ok());
 }
 
 // ADR-0001 §2: deletion is a Tombstone, never the all-zero sentinel.
@@ -259,14 +272,14 @@ fn all_zero_oid_is_refused() {
 #[test]
 fn no_op_targets_are_refused_at_admission() {
     let local = IntentTarget::GitRef {
-        ref_name: RefName::new("refs/tomte/tasks/tm-01"),
+        ref_name: RefName::new("refs/tomte/tasks/tm-01").unwrap(),
         expected_old: at(OID1),
         expected_new: oid(OID1),
     };
     let remote = IntentTarget::RemotePush {
-        remote: Remote::new("origin"),
-        repo: Repo::new("owner/fixture"),
-        branch: BranchName::new("tomte/tm-01"),
+        remote: Remote::new("origin").unwrap(),
+        repo: Repo::new("owner/fixture").unwrap(),
+        branch: BranchName::new("tomte/tm-01").unwrap(),
         expected_remote_old: at(CANDIDATE),
         candidate: oid(CANDIDATE),
     };
@@ -295,10 +308,10 @@ fn lost_push_response_reconciles_from_remote_oid() {
 fn our_pr(marker: &str, head: u8) -> PrLookup {
     PrLookup::One {
         pr: PR,
-        repo: Repo::new("owner/fixture"),
-        head_branch: BranchName::new("tomte/tm-01"),
-        base_branch: BranchName::new("main"),
-        marker: OpId::new(marker),
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
+        marker: OpId::new(marker).unwrap(),
         head: oid(head),
     }
 }
@@ -429,10 +442,14 @@ fn one_unresolved_intent_per_ref_and_retries_supersede_settled_intents() {
     let first = intent("op-1", git_ref_target());
     assert_eq!(check_journal_admission(&[], &first), Ok(()));
     let journal = vec![first.clone()];
-    let second = Intent::new(OpId::new("op-2"), git_ref_target(), Some(OpId::new("op-1")));
+    let second = Intent::new(
+        OpId::new("op-2").unwrap(),
+        git_ref_target(),
+        Some(OpId::new("op-1").unwrap()),
+    );
     assert_eq!(
         check_journal_admission(&journal, &second),
-        Err(JournalRefusal::RefBusy(OpId::new("op-1")))
+        Err(JournalRefusal::RefBusy(OpId::new("op-1").unwrap()))
     );
     assert_eq!(
         check_journal_admission(&journal, &intent("op-3", push_target())),
@@ -847,7 +864,7 @@ proptest! {
             }
             let target = targets[usize::from(which)].clone();
             let supersedes = if supersede { journal.get(pick).map(|i| i.op_id().clone()) } else { None };
-            let candidate = Intent::new(OpId::new(format!("op-{n}")), target, supersedes);
+            let candidate = Intent::new(OpId::new(format!("op-{n}")).unwrap(), target, supersedes);
             if check_journal_admission(&journal, &candidate).is_ok() {
                 journal.push(candidate);
             }

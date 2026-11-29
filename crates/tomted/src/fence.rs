@@ -305,7 +305,7 @@ mod tests {
 
     fn authorized(id: &str) -> (Arc<FenceTable>, LaunchId, BrokerToken) {
         let table = FenceTable::at_startup();
-        let launch = LaunchId::new(id);
+        let launch = LaunchId::new(id).unwrap();
         let token = table.issue_token(&launch, GEN).unwrap();
         table.authorize(&launch, GEN).unwrap();
         (table, launch, token)
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn token_is_bound_to_its_launch_and_dies_with_the_fence() {
         let (table, a, a_token) = authorized("A");
-        let b = LaunchId::new("B");
+        let b = LaunchId::new("B").unwrap();
         let b_token = table.issue_token(&b, GEN).unwrap();
         let refused = |l: &LaunchId, t: &BrokerToken| table.check(l, t).unwrap_err();
         assert_eq!(
@@ -371,32 +371,40 @@ mod tests {
     fn fence_reports_running_and_ambiguous_calls_until_settled() {
         let (table, launch, token) = authorized("D");
         table
-            .cross(&launch, &token, OpId::new("done"))
+            .cross(&launch, &token, OpId::new("done").unwrap())
             .unwrap()
             .settled();
         drop(
             table
-                .cross(&launch, &token, OpId::new("timed-out"))
+                .cross(&launch, &token, OpId::new("timed-out").unwrap())
                 .unwrap(),
         );
-        let running = table.cross(&launch, &token, OpId::new("running")).unwrap();
+        let running = table
+            .cross(&launch, &token, OpId::new("running").unwrap())
+            .unwrap();
         assert_eq!(
             ops(table.fence(&launch, GEN)),
             [
-                (OpId::new("timed-out"), DispatchPhase::OutcomeUnknown),
-                (OpId::new("running"), DispatchPhase::Dispatching),
+                (
+                    OpId::new("timed-out").unwrap(),
+                    DispatchPhase::OutcomeUnknown
+                ),
+                (OpId::new("running").unwrap(), DispatchPhase::Dispatching),
             ]
         );
         drop(running);
         assert_eq!(
             ops(table.in_flight(&launch)),
             [
-                (OpId::new("timed-out"), DispatchPhase::OutcomeUnknown),
-                (OpId::new("running"), DispatchPhase::OutcomeUnknown),
+                (
+                    OpId::new("timed-out").unwrap(),
+                    DispatchPhase::OutcomeUnknown
+                ),
+                (OpId::new("running").unwrap(), DispatchPhase::OutcomeUnknown),
             ]
         );
-        assert!(table.settle(&launch, &OpId::new("timed-out")));
-        assert!(table.settle(&launch, &OpId::new("running")));
+        assert!(table.settle(&launch, &OpId::new("timed-out").unwrap()));
+        assert!(table.settle(&launch, &OpId::new("running").unwrap()));
         assert!(table.in_flight(&launch).is_empty());
     }
 
@@ -432,7 +440,7 @@ mod tests {
                     );
                     thread::spawn(move || {
                         start.wait();
-                        let op = OpId::new(format!("op-{round}-{i}"));
+                        let op = OpId::new(format!("op-{round}-{i}")).unwrap();
                         match table.cross(&launch, &token, op.clone()) {
                             // Hold the dispatch open for odd callers so some
                             // are still in flight when the fence lands.
@@ -455,7 +463,7 @@ mod tests {
                 .collect();
             start.wait();
             let unknown = table.fence(&launch, GEN);
-            let after = table.cross(&launch, &token, OpId::new("late"));
+            let after = table.cross(&launch, &token, OpId::new("late").unwrap());
             assert_eq!(after.unwrap_err(), GateRefusal::Fence(FenceRefusal::Fenced));
             let admitted: Vec<OpId> = handles
                 .into_iter()
