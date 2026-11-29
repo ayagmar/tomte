@@ -5,7 +5,7 @@
 //! caller's `GIT_DIR`-style variables removed, so the repository is exactly
 //! the one given.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -57,10 +57,14 @@ impl Git {
         }
     }
 
-    /// The absolute Git directory, which identifies the repository.
-    pub fn git_dir(&self) -> Result<String> {
-        let out = self.run(["rev-parse", "--absolute-git-dir"], None)?;
-        Ok(text(&out).trim().to_owned())
+    /// The absolute common Git directory, shared by every linked worktree,
+    /// which identifies the repository and its ref namespace.
+    pub fn common_dir(&self) -> Result<PathBuf> {
+        let out = self.run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            None,
+        )?;
+        Ok(PathBuf::from(text(&out).trim()))
     }
 
     fn command(&self) -> Command {
@@ -86,6 +90,21 @@ impl Git {
     }
 
     fn run<I, S>(&self, args: I, stdin: Option<&[u8]>) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_strict(args, stdin, false)
+    }
+
+    /// Runs Git; with `quiet_required`, any stderr output (such as
+    /// `for-each-ref` skipping a broken ref) is a failure too.
+    fn run_strict<I, S>(
+        &self,
+        args: I,
+        stdin: Option<&[u8]>,
+        quiet_required: bool,
+    ) -> Result<Vec<u8>>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -117,7 +136,7 @@ impl Git {
             pipe.write_all(input).map_err(|e| fail(e.to_string()))?;
         }
         let out = child.wait_with_output().map_err(|e| fail(e.to_string()))?;
-        if out.status.success() {
+        if out.status.success() && !(quiet_required && !out.stderr.is_empty()) {
             Ok(out.stdout)
         } else {
             Err(fail(format!(
@@ -128,41 +147,54 @@ impl Git {
         }
     }
 
-    /// Reads `name` exactly: absent, or the object it points at.
+    /// Reads `name` exactly: absent, or the object it points at. A symbolic
+    /// ref or a broken ref is an error, never absence.
     pub fn read_ref(&self, name: &RefName) -> Result<RefValue> {
-        let out = self.run(
-            [
-                "for-each-ref",
-                "--format=%(objectname) %(refname)",
-                name.as_str(),
-            ],
-            None,
-        )?;
-        for line in text(&out).lines() {
-            if let Some((oid, refname)) = line.split_once(' ')
-                && refname == name.as_str()
-            {
-                return parse_oid(oid).map(RefValue::At);
-            }
-        }
-        Ok(RefValue::Absent)
+        Ok(self
+            .query_refs(name.as_str())?
+            .into_iter()
+            .find(|(refname, _)| refname == name)
+            .map_or(RefValue::Absent, |(_, oid)| RefValue::At(oid)))
     }
 
     /// Lists the refs under `prefix` (such as `refs/tomte/tasks/`), sorted.
+    /// Fails closed on symbolic or broken refs, so a damaged ref is never
+    /// silently left out.
     pub fn list_refs(&self, prefix: &str) -> Result<Vec<(RefName, Oid)>> {
-        let out = self.run(
-            ["for-each-ref", "--format=%(objectname) %(refname)", prefix],
+        let mut refs = self.query_refs(prefix)?;
+        refs.sort();
+        Ok(refs)
+    }
+
+    fn query_refs(&self, pattern: &str) -> Result<Vec<(RefName, Oid)>> {
+        let out = self.run_strict(
+            [
+                "for-each-ref",
+                "--format=%(objectname)%00%(symref)%00%(refname)",
+                pattern,
+            ],
             None,
+            true,
         )?;
         let mut refs = Vec::new();
         for line in text(&out).lines() {
-            let (oid, refname) = line.split_once(' ').ok_or_else(|| Error::Git {
-                args: "for-each-ref".into(),
-                detail: format!("unexpected line {line:?}"),
-            })?;
+            let fail = |detail: String| Error::Git {
+                args: format!("for-each-ref {pattern}"),
+                detail,
+            };
+            let mut fields = line.split('\0');
+            let (Some(oid), Some(symref), Some(refname), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(fail(format!("unexpected line {line:?}")));
+            };
+            if !symref.is_empty() {
+                return Err(fail(format!(
+                    "{refname} is a symbolic ref to {symref}; Tomte refs must be direct"
+                )));
+            }
             refs.push((RefName::new(refname), parse_oid(oid)?));
         }
-        refs.sort();
         Ok(refs)
     }
 
@@ -231,11 +263,18 @@ impl Git {
         quiescence_lock: File,
     ) -> std::io::Result<Child> {
         let mut cmd = self.command();
-        cmd.args(["update-ref", "-m", message, name.as_str(), new.as_str()])
-            .arg(old_arg(expected_old, new))
-            .stdin(Stdio::from(quiescence_lock))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args([
+            "update-ref",
+            "--no-deref",
+            "-m",
+            message,
+            name.as_str(),
+            new.as_str(),
+        ])
+        .arg(old_arg(expected_old, new))
+        .stdin(Stdio::from(quiescence_lock))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
         cmd.spawn()
     }
 
@@ -246,6 +285,7 @@ impl Git {
         self.run(
             [
                 "update-ref",
+                "--no-deref",
                 "-m",
                 message,
                 name.as_str(),
@@ -265,38 +305,62 @@ impl Git {
                 "refusing to delete non-retention ref {name}"
             )));
         }
-        self.run(["update-ref", "-d", name.as_str(), expected.as_str()], None)
-            .map(drop)
-    }
-
-    /// Writes a bundle of `refs` (and every object they reach) to `path`.
-    pub fn bundle_create(&self, path: &Path, refs: &[RefName]) -> Result<()> {
-        let mut args = vec![
-            "bundle".to_owned(),
-            "create".into(),
-            "--quiet".into(),
-            path.to_string_lossy().into_owned(),
-        ];
-        args.extend(refs.iter().map(|r| r.as_str().to_owned()));
-        self.run(args, None).map(drop)
-    }
-
-    /// Checks a bundle and fetches its `refs/tomte/*` refs as they are.
-    pub fn bundle_fetch(&self, path: &Path) -> Result<()> {
-        let path = path.to_string_lossy().into_owned();
-        self.run(["bundle", "verify", "--quiet", &path], None)?;
         self.run(
             [
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                &path,
-                "refs/tomte/*:refs/tomte/*",
+                "update-ref",
+                "--no-deref",
+                "-d",
+                name.as_str(),
+                expected.as_str(),
             ],
             None,
         )
         .map(drop)
+    }
+
+    /// Writes a bundle of `refs` (and every object they reach) to `path`.
+    pub fn bundle_create(&self, path: &Path, refs: &[RefName]) -> Result<()> {
+        let mut args: Vec<OsString> = vec!["bundle".into(), "create".into(), "--quiet".into()];
+        args.push(path.into());
+        args.extend(refs.iter().map(|r| OsString::from(r.as_str())));
+        self.run(args, None).map(drop)
+    }
+
+    /// Verifies a bundle and lists the refs it carries, sorted.
+    pub fn bundle_heads(&self, path: &Path) -> Result<Vec<(RefName, Oid)>> {
+        let verify: [&OsStr; 4] = [
+            "bundle".as_ref(),
+            "verify".as_ref(),
+            "--quiet".as_ref(),
+            path.as_os_str(),
+        ];
+        self.run(verify, None)?;
+        let list: [&OsStr; 3] = ["bundle".as_ref(), "list-heads".as_ref(), path.as_os_str()];
+        let out = self.run(list, None)?;
+        let mut heads = Vec::new();
+        for line in text(&out).lines() {
+            let (oid, name) = line.split_once(' ').ok_or_else(|| Error::Git {
+                args: "bundle list-heads".into(),
+                detail: format!("unexpected line {line:?}"),
+            })?;
+            heads.push((RefName::new(name), parse_oid(oid)?));
+        }
+        heads.sort();
+        Ok(heads)
+    }
+
+    /// Fetches a bundle's `refs/tomte/*` refs as they are, all or none.
+    pub fn bundle_fetch(&self, path: &Path) -> Result<()> {
+        let args: [&OsStr; 7] = [
+            "fetch".as_ref(),
+            "--quiet".as_ref(),
+            "--atomic".as_ref(),
+            "--no-tags".as_ref(),
+            "--no-write-fetch-head".as_ref(),
+            path.as_os_str(),
+            "refs/tomte/*:refs/tomte/*".as_ref(),
+        ];
+        self.run(args, None).map(drop)
     }
 }
 

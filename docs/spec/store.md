@@ -14,6 +14,12 @@ tomted process holds the writer lock". Taking the lock is a daemon start: the
 engine reconciles every unresolved intent before running the command. The
 long-running daemon and control socket arrive with S1-08/S1-10.
 
+A repository belongs to one state home. The engine also locks
+`<git-common-dir>/tomte.lock` and records its home in
+`<git-common-dir>/tomte-owner`; another home is refused before recovery or
+any sweep, so two journals never cover the same refs. Linked worktrees share
+the common directory. `tomte restore` takes the repository over.
+
 ## State home
 
 | Path | Content |
@@ -23,7 +29,9 @@ long-running daemon and control socket arrive with S1-08/S1-10.
 | `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
 
 The home is created with mode `0700`. The database records the repository's
-absolute Git directory and refuses to open against another repository.
+common Git directory and refuses to open against another repository.
+`restore-in-progress` exists only while a restore installs refs and the
+database.
 
 ## SQLite
 
@@ -67,7 +75,9 @@ task id that does not match the ref, or an operation that does not fit.
 
 Git runs with `core.hooksPath=/dev/null`, `core.fsync=all`, `gc.auto=0`,
 `maintenance.auto=false`, system and global config ignored, and `GIT_DIR`-style
-variables removed.
+variables removed. Every `update-ref` uses `--no-deref`. Ref reads fail,
+rather than report absence, on a symbolic ref under `refs/tomte/` or on any
+warning from `for-each-ref` (such as a broken ref it skipped).
 
 ## Mutation protocol
 
@@ -77,11 +87,14 @@ variables removed.
 3. Create and `flock` `ops/<op_id>.lock`, then spawn
    `git update-ref <ref> <new> <old>` (`<old>` is the zero id when the ref
    must be absent) with that open file as its stdin.
-4. Transaction 2: exit 0 settles `ObservedApplied(LocalCasExitedOk)`. Any
-   other exit, or a failed spawn, reads the ref and journals
-   `ObservationTaken` then `ObservationCommitted`. After 30 s the dispatch is
-   `TimedOut`: the child is killed and reaped, then the ref is observed.
-   Settling applied also upserts the task projection and its alias.
+4. Transaction 2: exit 0 settles `ObservedApplied(LocalCasExitedOk)`. On
+   any other exit or a failed spawn, the engine drops its copy of the lock
+   and observes the ref only once it can take the lock itself (`ObservationTaken`
+   then `ObservationCommitted`); if something still holds it, it journals
+   `AmbiguousError` and leaves the intent to recovery. After 30 s the
+   dispatch is `TimedOut`: the child is killed and reaped, then the same
+   lock check applies. Settling applied also upserts the task projection and
+   its alias.
 5. A settled intent drops its staging pin and lock file.
 
 ## Quiescence
@@ -117,13 +130,16 @@ intent, are then removed.
 
 `tomte tasks reindex` folds every `refs/tomte/tasks/*` ref first and then
 replaces all `task_specs` rows in one transaction, so a ref that fails to fold
-leaves the old projection in place. Intents, events, divergences and aliases
+leaves the old projection in place. It is refused while recovery found a
+surviving CAS child, and when the task refs changed during the fold. Intents, events, divergences and aliases
 are not touched; a task without an alias gets the next one.
 
 ## Backup and restore
 
-`tomte backup <dir>` (the directory must not exist) writes, under the writer
-lock:
+`tomte backup <dir>` (the directory must not exist; relative paths are
+resolved against the working directory) is refused while recovery found a
+surviving CAS child, or while a task projection does not match its ref. It
+writes, under the writer locks:
 
 | File | Content |
 |---|---|
@@ -131,14 +147,26 @@ lock:
 | `refs.bundle` | `git bundle` of every `refs/tomte/*` ref (tasks and staging pins); omitted when there are none |
 | `backup.json` | `{"format":1,"tomte_version":…,"database":…,"bundle":…,"refs":[{"name","oid"}]}` |
 
+Backup fails if the bundle's heads, or the refs after bundling, differ from
+the manifest.
+
 `tomte restore <dir>` requires a state home without a database and a
-repository without `refs/tomte/*`. It verifies and fetches the bundle, checks
-the fetched refs against the manifest, copies the database, rebinds it to the
-new repository, opens the engine (which reconciles) and fails unless every
-task projection matches its ref.
+repository without `refs/tomte/*`. Before writing anything it checks the
+bundle's heads against the manifest and opens a staged copy of the database
+(`tomte.db.restoring`), which rejects a newer schema. It then writes
+`restore-in-progress`, fetches the bundle atomically, checks the refs again,
+renames the database into place and removes the marker. While the marker
+exists a normal open is refused; rerunning the restore resumes when the
+repository holds exactly the backed-up refs. Finally it rebinds the database
+and the repository ownership, opens the engine (which reconciles) and fails
+unless every task projection matches its ref.
 
 ## Not in S1-05
 
+- A SIGKILL inside Git's own ref transaction can leave
+  `<ref>.lock` behind. Recovery still settles correctly from the ref, but
+  later CAS attempts on that ref fail until the owner removes the stale lock.
+  Tomte does not detect or remove Git lock files yet.
 - Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
 - Only `GitRef` intents are dispatched and reconciled; push and PR intents
   arrive with S1-09.

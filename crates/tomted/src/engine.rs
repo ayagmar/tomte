@@ -45,6 +45,10 @@ pub const DB_FILE: &str = "tomte.db";
 const LOCK_FILE: &str = "tomted.lock";
 const OPS_DIR: &str = "ops";
 const META_REPO: &str = "repo_git_dir";
+/// Present while a restore is installing refs and the database.
+pub(crate) const RESTORE_MARKER: &str = "restore-in-progress";
+const REPO_LOCK_FILE: &str = "tomte.lock";
+const REPO_OWNER_FILE: &str = "tomte-owner";
 
 /// Engine settings.
 #[derive(Debug, Clone)]
@@ -129,22 +133,41 @@ pub struct Engine {
     pub(crate) git: Git,
     pub(crate) locks: OpLocks,
     recovery: Vec<RecoveryNote>,
-    // Held for the engine's lifetime: the single-writer lock.
+    // Held for the engine's lifetime: the single-writer locks on the state
+    // home and on the repository.
     _writer: File,
+    _repo_lock: File,
+}
+
+/// The single-writer locks an engine needs before it touches the store or
+/// the refs.
+pub(crate) struct Locks {
+    pub(crate) writer: File,
+    pub(crate) repo: File,
+    pub(crate) git: Git,
 }
 
 impl Engine {
     /// Takes the writer lock, opens the store and reconciles every
     /// unresolved intent.
     pub fn open(config: Config) -> Result<Self> {
-        let writer = take_writer_lock(&config.home)?;
-        Self::open_locked(config, writer, false)
+        let locks = take_locks(&config)?;
+        let marker = config.home.join(RESTORE_MARKER);
+        if marker.exists() {
+            return Err(Error::Backup(format!(
+                "an interrupted restore left {}; rerun `tomte restore`",
+                marker.display()
+            )));
+        }
+        Self::open_locked(config, locks, false)
     }
 
-    pub(crate) fn open_locked(config: Config, writer: File, rebind: bool) -> Result<Self> {
-        let git = Git::open(&config.repo)?;
+    pub(crate) fn open_locked(config: Config, locks: Locks, rebind: bool) -> Result<Self> {
+        let Locks { writer, repo, git } = locks;
+        let common = git.common_dir()?;
+        claim_repo(&common, &config.home, rebind)?;
         let mut store = Store::open(&config.home.join(DB_FILE))?;
-        let git_dir = git.git_dir()?;
+        let git_dir = common.to_string_lossy().into_owned();
         match store.meta(META_REPO)? {
             Some(bound) if bound != git_dir && !rebind => {
                 return Err(Error::RepoMismatch {
@@ -162,6 +185,7 @@ impl Engine {
             locks,
             recovery: Vec::new(),
             _writer: writer,
+            _repo_lock: repo,
         };
         engine.recover()?;
         Ok(engine)
@@ -170,6 +194,18 @@ impl Engine {
     /// What startup recovery did.
     pub fn recovery(&self) -> &[RecoveryNote] {
         &self.recovery
+    }
+
+    /// Refuses whole-store operations while a mutation child from before the
+    /// restart may still move a ref.
+    pub(crate) fn require_quiescent(&self, what: &str) -> Result<()> {
+        match self.recovery.iter().find(|n| n.awaiting_local_child) {
+            Some(note) => Err(Error::Invalid(format!(
+                "cannot {what} while the git child of {} is still running; retry when `tomte why {}` no longer waits for it",
+                note.op, note.op
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Creates a task: one journaled CAS from absent to its `create` commit.
@@ -272,12 +308,17 @@ impl Engine {
     /// intents and aliases. Fails without writing anything if any ref does
     /// not fold.
     pub fn reindex(&mut self) -> Result<store::ReindexCounts> {
-        let specs = self
-            .git
-            .list_refs(TASK_PREFIX)?
+        self.require_quiescent("reindex")?;
+        let refs = self.git.list_refs(TASK_PREFIX)?;
+        let specs = refs
             .iter()
             .map(|(name, oid)| task::fold(&self.git, name, oid))
             .collect::<Result<Vec<_>>>()?;
+        if self.git.list_refs(TASK_PREFIX)? != refs {
+            return Err(Error::Invalid(
+                "task refs changed during reindex; nothing was written, retry".into(),
+            ));
+        }
         self.store.reindex(&specs)
     }
 
@@ -373,27 +414,45 @@ impl Engine {
             // Nothing started, so nothing can still apply the CAS.
             Err(_) => ChildExit::NotStarted,
         };
+        // The child has exited or is being stopped: from here on only the
+        // lock tells whether anything still holds the CAS (a descendant could).
+        drop(lock);
         let intent = match exit {
             ChildExit::Exited(status) if status.success() => self.record(
                 &op,
                 &IntentEvent::AuthoritativeSuccess(SuccessEvidence::LocalCasExitedOk),
             )?,
-            ChildExit::Exited(_) | ChildExit::NotStarted => self.observe_and_commit(&op)?,
+            ChildExit::Exited(_) | ChildExit::NotStarted => {
+                self.observe_if_quiescent(&op, Some(&IntentEvent::AmbiguousError))?
+            }
             ChildExit::TimedOut(mut child) => {
-                let timed_out = self.record(&op, &IntentEvent::TimedOut)?;
-                // Stop the child so its quiescence is known, then observe.
-                // If it cannot be reaped, recovery waits on its lock instead.
+                self.record(&op, &IntentEvent::TimedOut)?;
                 let _ = child.kill();
-                if child.wait().is_ok() {
-                    self.observe_and_commit(&op)?
-                } else {
-                    timed_out
-                }
+                let _ = child.wait();
+                self.observe_if_quiescent(&op, None)?
             }
         };
-        drop(lock);
         self.cleanup_if_settled(&intent)?;
         Ok(intent)
+    }
+
+    /// Observes the ref once no process holds the op's lock; otherwise
+    /// records `unconfirmed` (if any) and leaves the outcome to recovery.
+    fn observe_if_quiescent(
+        &mut self,
+        op: &OpId,
+        unconfirmed: Option<&IntentEvent>,
+    ) -> Result<Intent> {
+        match self.locks.probe(op, self.config.quiescence_wait)? {
+            Quiescence::Confirmed => self.observe_and_commit(op),
+            Quiescence::NotConfirmed => match unconfirmed {
+                Some(event) => self.record(op, event),
+                None => self
+                    .store
+                    .intent(op)?
+                    .ok_or_else(|| Error::NotFound(op.to_string())),
+            },
+        }
     }
 
     /// Takes and commits one ref observation with the child confirmed
@@ -522,11 +581,49 @@ impl Drop for Engine {
     }
 }
 
+/// Takes the state home's and the repository's single-writer locks.
+pub(crate) fn take_locks(config: &Config) -> Result<Locks> {
+    let writer = take_writer_lock(&config.home)?;
+    let git = Git::open(&config.repo)?;
+    let common = git.common_dir()?;
+    let repo = try_lock_file(&common.join(REPO_LOCK_FILE), &common)?;
+    Ok(Locks { writer, repo, git })
+}
+
+/// Binds the repository to one state home, recorded in its common Git
+/// directory, so two homes never journal the same refs. `rebind` (restore)
+/// takes the repository over.
+fn claim_repo(common: &Path, home: &Path, rebind: bool) -> Result<()> {
+    let home = fs::canonicalize(home).map_err(io_at(home))?;
+    let marker = common.join(REPO_OWNER_FILE);
+    match fs::read(&marker) {
+        Ok(owner) if !rebind && owner != home.as_os_str().as_encoded_bytes() => {
+            return Err(Error::RepoOwned {
+                owner: String::from_utf8_lossy(&owner).into_owned(),
+                marker,
+            });
+        }
+        Ok(_) if !rebind => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_at(&marker)(e)),
+    }
+    let tmp = common.join(format!("{REPO_OWNER_FILE}.tmp"));
+    fs::write(&tmp, home.as_os_str().as_encoded_bytes())
+        .and_then(|()| File::open(&tmp)?.sync_all())
+        .and_then(|()| fs::rename(&tmp, &marker))
+        .map_err(io_at(&marker))
+}
+
 /// Creates the home (mode 0700) and takes its single-writer lock.
 pub(crate) fn take_writer_lock(home: &Path) -> Result<File> {
     fs::create_dir_all(home).map_err(io_at(home))?;
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).map_err(io_at(home))?;
-    let path = home.join(LOCK_FILE);
+    try_lock_file(&home.join(LOCK_FILE), home)
+}
+
+fn try_lock_file(path: &Path, owner: &Path) -> Result<File> {
+    let path = path.to_path_buf();
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -536,7 +633,7 @@ pub(crate) fn take_writer_lock(home: &Path) -> Result<File> {
         .map_err(io_at(&path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(Error::WriterBusy(home.to_path_buf())),
+        Err(TryLockError::WouldBlock) => Err(Error::WriterBusy(owner.to_path_buf())),
         Err(TryLockError::Error(e)) => Err(io_at(&path)(e)),
     }
 }

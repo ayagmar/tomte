@@ -106,6 +106,10 @@ impl Fixture {
     }
 
     fn tomte(&self) -> Command {
+        self.tomte_with_home(&self.home)
+    }
+
+    fn tomte_with_home(&self, home: &std::path::Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tomte"));
         cmd.env_clear()
             .env("PATH", self.path_env())
@@ -113,7 +117,7 @@ impl Fixture {
             .env("TOMTE_TEST_REAL_GIT", &self.real_git)
             .env("TOMTE_TEST_GIT_CTL", &self.ctl)
             .arg("--home")
-            .arg(&self.home)
+            .arg(home)
             .arg("--repo")
             .arg(&self.repo);
         cmd
@@ -235,19 +239,29 @@ impl Fixture {
 
     /// Starts `tomte task add` and waits until the wrapper paused its CAS.
     fn add_until_paused(&self, mode: &str, title: &str) -> (Child, Paused) {
-        self.set_mode(mode);
-        let child = self
-            .tomte()
-            .args([
+        self.until_paused(
+            mode,
+            &[
                 "task",
                 "add",
                 "--title",
                 title,
                 "--accept",
                 "survives the crash",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            ],
+        )
+    }
+
+    /// Starts `tomte <args>` and waits until the wrapper paused its CAS.
+    fn until_paused(&self, mode: &str, args: &[&str]) -> (Child, Paused) {
+        let _ = fs::remove_file(self.ctl.join("pid"));
+        let _ = fs::remove_file(self.ctl.join("go"));
+        self.set_mode(mode);
+        let child = self
+            .tomte()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let pid_file = self.ctl.join("pid");
@@ -427,6 +441,17 @@ fn scenario_2_crash_before_cas_with_surviving_child_waits_for_quiescence() {
     // Single writer: a second engine cannot start while the first runs.
     let stderr = f.fails(&["why", &paused.task_id]);
     assert!(stderr.contains("writer lock"), "{stderr}");
+    // Nor can a second state home take over the same repository.
+    let out = f
+        .tomte_with_home(&f.root.join("other-state"))
+        .args(["task", "show", "#1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("writer lock"),
+        "{out:?}"
+    );
 
     sigkill(&mut tomte);
     assert!(alive(&paused.pid), "the CAS child must outlive tomted");
@@ -447,6 +472,25 @@ fn scenario_2_crash_before_cas_with_surviving_child_waits_for_quiescence() {
     );
     let op = f.intents()[0].0.clone();
     assert_eq!(f.event_kinds(&op), ["dispatch", "daemon_restarted"]);
+    // Whole-store operations wait for the child too.
+    for args in [
+        vec!["tasks", "reindex"],
+        vec!["backup", f.root.join("early-backup").to_str().unwrap()],
+    ] {
+        let out = f
+            .tomte()
+            .arg("--quiescence-wait-ms")
+            .arg("100")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("still running"),
+            "{out:?}"
+        );
+    }
+    assert!(!f.root.join("early-backup").exists());
     assert_eq!(f.read_ref(&ref_name), None);
 
     // Recovery waits; the child then applies the CAS and exits.
@@ -552,6 +596,20 @@ fn scenario_4_unexpected_ref_edit_is_recorded_and_never_overwritten() {
     assert!(stderr.contains("unresolved intent"), "{stderr}");
     assert_eq!(f.read_ref(&ref_name), Some(oid_ext));
     f.ok(&["task", "add", "--title", "Unrelated task"]);
+
+    // A second state home cannot journal this repository's refs, nor sweep
+    // the parked intent's retention pin.
+    let out = f
+        .tomte_with_home(&f.root.join("other-state"))
+        .args(["tasks", "reindex"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("owned by state home"),
+        "{out:?}"
+    );
+    assert!(f.read_ref(&format!("refs/tomte/staging/{op}")).is_some());
 }
 
 /// Scenario 12a. Catches a reindex that loses specs, or that rewrites the
@@ -597,6 +655,11 @@ fn scenario_12a_reindex_rebuilds_specs_and_keeps_intents_and_aliases() {
 fn reindex_fails_loudly_on_unknown_schema_and_keeps_the_projection() {
     let f = Fixture::new();
     let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let b = first_word(&f.ok(&["task", "add", "--title", "B"]));
+    // A partial rebuild would restore B before failing on the bad ref.
+    f.db()
+        .execute("DELETE FROM task_specs WHERE task_id = ?1", [&b])
+        .unwrap();
     let blob = f.git(
         &["hash-object", "-w", "--stdin"],
         Some(r#"{"schema":99,"op":{"kind":"create"}}"#),
@@ -618,6 +681,129 @@ fn reindex_fails_loudly_on_unknown_schema_and_keeps_the_projection() {
         "{stderr}"
     );
     assert_eq!(f.show_json(&a)["title"], "A");
+    f.fails(&["task", "show", &b]);
+}
+
+/// Catches a recovery or a CAS that follows a symbolic task ref onto the
+/// branch it names.
+#[test]
+fn symbolic_task_refs_are_refused_and_their_target_is_untouched() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let head = f.read_ref(&task_ref(&a)).unwrap();
+    f.git(&["update-ref", "refs/heads/victim", &head], None);
+    f.git(
+        &[
+            "symbolic-ref",
+            "refs/tomte/tasks/tm-0000000000000000",
+            "refs/heads/victim",
+        ],
+        None,
+    );
+
+    let stderr = f.fails(&["tasks", "reindex"]);
+    assert!(stderr.contains("symbolic ref"), "{stderr}");
+    let stderr = f.fails(&["task", "rm", "tm-0000000000000000", "--reason", "x"]);
+    assert!(stderr.contains("symbolic ref"), "{stderr}");
+    assert_eq!(f.read_ref("refs/heads/victim"), Some(head));
+}
+
+/// Scenario 1 and 4 at the CAS itself. Catches an unconditional ref write
+/// replacing the compare-and-swap: the owner moves the ref after the intent
+/// is journaled and before the CAS runs, for a create (expected absent) and
+/// a tombstone (expected at the old head).
+#[test]
+fn cas_refuses_an_owner_edit_made_after_journaling() {
+    let f = Fixture::new();
+    let tree = f.git(&["mktree"], Some(""));
+    let oid_ext = f.git(&["commit-tree", &tree, "-m", "owner edit"], None);
+
+    let (tomte, paused) = f.add_until_paused("before-cas", "Raced create");
+    f.git(&["update-ref", &task_ref(&paused.task_id), &oid_ext], None);
+    f.release_child();
+    let out = tomte.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("outcome of"),
+        "{out:?}"
+    );
+    assert_eq!(
+        f.read_ref(&task_ref(&paused.task_id)),
+        Some(oid_ext.clone())
+    );
+    let why = f.ok(&["why", &paused.task_id]);
+    assert!(why.contains("divergence recorded"), "{why}");
+    f.clear_mode();
+
+    let b = first_word(&f.ok(&["task", "add", "--title", "B"]));
+    let (tomte, paused) = f.until_paused("before-cas", &["task", "rm", &b, "--reason", "raced"]);
+    assert_eq!(paused.task_id, b);
+    f.git(&["update-ref", &task_ref(&b), &oid_ext], None);
+    f.release_child();
+    let out = tomte.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(f.read_ref(&task_ref(&b)), Some(oid_ext));
+    f.clear_mode();
+    let why = f.ok(&["why", &b]);
+    assert!(why.contains("is OutcomeUnknown"), "{why}");
+}
+
+/// Catches backup or restore paths resolved against the repository instead
+/// of the working directory.
+#[test]
+fn backup_and_restore_resolve_relative_paths_against_the_cwd() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let cwd = f.root.join("elsewhere");
+    fs::create_dir_all(&cwd).unwrap();
+    let out = f
+        .tomte()
+        .current_dir(&cwd)
+        .args(["backup", "snap"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(cwd.join("snap/refs.bundle").is_file());
+    assert!(cwd.join("snap/tomte.db").is_file());
+
+    let g = f.sibling();
+    let out = g
+        .tomte()
+        .current_dir(&cwd)
+        .args(["restore", "snap"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(g.show_json(&a)["title"], "A");
+}
+
+/// Catches a restore killed after fetching the refs leaving a repository
+/// that can neither be opened safely nor restored again.
+#[test]
+fn interrupted_restore_blocks_open_and_resumes() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let dest = f.root.join("backup");
+    f.ok(&["backup", dest.to_str().unwrap()]);
+
+    // The state a restore killed between fetch and database install leaves.
+    let g = f.sibling();
+    fs::create_dir_all(&g.home).unwrap();
+    fs::write(g.home.join("restore-in-progress"), "").unwrap();
+    g.git(
+        &[
+            "fetch",
+            "--quiet",
+            dest.join("refs.bundle").to_str().unwrap(),
+            "refs/tomte/*:refs/tomte/*",
+        ],
+        None,
+    );
+
+    let stderr = g.fails(&["task", "show", &a]);
+    assert!(stderr.contains("interrupted restore"), "{stderr}");
+    g.ok(&["restore", dest.to_str().unwrap()]);
+    assert_eq!(g.show_json(&a), f.show_json(&a));
 }
 
 /// Scenario 12b. Catches a backup whose database and refs disagree, or a

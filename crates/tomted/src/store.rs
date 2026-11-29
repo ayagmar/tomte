@@ -163,7 +163,7 @@ impl Store {
     pub fn unresolved(&self) -> Result<Vec<Intent>> {
         let ops = op_ids(
             &self.conn,
-            "SELECT op_id FROM intents WHERE terminal = 0 ORDER BY created_at, rowid",
+            "SELECT op_id FROM intents WHERE terminal = 0 ORDER BY rowid",
             [],
         )?;
         replay_all(&self.conn, ops)
@@ -174,7 +174,7 @@ impl Store {
         let ops = op_ids(
             &self.conn,
             "SELECT op_id FROM intents WHERE serial_key = ?1
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1",
             [serial_key_text(key)],
         )?;
         Ok(replay_all(&self.conn, ops)?.into_iter().next())
@@ -462,11 +462,16 @@ fn configure(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
-    let synchronous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
-    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
-    if synchronous != 2 || foreign_keys != 1 {
+    let read = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    let applied = [
+        ("synchronous", read("synchronous")?, 2),
+        ("foreign_keys", read("foreign_keys")?, 1),
+        ("wal_autocheckpoint", read("wal_autocheckpoint")?, 1000),
+        ("busy_timeout", read("busy_timeout")?, 5000),
+    ];
+    if let Some((name, got, want)) = applied.iter().find(|(_, got, want)| got != want) {
         return Err(Error::Invalid(format!(
-            "state database settings did not apply (synchronous = {synchronous}, foreign_keys = {foreign_keys})"
+            "state database setting {name} is {got}, expected {want}"
         )));
     }
     Ok(())

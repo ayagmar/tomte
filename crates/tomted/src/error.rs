@@ -51,6 +51,14 @@ pub enum Error {
         /// The repository given now.
         given: String,
     },
+    /// The repository is owned by another state home.
+    #[error("repository is owned by state home {owner}; use that home, or remove {} if that home is gone", marker.display())]
+    RepoOwned {
+        /// The owning home.
+        owner: String,
+        /// The ownership record.
+        marker: PathBuf,
+    },
     /// A journaled intent no longer replays through the core machine.
     #[error("journal of {op} is corrupt: {detail}")]
     CorruptJournal {

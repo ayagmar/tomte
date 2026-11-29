@@ -239,11 +239,18 @@ fn report_mutation(engine: &Engine, mutation: &Mutation) -> ExitCode {
         println!("{}{alias}", mutation.task_id);
         ExitCode::SUCCESS
     } else {
-        eprintln!(
-            "tomte: {} was not applied: intent {op} is {}; see `tomte why {op}`",
-            mutation.task_id,
-            mutation.intent.why().state
-        );
+        let state = mutation.intent.why().state;
+        if mutation.intent.state().is_terminal() {
+            eprintln!(
+                "tomte: {} was not applied: intent {op} is {state}; see `tomte why {op}`",
+                mutation.task_id
+            );
+        } else {
+            eprintln!(
+                "tomte: outcome of {} is unknown: intent {op} is {state}; do not retry, see `tomte why {op}`",
+                mutation.task_id
+            );
+        }
         ExitCode::FAILURE
     }
 }
