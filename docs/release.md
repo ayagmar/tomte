@@ -38,19 +38,21 @@ GitHub OIDC Trusted Publishing with no long-lived registry tokens.
 Both crates.io and npm require a package to exist on the registry once before a
 Trusted Publisher can be bound to it:
 
-1. Publish the initial `0.0.1` version manually once (for crates.io:
+1. Create the GitHub `release` environment (Settings -> Environments -> `release`)
+   with custom deployment policies allowing only tags matching `v*` (no branches).
+2. Publish the initial `0.0.1` version manually once (for crates.io:
    `tomte-core`, `tomted`, `tomte`; for npm: `tomte`).
-2. Configure Trusted Publishing on both registries pointing to owner `ayagmar`,
+3. Configure Trusted Publishing on both registries pointing to owner `ayagmar`,
    repository `tomte`, workflow `release.yml`, environment `release`:
    - crates.io: crate Settings -> Trusted Publishing -> GitHub (for each of
      `tomte-core`, `tomted`, `tomte`).
    - npmjs.com: package Settings -> Trusted Publisher -> GitHub Actions (for
      `tomte`). Note that npm requires a first OIDC publish within 2 days of
      configuring a trusted publisher, or the link must be re-saved.
-3. Revoke any temporary bootstrap token and any pre-existing
+4. Revoke any temporary bootstrap token and any pre-existing
    `CARGO_REGISTRY_TOKEN` or `NPM_TOKEN` at crates.io and npmjs.com, and delete
    those secrets from the GitHub repository if present.
-4. Use the next version (e.g. `0.0.2`) for the first automated tag-triggered
+5. Use the next version (e.g. `0.0.2`) for the first automated tag-triggered
    OIDC release so the workflow does not attempt to overwrite the bootstrapped
    `0.0.1` version.
 
