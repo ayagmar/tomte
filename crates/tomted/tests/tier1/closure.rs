@@ -4,7 +4,9 @@
 //! commits and submits through the broker socket, the trusted push and the
 //! mock GitHub PR, sanitized excerpts and sealed capsules, `status`, `why`
 //! and human-merge observation, once with an in-process daemon and once
-//! through `tomte serve` and its scheduled observer.
+//! through `tomte serve` and its scheduled observer. In between, a session
+//! cut off after its PR (no Change, no capsules) is finished by the next
+//! daemon start.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -21,8 +23,13 @@ use crate::common::*;
 /// A token the mock prints: GitHub-shaped, so redaction must catch it.
 const LEAKED: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-/// The mock agent: prints its context and a secret, commits one file and
-/// submits HEAD with the helper's broker client, as the prompt asks.
+/// Bytes of filler the mock prints after submitting: more than the 64 KiB
+/// excerpt cap of one Launch.
+const FILLER: usize = 70 * 1024;
+
+/// The mock agent: prints its context and a secret, checks its API key is
+/// readable, commits one file and submits HEAD with the helper's broker
+/// client, as the prompt asks; then floods its terminal past the cap.
 fn mock_claude(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
     fs::write(
@@ -32,12 +39,14 @@ fn mock_claude(dir: &Path) -> PathBuf {
              printf '\\033[1mmock claude\\033[0m in %s for %s\\n' \"$(pwd)\" \"$TOMTE_TASK_ID\"\n\
              test -n \"$TOMTE_BROKER_TOKEN\" && echo token-in-env\n\
              head -n 1 /run/tomte/prompt.md\n\
+             test -s /run/tomte/anthropic-api-key && echo key-readable\n\
              echo \"debug: GITHUB_TOKEN={LEAKED}\"\n\
              echo \"$TOMTE_LAUNCH_ID\" > feature.txt\n\
              git add feature.txt\n\
              git -c user.name=agent -c user.email=agent@invalid commit -q -m 'add feature'\n\
              /run/tomte-helper/tomted submit HEAD || exit 7\n\
-             echo mock done\n"
+             echo mock done\n\
+             yes 'filler line' | head -c {FILLER}\n"
         ),
     )
     .unwrap();
@@ -51,6 +60,7 @@ struct Closure {
     repo: PathBuf,
     remote: PathBuf,
     claude: PathBuf,
+    key: PathBuf,
     github: MockGitHub,
 }
 
@@ -61,7 +71,10 @@ impl Closure {
         let repo = fixture_repo(tmp.path());
         let remote = bare_remote(tmp.path(), &repo);
         let github = MockGitHub::start(&remote);
+        let key = tmp.path().join("anthropic-key");
+        fs::write(&key, "sk-ant-mock-key\n").unwrap();
         Self {
+            key,
             home: tmp.path().join("state"),
             claude: mock_claude(tmp.path()),
             repo,
@@ -99,6 +112,8 @@ impl Closure {
             "--accept-disclosure",
             "--claude-bin",
             self.claude.to_str().unwrap(),
+            "--api-key-file",
+            self.key.to_str().unwrap(),
             "--remote",
             self.remote.to_str().unwrap(),
             "--forge-repo",
@@ -148,6 +163,42 @@ impl Closure {
     fn db(&self) -> Connection {
         Connection::open(self.home.join("tomte.db")).unwrap()
     }
+
+    fn serve(&self) -> Serving {
+        let serving = Serving(
+            self.cmd(&["serve"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let socket = self.home.join("control/owner.sock");
+        wait_for("tomte serve", Duration::from_secs(30), || {
+            std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        });
+        serving
+    }
+}
+
+fn count(db: &Connection, sql: &str, arg: &str) -> i64 {
+    db.query_row(sql, [arg], |r| r.get(0)).unwrap()
+}
+
+/// The capsules sealed for `launch` and for its submission's intents.
+fn capsules(c: &Closure, launch: &str, sub: &Value) -> [i64; 3] {
+    let db = c.db();
+    let sealed = |subject: String| {
+        count(
+            &db,
+            "SELECT count(*) FROM replay_capsules WHERE subject = ?1",
+            &subject,
+        )
+    };
+    [
+        sealed(format!("launch:{launch}")),
+        sealed(format!("intent:{}", sub["push"]["op"].as_str().unwrap())),
+        sealed(format!("intent:{}", sub["pr"]["op"].as_str().unwrap())),
+    ]
 }
 
 /// Checks what one finished `try` left: a Completed Launch, the exact
@@ -190,22 +241,49 @@ fn assert_tried(c: &Closure, task: &str, pr: u64) -> String {
         !text.contains('\u{1b}'),
         "terminal escapes recorded: {text:?}"
     );
+    assert!(text.contains("key-readable"), "{text}");
     assert!(text.contains("mock done"), "{text}");
+    // The filler hit the per-Launch cap: the excerpts stop at 64 KiB and a
+    // gap marker records the rest.
+    assert!(text.len() <= 64 * 1024, "{} excerpt bytes", text.len());
+    let gaps: Vec<String> = db
+        .prepare("SELECT class || ':' || reason || ':' || dropped_bytes || '@' || after_seq FROM recording_gaps WHERE launch_id = ?1")
+        .unwrap()
+        .query_map([&launch], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        text.len() > 60 * 1024,
+        "{} excerpt bytes, gaps {gaps:?}",
+        text.len()
+    );
+    let capped = count(
+        &db,
+        "SELECT count(*) FROM recording_gaps
+         WHERE launch_id = ?1 AND class = 'excerpt' AND reason = 'launch_cap'",
+        &launch,
+    );
+    assert_eq!(capped, 1);
     // Raw recording is off: only its gap marker.
     let raw: i64 = db
         .query_row("SELECT count(*) FROM raw_records", [], |r| r.get(0))
         .unwrap();
     assert_eq!(raw, 0);
-    let capsules: i64 = db
-        .query_row(
-            "SELECT count(*) FROM replay_capsules WHERE subject = ?1",
-            [format!("launch:{launch}")],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(capsules, 1);
-    // The API key file never existed here, and the prompt is not in the
-    // journaled manifest.
+    let raw_off = count(
+        &db,
+        "SELECT count(*) FROM recording_gaps
+         WHERE launch_id = ?1 AND class = 'raw' AND reason = 'raw_disabled'",
+        &launch,
+    );
+    assert_eq!(raw_off, 1);
+    assert_eq!(capsules(c, &launch, sub), [1, 1, 1]);
+    // The API key did not outlive the Launch.
+    let key = c
+        .home
+        .join(format!("launches/{launch}/sock/anthropic-api-key"));
+    assert!(!key.exists(), "{} left behind", key.display());
+    // Neither the prompt nor the key is in the journaled manifest.
     let manifest: String = db
         .query_row(
             "SELECT manifest FROM launches WHERE launch_id = ?1",
@@ -214,6 +292,7 @@ fn assert_tried(c: &Closure, task: &str, pr: u64) -> String {
         )
         .unwrap();
     assert!(!manifest.contains("feature.txt exists"), "{manifest}");
+    assert!(!manifest.contains("sk-ant-mock-key"), "{manifest}");
     launch
 }
 
@@ -273,6 +352,49 @@ fn s1_closure_init_try_status_why_and_human_merge() {
         status.contains("change: OpenPrepared (PR #1 in acme/widgets)"),
         "{status}"
     );
+    // The task has an open PR: a second Attempt is refused.
+    let again = c.run(&["try", &first]);
+    assert!(!again.status.success(), "{again:?}");
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("already has attempt"),
+        "{again:?}"
+    );
+
+    // A session cut off after its PR was created: no Change and no capsules
+    // were recorded, and a key file was left behind. The next daemon start
+    // finishes all three.
+    let sub = c.attempt(&first)["submissions"][0].clone();
+    let key = c
+        .home
+        .join(format!("launches/{launch}/sock/anthropic-api-key"));
+    {
+        let db = c.db();
+        let push = sub["push"]["op"].as_str().unwrap();
+        db.execute("DELETE FROM change_events WHERE push_op = ?1", [push])
+            .unwrap();
+        db.execute("DELETE FROM changes WHERE push_op = ?1", [push])
+            .unwrap();
+        db.execute("DELETE FROM replay_capsules", []).unwrap();
+        fs::write(&key, "sk-ant-mock-key").unwrap();
+    }
+    let cut_off = c.attempt(&first);
+    assert_eq!(cut_off["state"], "Active", "{cut_off}");
+    assert_eq!(cut_off["submissions"][0]["change"], Value::Null);
+    let serving = c.serve();
+    wait_for(
+        "the restarted daemon tracks the Change and seals the capsules",
+        Duration::from_secs(30),
+        || {
+            c.attempt(&first)["submissions"][0]["change"] == "OpenPrepared"
+                && capsules(&c, &launch, &sub) == [1, 1, 1]
+        },
+    );
+    assert_eq!(c.attempt(&first)["state"], "PreparedForHuman");
+    assert!(!key.exists(), "abandoned key not swept");
+    // Writes need the daemon stopped.
+    let blocked = c.add_task_while_serving_fails();
+    assert!(blocked.contains("writer lock"), "{blocked}");
+    drop(serving);
 
     // A human merges the exact prepared head; `status` observes it.
     c.github.merge(1);
@@ -287,32 +409,8 @@ fn s1_closure_init_try_status_why_and_human_merge() {
 
     // Through `tomte serve`: try streams from the daemon, status and why
     // read while it holds the writer lock, and its observer sees the merge.
-    let serving = Serving(
-        c.cmd(&["serve"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let socket = c.home.join("control/owner.sock");
-    wait_for("tomte serve", Duration::from_secs(30), || {
-        std::os::unix::net::UnixStream::connect(&socket).is_ok()
-    });
-    let second = c.add_task_while_serving_fails();
-    assert!(second.contains("writer lock"), "{second}");
-    drop(serving);
-
     let second = c.add_task("Second feature");
-    let serving = Serving(
-        c.cmd(&["serve"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_for("tomte serve", Duration::from_secs(30), || {
-        std::os::unix::net::UnixStream::connect(&socket).is_ok()
-    });
+    let serving = c.serve();
     let tried = c.ok(&["try", &second]);
     assert!(tried.contains("mock claude in /work"), "{tried}");
     assert_tried(&c, &second, 2);

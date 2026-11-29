@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tomte_core::change::{CandidateEvaluated, Change, ChangeEvent, ChangeState, LandingObserved};
 use tomte_core::ids::{AttemptId, LaunchId, ObservedAt, Oid, OpId, PrNumber, RefName, Repo};
 
-use super::recording::guard_structured;
+use super::recording::{guard_structured, guard_text};
 use super::{Store, int, uint};
 use crate::error::{Error, Result};
 
@@ -35,16 +35,71 @@ impl Store {
         ids.into_iter().map(|id| Ok(AttemptId::new(id)?)).collect()
     }
 
-    /// The task an Attempt works on.
-    pub fn attempt_task(&self, attempt: &AttemptId) -> Result<Option<String>> {
+    /// Records why `attempt` ended before its Launch was registered.
+    /// A reason the structured-record guard refuses is stored as a generic
+    /// one; the detail stays in the daemon log.
+    pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str) -> Result<()> {
+        let why = if guard_text("setup failure", why).is_ok() {
+            why
+        } else {
+            "launch setup failed (detail in the daemon log)"
+        };
+        self.conn.execute(
+            "UPDATE attempts SET setup_failed = ?2 WHERE attempt_id = ?1",
+            params![attempt.as_str(), why],
+        )?;
+        Ok(())
+    }
+
+    /// Why `attempt` ended before its Launch was registered, if it did.
+    pub fn setup_failed(&self, attempt: &AttemptId) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT task_id FROM attempts WHERE attempt_id = ?1",
+                "SELECT setup_failed FROM attempts WHERE attempt_id = ?1",
                 [attempt.as_str()],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()?
+            .flatten())
+    }
+
+    /// At daemon start no `try` is running, so an Attempt with no Launch
+    /// and no recorded setup failure was cut off by a crash before its
+    /// Launch was registered: mark it. Returns how many were marked.
+    pub fn close_orphan_attempts(&mut self, why: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE attempts SET setup_failed = ?1
+             WHERE setup_failed IS NULL
+               AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.attempt_id = attempts.attempt_id)",
+            [why],
+        )?)
+    }
+
+    /// Launches owned by an Attempt that are terminal and have no sealed
+    /// Launch capsule yet.
+    pub fn unsealed_attempt_launches(&self) -> Result<Vec<LaunchId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.launch_id FROM launches l JOIN attempts a ON a.attempt_id = l.attempt_id
+             WHERE l.terminal = 1
+               AND NOT EXISTS (SELECT 1 FROM replay_capsules c
+                               WHERE c.subject = 'launch:' || l.launch_id)
+             ORDER BY l.rowid",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ids.into_iter().map(|id| Ok(LaunchId::new(id)?)).collect()
+    }
+
+    /// Whether `launch` belongs to a recorded Attempt (a `try` Launch).
+    pub fn launch_has_attempt(&self, launch: &LaunchId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM launches l JOIN attempts a ON a.attempt_id = l.attempt_id
+                            WHERE l.launch_id = ?1)",
+            [launch.as_str()],
+            |r| r.get(0),
+        )?)
     }
 
     /// The Launches of `attempt`, oldest first.

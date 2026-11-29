@@ -4,15 +4,16 @@
 //!
 //! The Attempt's state is derived, never stored: the core `Attempt` machine
 //! is driven from `Active` against the durable facts (its Launches, its
-//! push and PR intents, its Change) with the events those facts imply, in a
-//! fixed order. Each event the machine refuses is skipped.
+//! push and PR intents, its Change, a recorded setup failure) with the
+//! events those facts imply, in a fixed order ([`derive`]). Each event the
+//! machine refuses is skipped.
 
 use serde_json::{Value, json};
-use tomte_core::attempt::{Attempt, AttemptEvent, AttemptView};
-use tomte_core::change::{Change, ChangeState};
+use tomte_core::attempt::{Attempt, AttemptEvent, AttemptState, AttemptView, BindingError};
+use tomte_core::change::Change;
 use tomte_core::ids::AttemptId;
 use tomte_core::intent::Intent;
-use tomte_core::launch::Launch;
+use tomte_core::launch::{FailureReason, Launch, LaunchState};
 
 use crate::engine::TaskView;
 use crate::error::Result;
@@ -42,6 +43,8 @@ pub struct AttemptReport {
     pub submissions: Vec<SubmissionReport>,
     /// The derived Attempt.
     pub attempt: Attempt,
+    /// Why it ended before its Launch was registered, if it did.
+    pub setup_failed: Option<String>,
     intents: Vec<Intent>,
     change: Change,
 }
@@ -100,7 +103,8 @@ pub fn report(store: &Store) -> Result<Report> {
     })
 }
 
-fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
+/// The report for one Attempt.
+pub fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
     let mut launches = Vec::new();
     let mut submissions = Vec::new();
     for launch_id in store.attempt_launches(&id)? {
@@ -132,20 +136,57 @@ fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
         .unwrap_or_default();
     let mut report = AttemptReport {
         attempt: Attempt::new(id.clone()),
+        setup_failed: store.setup_failed(&id)?,
         id,
         launches,
         submissions,
         intents,
         change,
     };
-    report.attempt = derive(&report);
+    report.attempt = derive(
+        report.attempt.clone(),
+        &report.view(),
+        report.setup_failed.is_some(),
+    );
     Ok(report)
 }
 
-/// The derived Attempt (module docs).
-fn derive(report: &AttemptReport) -> Attempt {
-    let view = report.view();
-    let mut attempt = report.attempt.clone();
+/// Whether an Attempt in `state` still owns its task: a new Attempt on the
+/// same task is refused until it is `Parked`, `Succeeded` or `Exhausted`.
+pub fn holds_task(state: &AttemptState) -> bool {
+    match state {
+        AttemptState::Active
+        | AttemptState::DrainingLaunch(_)
+        | AttemptState::AwaitingReconciliation
+        | AttemptState::PreparedForHuman(_) => true,
+        AttemptState::Parked(_) | AttemptState::Succeeded | AttemptState::Exhausted => false,
+    }
+}
+
+/// Derives the Attempt from `attempt` (fresh, `Active`) and the durable
+/// facts in `view`. S1 budgets one Launch per Attempt, so:
+///
+/// 1. a Launch whose scope was never confirmed gone raises an incident
+///    (`Parked(Incident)` once the Launches are terminal);
+/// 2. `IntentAmbiguous`, `CandidateSubmitted`, `IntentsSettled`,
+///    `ChangeObserved` (twice) follow the push, the PR and the Change;
+/// 3. an Attempt still `Active` whose budget is spent, every Launch terminal
+///    (or setup failed before one was registered) with every intent
+///    settled and no candidate waiting only for its Change to be recorded,
+///    gets `BudgetExhausted`.
+pub fn derive(mut attempt: Attempt, view: &AttemptView<'_>, setup_failed: bool) -> Attempt {
+    let apply = |attempt: &mut Attempt, event| {
+        if let Ok(step) = attempt.apply(event, view) {
+            *attempt = step.attempt;
+        }
+    };
+    let unconfirmed = view
+        .launches
+        .iter()
+        .any(|l| l.state() == LaunchState::Failed(FailureReason::ReapUnconfirmed));
+    if unconfirmed {
+        apply(&mut attempt, AttemptEvent::IncidentRaised);
+    }
     for event in [
         AttemptEvent::IntentAmbiguous,
         AttemptEvent::CandidateSubmitted,
@@ -153,9 +194,20 @@ fn derive(report: &AttemptReport) -> Attempt {
         AttemptEvent::ChangeObserved,
         AttemptEvent::ChangeObserved,
     ] {
-        if let Ok(step) = attempt.apply(event, &view) {
-            attempt = step.attempt;
-        }
+        apply(&mut attempt, event);
+    }
+    let spent = if view.launches.is_empty() {
+        setup_failed
+    } else {
+        view.live_launches().is_empty()
+    };
+    let change_pending = matches!(view.prepared_candidate(), Err(BindingError::ChangeDrafting));
+    if attempt.state() == &AttemptState::Active
+        && spent
+        && view.unresolved_intents().is_empty()
+        && !change_pending
+    {
+        apply(&mut attempt, AttemptEvent::BudgetExhausted);
     }
     attempt
 }
@@ -179,6 +231,80 @@ fn change_text(change: &Change) -> String {
     }
 }
 
+impl AttemptReport {
+    /// The Attempt's lines in `tomte status`.
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "  attempt {}: {} (derived)\n",
+            self.id,
+            self.attempt.why(&self.view()).state
+        );
+        if let Some(why) = &self.setup_failed {
+            out.push_str(&format!("  setup failed: {why}\n"));
+        }
+        for launch in &self.launches {
+            out.push_str(&format!(
+                "  launch {}: {}\n",
+                launch.id(),
+                state_label(launch.state())
+            ));
+        }
+        for s in &self.submissions {
+            out.push_str(&format!(
+                "  submission {} -> {}\n",
+                s.submission.candidate, s.submission.target_ref
+            ));
+            out.push_str(&format!("    {}\n", intent_line("push", s.push.as_ref())));
+            out.push_str(&format!("    {}\n", intent_line("pr", s.pr.as_ref())));
+            if let Some(change) = &s.change {
+                out.push_str(&format!("    change: {}\n", change_text(change)));
+            }
+        }
+        out
+    }
+
+    /// The `why` trees of the Attempt, its Launches and Changes.
+    pub fn explain(&self) -> String {
+        let mut out = self.attempt.why(&self.view()).render();
+        for launch in &self.launches {
+            out.push_str(&launch.why().render());
+        }
+        for s in &self.submissions {
+            for intent in s.push.iter().chain(s.pr.iter()) {
+                out.push_str(&intent.why().render());
+            }
+            if let Some(change) = &s.change {
+                out.push_str(&change.why().render());
+            }
+        }
+        out
+    }
+
+    /// As JSON.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "attempt": self.id.as_str(),
+            "state": self.attempt.why(&self.view()).state,
+            "setup_failed": self.setup_failed,
+            "launches": self.launches.iter().map(|l| json!({
+                "launch": l.id().as_str(),
+                "state": state_label(l.state()),
+            })).collect::<Vec<_>>(),
+            "submissions": self.submissions.iter().map(|s| json!({
+                "candidate": s.submission.candidate.to_string(),
+                "target_ref": s.submission.target_ref.to_string(),
+                "push": s.push.as_ref().map(|i| json!({"op": i.op_id().as_str(), "state": i.why().state})),
+                "pr": s.pr.as_ref().map(|i| json!({
+                    "op": i.op_id().as_str(),
+                    "state": i.why().state,
+                    "number": i.applied_pr().map(|n| n.0),
+                })),
+                "change": s.change.as_ref().map(|c| change_label(c.state())),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
 impl TaskReport {
     /// The task's lines in `tomte status`.
     pub fn render(&self) -> String {
@@ -194,97 +320,29 @@ impl TaskReport {
             "active"
         };
         let mut out = format!("{}{alias} [{status}] {}\n", spec.task_id, spec.title);
-        let Some(attempt) = &self.attempt else {
-            out.push_str("  no attempt yet\n");
-            return out;
-        };
-        out.push_str(&format!(
-            "  attempt {}: {} (derived)\n",
-            attempt.id,
-            attempt.attempt.why(&attempt.view()).state
-        ));
-        for launch in &attempt.launches {
-            out.push_str(&format!(
-                "  launch {}: {}\n",
-                launch.id(),
-                state_label(launch.state())
-            ));
-        }
-        for s in &attempt.submissions {
-            out.push_str(&format!(
-                "  submission {} -> {}\n",
-                s.submission.candidate, s.submission.target_ref
-            ));
-            out.push_str(&format!("    {}\n", intent_line("push", s.push.as_ref())));
-            out.push_str(&format!("    {}\n", intent_line("pr", s.pr.as_ref())));
-            if let Some(change) = &s.change {
-                out.push_str(&format!("    change: {}\n", change_text(change)));
-            }
+        match &self.attempt {
+            Some(attempt) => out.push_str(&attempt.render()),
+            None => out.push_str("  no attempt yet\n"),
         }
         out
     }
 
     /// The `why` trees of the latest Attempt, its Launches and Changes.
     pub fn explain(&self) -> String {
-        let Some(attempt) = &self.attempt else {
-            return String::new();
-        };
-        let mut out = attempt.attempt.why(&attempt.view()).render();
-        for launch in &attempt.launches {
-            out.push_str(&launch.why().render());
-        }
-        for s in &attempt.submissions {
-            for intent in s.push.iter().chain(s.pr.iter()) {
-                out.push_str(&intent.why().render());
-            }
-            if let Some(change) = &s.change {
-                out.push_str(&change.why().render());
-            }
-        }
-        out
+        self.attempt
+            .as_ref()
+            .map_or_else(String::new, AttemptReport::explain)
     }
 
     /// As JSON.
     pub fn to_json(&self) -> Value {
         let spec = &self.task.spec;
-        let attempt = self.attempt.as_ref().map(|a| {
-            json!({
-                "attempt": a.id.as_str(),
-                "state": a.attempt.why(&a.view()).state,
-                "launches": a.launches.iter().map(|l| json!({
-                    "launch": l.id().as_str(),
-                    "state": state_label(l.state()),
-                })).collect::<Vec<_>>(),
-                "submissions": a.submissions.iter().map(|s| json!({
-                    "candidate": s.submission.candidate.to_string(),
-                    "target_ref": s.submission.target_ref.to_string(),
-                    "push": s.push.as_ref().map(|i| json!({"op": i.op_id().as_str(), "state": i.why().state})),
-                    "pr": s.pr.as_ref().map(|i| json!({
-                        "op": i.op_id().as_str(),
-                        "state": i.why().state,
-                        "number": i.applied_pr().map(|n| n.0),
-                    })),
-                    "change": s.change.as_ref().map(|c| change_label(c.state())),
-                })).collect::<Vec<_>>(),
-            })
-        });
         json!({
             "task_id": spec.task_id,
             "alias": self.task.alias,
             "title": spec.title,
             "tombstoned": spec.tombstone.is_some(),
-            "attempt": attempt,
-        })
-    }
-
-    /// Whether the latest Attempt's Change landed the evaluated candidate.
-    pub fn landed(&self) -> bool {
-        self.attempt.as_ref().is_some_and(|a| {
-            a.submissions.iter().any(|s| {
-                s.change.as_ref().is_some_and(|c| {
-                    matches!(c.state(), ChangeState::LandedMatchingCandidate { .. })
-                })
-            })
+            "attempt": self.attempt.as_ref().map(AttemptReport::to_json),
         })
     }
 }
@@ -346,5 +404,108 @@ impl Report {
                 "expected_new": d.expected_new,
             })).collect::<Vec<_>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tomte_core::attempt::ParkReason;
+    use tomte_core::fence::Admission;
+    use tomte_core::ids::{BranchName, Generation, LaunchId, OpId, RefValue, Remote, Repo};
+    use tomte_core::intent::{IntentEvent, IntentTarget};
+    use tomte_core::launch::LaunchEvent;
+
+    use super::*;
+
+    fn launch(events: &[LaunchEvent]) -> Launch {
+        events.iter().fold(
+            Launch::registered(
+                LaunchId::new("l-1").unwrap(),
+                AttemptId::new("att-1").unwrap(),
+                Generation(1),
+            ),
+            |l, e| l.apply(*e).unwrap().launch,
+        )
+    }
+
+    fn completed() -> Launch {
+        launch(&[
+            LaunchEvent::ScopeSpawned,
+            LaunchEvent::ProcessExited(1),
+            LaunchEvent::ScopeReaped,
+            LaunchEvent::ReportConsumed,
+        ])
+    }
+
+    fn derived(launches: &[Launch], intents: &[Intent], setup_failed: bool) -> AttemptState {
+        let change = Change::drafting();
+        let view = AttemptView {
+            launches,
+            intents,
+            change: &change,
+        };
+        derive(
+            Attempt::new(AttemptId::new("att-1").unwrap()),
+            &view,
+            setup_failed,
+        )
+        .state()
+        .clone()
+    }
+
+    /// Catches an Attempt that ended without a PR staying `Active`, which
+    /// would hold its task forever (`begin_attempt` refuses a new one).
+    #[test]
+    fn spent_attempts_without_a_candidate_are_exhausted() {
+        // The Launch failed to register (setup failure).
+        assert_eq!(derived(&[], &[], true), AttemptState::Exhausted);
+        // The agent exited without submitting.
+        assert_eq!(derived(&[completed()], &[], false), AttemptState::Exhausted);
+        assert!(!holds_task(&AttemptState::Exhausted));
+    }
+
+    /// Catches an Attempt being released while it may still act: a Launch
+    /// running, a Launch not registered yet, or an intent whose outcome is
+    /// unknown.
+    #[test]
+    fn live_or_unresolved_attempts_keep_their_task() {
+        let running = launch(&[LaunchEvent::ScopeSpawned]);
+        assert_eq!(derived(&[running], &[], false), AttemptState::Active);
+        assert_eq!(derived(&[], &[], false), AttemptState::Active);
+        let push = IntentTarget::RemotePush {
+            remote: Remote::new("origin").unwrap(),
+            repo: Repo::new("acme/widgets").unwrap(),
+            branch: BranchName::new("tomte/l-1").unwrap(),
+            expected_remote_old: RefValue::Absent,
+            candidate: tomte_core::ids::Oid::parse(&"c".repeat(40)).unwrap(),
+        };
+        let timed_out = Intent::new(OpId::new("op-push").unwrap(), push, None)
+            .apply(&IntentEvent::Dispatch(Admission::Admitted))
+            .unwrap()
+            .apply(&IntentEvent::TimedOut)
+            .unwrap();
+        let state = derived(&[completed()], &[timed_out], false);
+        assert_eq!(state, AttemptState::AwaitingReconciliation);
+        for state in [AttemptState::Active, state] {
+            assert!(holds_task(&state));
+        }
+    }
+
+    /// Catches a Launch whose scope may still be running (reap unconfirmed)
+    /// being reported as an ordinary exhausted Attempt.
+    #[test]
+    fn unconfirmed_reap_parks_the_attempt_as_an_incident() {
+        let stuck = launch(&[
+            LaunchEvent::ScopeSpawned,
+            LaunchEvent::ProgressTimeout,
+            LaunchEvent::ReapDeadlineExpired,
+        ]);
+        assert_eq!(
+            stuck.state(),
+            LaunchState::Failed(FailureReason::ReapUnconfirmed)
+        );
+        let state = derived(&[stuck], &[], false);
+        assert_eq!(state, AttemptState::Parked(ParkReason::Incident));
+        assert!(!holds_task(&state));
     }
 }

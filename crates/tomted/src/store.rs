@@ -205,11 +205,13 @@ CREATE INDEX submissions_by_launch ON submissions (launch_id, created_at);
 ",
     r"
 -- S1-10: the task each Attempt works on. The Attempt's state is derived on
--- read from its Launches, intents and Change, never stored.
+-- read from its Launches, intents and Change, never stored. `setup_failed`
+-- says why an Attempt ended before its Launch was registered.
 CREATE TABLE attempts (
-    attempt_id TEXT PRIMARY KEY,
-    task_id    TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    attempt_id   TEXT PRIMARY KEY,
+    task_id      TEXT NOT NULL,
+    setup_failed TEXT,
+    created_at   INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX attempts_by_task ON attempts (task_id, created_at);
@@ -230,6 +232,26 @@ CREATE TABLE change_events (
     recorded_at INTEGER NOT NULL,
     PRIMARY KEY (push_op, seq)
 ) STRICT;
+
+-- Gap reason `backpressure`: SQLite cannot change a CHECK in place, so the
+-- table is rebuilt with its rows.
+CREATE TABLE recording_gaps_v5 (
+    launch_id      TEXT NOT NULL,
+    class          TEXT NOT NULL CHECK (class IN ('excerpt', 'raw')),
+    reason         TEXT NOT NULL CHECK (reason IN
+        ('launch_cap', 'project_cap', 'raw_disabled', 'disk_pressure', 'expired',
+         'backpressure')),
+    after_seq      INTEGER NOT NULL CHECK (after_seq >= 0),
+    through_seq    INTEGER CHECK ((reason = 'expired') = (through_seq IS NOT NULL)),
+    dropped_bytes  INTEGER NOT NULL CHECK (dropped_bytes > 0),
+    dropped_chunks INTEGER NOT NULL CHECK (dropped_chunks > 0),
+    first_at       INTEGER NOT NULL,
+    last_at        INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, class, reason, after_seq)
+) STRICT;
+INSERT INTO recording_gaps_v5 SELECT * FROM recording_gaps;
+DROP TABLE recording_gaps;
+ALTER TABLE recording_gaps_v5 RENAME TO recording_gaps;
 ",
 ];
 

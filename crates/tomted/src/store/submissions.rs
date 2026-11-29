@@ -145,6 +145,19 @@ impl Store {
             .transpose()
     }
 
+    /// Every submission, oldest first.
+    pub fn all_submissions(&self) -> Result<Vec<Submission>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM submissions ORDER BY created_at, rowid"
+        ))?;
+        let rows = stmt.query_map([], read)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode(row?)?);
+        }
+        Ok(out)
+    }
+
     /// `launch`'s submissions, newest first.
     pub fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
         let mut stmt = self.conn.prepare(&format!(

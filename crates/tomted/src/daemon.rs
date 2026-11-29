@@ -187,23 +187,10 @@ impl Daemon {
                 }
                 Err(err) => log(&format!("broker pin sweep: {err}")),
             }
-            let broker = Arc::clone(broker);
-            thread::spawn(move || match broker.reconcile_unresolved() {
-                Ok(results) => {
-                    for result in results {
-                        match result {
-                            Ok(intent) => log(&format!(
-                                "reconciled {}: {}",
-                                intent.op_id(),
-                                intent.why().state
-                            )),
-                            Err(err) => log(&format!("broker reconcile: {err}")),
-                        }
-                    }
-                }
-                Err(err) => log(&format!("broker reconcile: {err}")),
-            });
         }
+        // No `try` runs yet, so a runtime credential left in a Launch's
+        // socket directory belongs to a session a crash cut off.
+        sweep_credentials(&home);
 
         // The stop socket is bound before anything a Launch could have touched;
         // restart never rebinds broker sockets. Adoption is memory only, so it
@@ -223,21 +210,30 @@ impl Daemon {
             let sup = Arc::clone(&sup);
             thread::spawn(move || serve_stop(&stop, &sup));
         }
+        let writer_log = WriterLog::new(journal);
+        let mut settling = Vec::new();
         for launch in adopted {
             if launch.state().is_terminal() {
                 continue;
             }
             let sup = Arc::clone(&sup);
-            thread::spawn(move || match sup.reconcile(launch.id(), deadlines) {
-                Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
-                Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
-            });
+            settling.push(thread::spawn(move || {
+                match sup.reconcile(launch.id(), deadlines) {
+                    Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
+                    Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
+                }
+                launch.id().clone()
+            }));
+        }
+        {
+            let (sup, broker, writer) = (Arc::clone(&sup), broker.clone(), writer_log.clone());
+            thread::spawn(move || recover_sessions(&sup, broker.as_deref(), &writer, settling));
         }
         Ok(Self {
             home,
             repo,
             sup,
-            journal: WriterLog::new(journal),
+            journal: writer_log,
             broker,
             runtime,
             observe_interval,
@@ -285,6 +281,88 @@ impl Daemon {
             });
         }
         Ok(())
+    }
+}
+
+/// Finishes what `try` sessions cut off by a crash left undone, once restart
+/// reconciliation has settled: an Attempt with no Launch is marked failed;
+/// adopted `try` Launches that exited get `ReportConsumed`; the broker's
+/// unresolved intents are reconciled; every submission with push and PR
+/// applied gets its Change tracked; every terminal `try` Launch without a
+/// capsule is sealed. Each step is idempotent and repeats at every start.
+fn recover_sessions(
+    sup: &Supervisor,
+    broker: Option<&GitBroker>,
+    writer: &WriterLog,
+    settling: Vec<thread::JoinHandle<LaunchId>>,
+) {
+    match writer.ask(|e| e.close_orphan_attempts()) {
+        Ok(0) => {}
+        Ok(n) => log(&format!(
+            "{n} attempt(s) ended before their Launch registered"
+        )),
+        Err(err) => log(&format!("attempt recovery: {err}")),
+    }
+    for handle in settling {
+        let Ok(launch) = handle.join() else { continue };
+        let id = launch.clone();
+        let is_try = writer.ask(move |e| e.store().launch_has_attempt(&id));
+        // `report_consumed` acts only on `ExitedReportPending`.
+        if is_try.is_ok_and(|t| t)
+            && let Err(err) = sup.report_consumed(&launch)
+        {
+            log(&format!("{launch}: report: {err}"));
+        }
+    }
+    if let Some(broker) = broker {
+        match broker.reconcile_unresolved() {
+            Ok(results) => {
+                for result in results {
+                    match result {
+                        Ok(intent) => log(&format!(
+                            "reconciled {}: {}",
+                            intent.op_id(),
+                            intent.why().state
+                        )),
+                        Err(err) => log(&format!("broker reconcile: {err}")),
+                    }
+                }
+            }
+            Err(err) => log(&format!("broker reconcile: {err}")),
+        }
+        match broker.track_changes(None) {
+            Ok(ops) => {
+                for op in ops {
+                    log(&format!("tracking the change of {op}"));
+                }
+            }
+            Err(err) => log(&format!("change recovery: {err}")),
+        }
+    }
+    match writer.ask(|e| e.seal_unsealed()) {
+        Ok(launches) => {
+            for launch in launches {
+                log(&format!("sealed the capsule of {launch}"));
+            }
+        }
+        Err(err) => log(&format!("capsule recovery: {err}")),
+    }
+}
+
+/// Removes the runtime credential file from every Launch's socket
+/// directory. Called at start, before any `try` runs.
+fn sweep_credentials(home: &Path) {
+    let launches = home.join(crate::supervisor::LAUNCHES_DIR);
+    let Ok(entries) = fs::read_dir(&launches) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let key = entry.path().join("sock").join(crate::claude::API_KEY_FILE);
+        match fs::remove_file(&key) {
+            Ok(()) => log(&format!("removed abandoned credential {}", key.display())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => log(&format!("credential sweep {}: {err}", key.display())),
+        }
     }
 }
 
@@ -367,9 +445,16 @@ fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
                 return writer.write_all(format!("{}\n", reply.to_json()).as_bytes());
             }
         };
+        // A client that is gone or too slow does not hold the Launch or its
+        // record: after one failed or timed-out write it gets nothing more.
+        let _ = writer.set_write_timeout(Some(STOP_CLIENT_TIMEOUT));
+        let mut connected = true;
         let mut send = |message: TryMessage| {
-            // A client that went away does not stop the Launch.
-            let _ = writer.write_all(format!("{}\n", message.to_json()).as_bytes());
+            if connected {
+                connected = writer
+                    .write_all(format!("{}\n", message.to_json()).as_bytes())
+                    .is_ok();
+            }
         };
         let last = match daemon.try_task(&request.task, &mut send) {
             Ok(outcome) => TryMessage::Outcome(outcome),

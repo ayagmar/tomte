@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tomte_core::change::{Change, ChangeEvent};
 use tomte_core::ids::{BranchName, LaunchId, Oid, OpId, RefValue, Remote, Repo};
 use tomte_core::intent::{Intent, IntentEvent, SerialKey};
 use tomted::Engine;
@@ -477,5 +478,17 @@ impl IntentLog for HeldLog {
 
     fn submissions(&self, launch: &LaunchId) -> tomted::Result<Vec<Submission>> {
         self.engine.submissions(launch)
+    }
+
+    fn all_submissions(&self) -> tomted::Result<Vec<Submission>> {
+        self.engine.all_submissions()
+    }
+
+    fn change(&self, push_op: &OpId) -> tomted::Result<Option<Change>> {
+        IntentLog::change(&self.engine, push_op)
+    }
+
+    fn record_change(&self, push_op: &OpId, event: &ChangeEvent) -> tomted::Result<Change> {
+        IntentLog::record_change(&self.engine, push_op, event)
     }
 }

@@ -401,15 +401,9 @@ impl Capsule {
             let class = [GapClass::Excerpt, GapClass::Raw]
                 .into_iter()
                 .find(|c| gap_class_text(*c) == gap.class);
-            let reason = [
-                GapReason::LaunchCap,
-                GapReason::ProjectCap,
-                GapReason::RawDisabled,
-                GapReason::DiskPressure,
-                GapReason::Expired,
-            ]
-            .into_iter()
-            .find(|r| gap_reason_text(*r) == gap.reason);
+            let reason = GapReason::ALL
+                .into_iter()
+                .find(|r| gap_reason_text(*r) == gap.reason);
             let (Some(class), Some(reason)) = (class, reason) else {
                 return bad(format!("unknown gap {gap:?}"));
             };

@@ -5,7 +5,7 @@
 //! manifest, clone, token, broker socket) ─> prompt/key files ─> spawn
 //! PTY output ─> terminal text ─> ExcerptSanitizer ─> excerpts (class 2)
 //!            └─> raw record (class 3, opt-in; else a gap marker)
-//! exit ─> reaped ─> ReportConsumed ─> key file removed
+//! exit ─> reaped ─> ReportConsumed ─> key file removed (also on error)
 //!      ─> each applied submission: Change PrCreated
 //!      ─> capsules sealed: the Launch, then each submission's intents
 //! ```
@@ -19,18 +19,21 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tomte_core::change::ChangeEvent;
-use tomte_core::ids::{Generation, LaunchId, OpId};
+use std::path::PathBuf;
+
+use tomte_core::ids::{AttemptId, Generation, LaunchId};
 use tomte_core::record::{ExcerptSanitizer, RawKind, Redacted};
 
-use crate::capsule::Subject;
-use crate::claude;
+use crate::attach::{TAP_QUEUE, TapItem, TapReceiver, output_tap};
+use crate::claude::{self, ClaudeRuntime};
 use crate::control::{TryMessage, TryOutcome};
 use crate::daemon::{Daemon, log};
+use crate::engine::TaskView;
 use crate::error::{Error, Result, io_at};
 use crate::manifest::ResourceLimits;
 use crate::store::state_label;
 use crate::supervisor::LaunchSpec;
+use crate::supervisor::RunningLaunch;
 
 /// How long output may still drain after the Launch settled.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -45,27 +48,18 @@ impl Daemon {
         let task = task.to_owned();
         let (attempt, view) = self.ask(move |e| e.begin_attempt(&task))?;
         let launch = crate::ids::new_launch_id()?;
-        let plan = runtime.plan(&view.spec, &launch)?;
-        let spec = LaunchSpec {
-            launch: launch.clone(),
-            attempt: attempt.clone(),
-            generation: Generation(1),
-            source_repo: self.repo.clone(),
-            command: plan.command,
-            limits: ResourceLimits::default(),
-            extras: plan.extras,
+        let mut credential = None;
+        let started = self.start_launch(&runtime, &attempt, &view, &launch, &mut credential, send);
+        let (running, taps) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                let (id, why) = (attempt.clone(), err.to_string());
+                if let Err(mark) = self.ask(move |e| e.mark_setup_failed(&id, &why)) {
+                    log(&format!("{attempt}: {mark}"));
+                }
+                return Err(err);
+            }
         };
-        let prepared = self.sup.prepare(spec).map_err(launch_error)?;
-        let sock = prepared.manifest().dirs().sock.clone();
-        for (name, contents) in &plan.files {
-            write_private(&sock.join(name), contents)?;
-        }
-        let (output, chunks) = mpsc::channel();
-        let running = prepared.with_output(output).spawn().map_err(launch_error)?;
-        send(TryMessage::Started {
-            launch: launch.to_string(),
-            scope_unit: running.scope_unit().to_owned(),
-        });
         let (done, finished) = mpsc::channel();
         thread::spawn(move || {
             let _ = done.send(running.wait());
@@ -73,10 +67,14 @@ impl Daemon {
         let mut recorder = Recorder::new(self, &launch);
         let mut ended = None;
         let mut drain_deadline = None;
+        let mut closed = false;
         loop {
-            match chunks.recv_timeout(Duration::from_millis(100)) {
-                Ok(chunk) => recorder.chunk(&chunk, send),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match taps.items.recv_timeout(Duration::from_millis(100)) {
+                Ok(item) => recorder.items(coalesce(item, &taps.items), send),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if ended.is_none()
@@ -89,6 +87,27 @@ impl Daemon {
                 break;
             }
         }
+        if closed {
+            // The PTY closed: what the tap held or dropped after its last
+            // queued item.
+            recorder.items(taps.take_tail(), send);
+        } else {
+            // The drain deadline passed with the PTY still open (a process
+            // outside the reaped scope holds it): output still queued is
+            // not recorded, only counted as a gap.
+            let unrecorded = taps
+                .items
+                .try_iter()
+                .map(|item| match item {
+                    TapItem::Chunk(chunk) => u64::try_from(chunk.len()).unwrap_or(u64::MAX),
+                    TapItem::Dropped(n) => n,
+                })
+                .fold(0u64, u64::saturating_add);
+            if unrecorded > 0 {
+                recorder.items(vec![TapItem::Dropped(unrecorded)], send);
+            }
+        }
+        drop(taps);
         recorder.finish(send);
         let outcome = match ended {
             Some(result) => result,
@@ -99,10 +118,15 @@ impl Daemon {
         .map_err(launch_error)?;
         // The key is the agent's credential, not Tomte's record: it does not
         // outlive the Launch.
-        let _ = fs::remove_file(sock.join(claude::API_KEY_FILE));
+        drop(credential);
         let state = self.sup.report_consumed(&launch).map_err(launch_error)?;
-        self.record_changes(&launch);
-        let capsules = self.seal(&launch)?;
+        if let Some(broker) = &self.broker
+            && let Err(err) = broker.track_changes(Some(&launch))
+        {
+            log(&format!("{launch}: change: {err}"));
+        }
+        let id = launch.clone();
+        let capsules = self.ask(move |e| e.seal_launch(&id))?;
         Ok(TryOutcome {
             task_id: view.spec.task_id,
             attempt: attempt.to_string(),
@@ -113,53 +137,58 @@ impl Daemon {
         })
     }
 
-    /// Records `PrCreated` on the Change of each of `launch`'s submissions
-    /// whose push and PR are both applied, unless already recorded. A
-    /// submission that is not settled keeps no Change yet.
-    fn record_changes(&self, launch: &LaunchId) {
-        let Some(broker) = &self.broker else { return };
-        let id = launch.clone();
-        let submissions = match self.ask(move |e| e.submissions(&id)) {
-            Ok(s) => s,
-            Err(err) => {
-                log(&format!("{launch}: submissions: {err}"));
-                return;
-            }
+    /// Plans, prepares and spawns the Launch. The runtime credential, if
+    /// any, is owned by `credential` from the moment it is written.
+    fn start_launch(
+        &self,
+        runtime: &ClaudeRuntime,
+        attempt: &AttemptId,
+        view: &TaskView,
+        launch: &LaunchId,
+        credential: &mut Option<Credential>,
+        send: &mut dyn FnMut(TryMessage),
+    ) -> Result<(RunningLaunch, TapReceiver)> {
+        let plan = runtime.plan(&view.spec, launch)?;
+        let spec = LaunchSpec {
+            launch: launch.clone(),
+            attempt: attempt.clone(),
+            generation: Generation(1),
+            source_repo: self.repo.clone(),
+            command: plan.command,
+            limits: ResourceLimits::default(),
+            extras: plan.extras,
         };
-        for submission in submissions {
-            let push = submission.push_op.clone();
-            let Ok(evaluated) = broker.candidate_evaluated(&push) else {
-                continue;
-            };
-            let recorded = self.ask(move |e| {
-                if e.store().change(&push)?.is_some() {
-                    return Ok(());
-                }
-                e.record_change(&push, &ChangeEvent::PrCreated(evaluated))
-                    .map(drop)
-            });
-            if let Err(err) = recorded {
-                log(&format!("{}: change: {err}", submission.push_op));
+        let prepared = self.sup.prepare(spec).map_err(launch_error)?;
+        let sock = prepared.manifest().dirs().sock.clone();
+        for (name, contents) in &plan.files {
+            let path = sock.join(name);
+            if *name == claude::API_KEY_FILE {
+                *credential = Some(Credential(path.clone()));
             }
+            write_private(&path, contents)?;
         }
+        let (tap, taps) = output_tap(TAP_QUEUE);
+        let running = prepared.with_output(tap).spawn().map_err(launch_error)?;
+        send(TryMessage::Started {
+            launch: launch.to_string(),
+            scope_unit: running.scope_unit().to_owned(),
+        });
+        Ok((running, taps))
     }
+}
 
-    /// Seals the Launch's capsule, then each submission intent's. Every
-    /// Launch event queued before has been applied when the jobs run.
-    fn seal(&self, launch: &LaunchId) -> Result<Vec<u64>> {
-        let id = launch.clone();
-        self.ask(move |e| {
-            let mut sealed = vec![e.seal_capsule(&Subject::launch(&id))?.id];
-            let mut ops: Vec<OpId> = Vec::new();
-            for submission in e.submissions(&id)? {
-                ops.push(submission.push_op);
-                ops.extend(submission.pr_op);
-            }
-            for op in ops {
-                sealed.push(e.seal_capsule(&Subject::intent(&op))?.id);
-            }
-            Ok(sealed)
-        })
+/// A runtime credential file, removed when dropped: when the Launch ends,
+/// and on every error or unwinding path before that. A crash is covered by
+/// the sweep at daemon start.
+struct Credential(PathBuf);
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => log(&format!("removing {}: {err}", self.0.display())),
+        }
     }
 }
 
@@ -197,6 +226,35 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    fn items(&mut self, items: Vec<TapItem>, send: &mut dyn FnMut(TryMessage)) {
+        for item in items {
+            match item {
+                TapItem::Chunk(chunk) => self.chunk(&chunk, send),
+                TapItem::Dropped(bytes) => self.dropped(bytes, send),
+            }
+        }
+    }
+
+    /// Output the bounded tap could not take: the text around the hole is
+    /// flushed, so nothing is stitched across it, and a `backpressure` gap
+    /// is recorded in its place.
+    fn dropped(&mut self, bytes: u64, send: &mut dyn FnMut(TryMessage)) {
+        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.utf8)).into_owned();
+        let plain = self.text.feed(&rest);
+        self.text = TermText::default();
+        let redacted = self.sanitizer.push(&plain);
+        self.excerpt(redacted, send);
+        let tail = std::mem::take(&mut self.sanitizer).finish();
+        self.excerpt(tail, send);
+        let (id, len) = (
+            self.launch.clone(),
+            usize::try_from(bytes).unwrap_or(usize::MAX),
+        );
+        if let Err(err) = self.daemon.ask(move |e| e.record_backpressure(&id, len)) {
+            log(&format!("{}: gap: {err}", self.launch));
+        }
+    }
+
     fn chunk(&mut self, chunk: &[u8], send: &mut dyn FnMut(TryMessage)) {
         let (id, data) = (self.launch.clone(), chunk.to_vec());
         if let Err(err) = self
@@ -225,12 +283,33 @@ impl<'a> Recorder<'a> {
         if redacted.text().is_empty() {
             return;
         }
-        send(TryMessage::Excerpt(redacted.text().to_owned()));
-        let id = self.launch.clone();
+        // Recorded first: what a slow client does never holds the record.
+        let (id, text) = (self.launch.clone(), redacted.text().to_owned());
         if let Err(err) = self.daemon.ask(move |e| e.record_redacted(&id, &redacted)) {
             log(&format!("{}: excerpt: {err}", self.launch));
         }
+        send(TryMessage::Excerpt(text));
     }
+}
+
+/// Most bytes [`coalesce`] joins into one chunk.
+const COALESCE_BYTES: usize = 64 * 1024;
+
+/// `first` and the chunks queued right behind it, joined up to
+/// [`COALESCE_BYTES`], so a burst of small PTY reads costs a few store
+/// writes instead of one each. Stops after a drop marker.
+fn coalesce(first: TapItem, items: &mpsc::Receiver<TapItem>) -> Vec<TapItem> {
+    let TapItem::Chunk(mut joined) = first else {
+        return vec![first];
+    };
+    while joined.len() < COALESCE_BYTES {
+        match items.try_recv() {
+            Ok(TapItem::Chunk(next)) => joined.extend_from_slice(&next),
+            Ok(marker @ TapItem::Dropped(_)) => return vec![TapItem::Chunk(joined), marker],
+            Err(_) => break,
+        }
+    }
+    vec![TapItem::Chunk(joined)]
 }
 
 /// Decodes the complete UTF-8 prefix of `buf`, keeping an incomplete

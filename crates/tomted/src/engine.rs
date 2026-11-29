@@ -31,7 +31,7 @@ use tomte_core::intent::{
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
 };
 use tomte_core::launch::{Launch, LaunchEvent};
-use tomte_core::record::{RawRecording, StorageLimits, WriteKind};
+use tomte_core::record::{GapClass, GapReason, RawRecording, StorageLimits, WriteKind};
 
 use crate::supervisor::may_have_scope;
 
@@ -323,7 +323,9 @@ impl Engine {
         self.store.intent_for(target)
     }
 
-    /// Starts an Attempt on an active task.
+    /// Starts an Attempt on an active task. Refused while the task's
+    /// latest Attempt still holds it (`status::holds_task`): one open
+    /// Attempt, and so at most one open PR, per task.
     pub fn begin_attempt(&mut self, task: &str) -> Result<(AttemptId, TaskView)> {
         let view = self.show(task)?;
         if let Some(reason) = &view.spec.tombstone {
@@ -331,6 +333,18 @@ impl Engine {
                 "{} is tombstoned ({reason})",
                 view.spec.task_id
             )));
+        }
+        if let Some(latest) = self.store.attempts(&view.spec.task_id)?.into_iter().next() {
+            let report = crate::status::attempt_report(&self.store, latest)?;
+            if crate::status::holds_task(report.attempt.state()) {
+                return Err(Error::Invalid(format!(
+                    "{} already has attempt {} in {}; see `tomte why {}`",
+                    view.spec.task_id,
+                    report.id,
+                    report.attempt.why(&report.view()).state,
+                    view.spec.task_id
+                )));
+            }
         }
         let attempt = ids::new_attempt_id()?;
         self.store
@@ -341,6 +355,75 @@ impl Engine {
     /// Appends a Change event for the submission `push_op`.
     pub fn record_change(&mut self, push_op: &OpId, event: &ChangeEvent) -> Result<Change> {
         self.store.record_change(push_op, event, now_ms())
+    }
+
+    /// Marks every Attempt that has no Launch and no recorded setup
+    /// failure: at daemon start no `try` is running, so a crash cut it off.
+    pub fn close_orphan_attempts(&mut self) -> Result<usize> {
+        self.store
+            .close_orphan_attempts("interrupted before its Launch was registered")
+    }
+
+    /// Marks an Attempt whose Launch setup failed before registration.
+    pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str) -> Result<()> {
+        self.store.mark_setup_failed(attempt, why)
+    }
+
+    /// Records output the recorder could not take as `backpressure` gaps:
+    /// excerpt, and raw when raw recording is enabled.
+    pub fn record_backpressure(&mut self, launch: &LaunchId, bytes: usize) -> Result<()> {
+        let now = now_ms();
+        self.store.record_dropped(
+            launch,
+            GapClass::Excerpt,
+            bytes,
+            GapReason::Backpressure,
+            now,
+        )?;
+        if self.config.raw_recording == RawRecording::Enabled {
+            self.store.record_dropped(
+                launch,
+                GapClass::Raw,
+                bytes,
+                GapReason::Backpressure,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Seals `launch`'s capsule, then those of its submissions' settled
+    /// intents. Idempotent: sealing the same facts returns the same rows.
+    pub fn seal_launch(&mut self, launch: &LaunchId) -> Result<Vec<u64>> {
+        let mut sealed = vec![
+            self.seal_capsule(&crate::capsule::Subject::launch(launch))?
+                .id,
+        ];
+        let mut ops: Vec<OpId> = Vec::new();
+        for submission in self.submissions(launch)? {
+            ops.push(submission.push_op);
+            ops.extend(submission.pr_op);
+        }
+        for op in ops {
+            if self
+                .store
+                .intent(&op)?
+                .is_some_and(|i| i.state().is_terminal())
+            {
+                sealed.push(self.seal_capsule(&crate::capsule::Subject::intent(&op))?.id);
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Seals every terminal `try` Launch that has no Launch capsule yet
+    /// (one whose session was cut off). Returns the Launches sealed.
+    pub fn seal_unsealed(&mut self) -> Result<Vec<LaunchId>> {
+        let launches = self.store.unsealed_attempt_launches()?;
+        for launch in &launches {
+            self.seal_launch(launch)?;
+        }
+        Ok(launches)
     }
 
     /// Open Changes, by their submission's push op.

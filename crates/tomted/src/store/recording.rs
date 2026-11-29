@@ -618,6 +618,7 @@ pub fn gap_reason_text(reason: GapReason) -> &'static str {
         GapReason::RawDisabled => "raw_disabled",
         GapReason::DiskPressure => "disk_pressure",
         GapReason::Expired => "expired",
+        GapReason::Backpressure => "backpressure",
     }
 }
 
@@ -638,16 +639,10 @@ pub fn gap_class_from(text: &str) -> Result<GapClass> {
 
 /// Parses a stored gap reason.
 pub fn gap_reason_from(text: &str) -> Result<GapReason> {
-    [
-        GapReason::LaunchCap,
-        GapReason::ProjectCap,
-        GapReason::RawDisabled,
-        GapReason::DiskPressure,
-        GapReason::Expired,
-    ]
-    .into_iter()
-    .find(|r| gap_reason_text(*r) == text)
-    .ok_or_else(|| Error::Invalid(format!("unknown gap reason {text:?}")))
+    GapReason::ALL
+        .into_iter()
+        .find(|r| gap_reason_text(*r) == text)
+        .ok_or_else(|| Error::Invalid(format!("unknown gap reason {text:?}")))
 }
 
 fn raw_kind_from(text: &str) -> Result<RawKind> {

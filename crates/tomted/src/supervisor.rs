@@ -43,7 +43,7 @@ use tomte_core::launch::{
     home_tag, scope_unit,
 };
 
-use crate::attach::Bridge;
+use crate::attach::{Bridge, OutputTap};
 use crate::broker::{self, BROKER_SOCKET, Broker, Dispatcher, NoBrokerOps};
 use crate::cmd;
 use crate::fence::{FenceTable, InFlight};
@@ -1027,7 +1027,7 @@ pub struct PreparedLaunch {
     broker: Broker,
     manifest: IsolationManifest,
     attach_socket: PathBuf,
-    output: Option<mpsc::Sender<Vec<u8>>>,
+    output: Option<OutputTap>,
 }
 
 impl PreparedLaunch {
@@ -1041,10 +1041,11 @@ impl PreparedLaunch {
         &self.manifest
     }
 
-    /// Sends a copy of every PTY output chunk to `output`, for the
-    /// recorder. The terminal never waits for it.
+    /// Offers a copy of every PTY output chunk to `output`, for the
+    /// recorder. The terminal never waits for it: output the bounded tap
+    /// cannot take is reported as dropped.
     #[must_use]
-    pub fn with_output(mut self, output: mpsc::Sender<Vec<u8>>) -> Self {
+    pub fn with_output(mut self, output: OutputTap) -> Self {
         self.output = Some(output);
         self
     }
