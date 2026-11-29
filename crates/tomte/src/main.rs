@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use tomte_core::intent::IntentTarget;
+use tomted::capsule::Subject;
 use tomted::{Config, Engine, Mutation, NewTask, TaskView};
 
 #[derive(Parser)]
@@ -49,6 +50,11 @@ enum Command {
     Tasks(TasksCommand),
     /// Explain why a task's latest intent, or an intent, is in its state.
     Why {
+        /// Task id, #alias, or op id.
+        target: String,
+    },
+    /// Seal and print the replay capsule of a task's latest intent or an op.
+    Capsule {
         /// Task id, #alias, or op id.
         target: String,
     },
@@ -207,6 +213,12 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
                     record.expected_new
                 );
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Capsule { target } => {
+            let intent = engine.intent_for(&target)?;
+            let sealed = engine.seal_capsule(&Subject::intent(intent.op_id()))?;
+            println!("{}", sealed.json);
             Ok(ExitCode::SUCCESS)
         }
         Command::Backup { dest } => {

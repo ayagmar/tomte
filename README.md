@@ -39,13 +39,16 @@ tomte task add --title "Write the store" --accept "WAL is on" --dep '#1'
 tomte task show '#2'            # or the task id; --json for the exact spec
 tomte task rm '#2' --reason "superseded"   # tombstone; refs are never deleted
 tomte why '#2'                  # why the task's latest intent is in its state
+tomte capsule '#2'              # the intent's replay capsule, as JSON
 tomte tasks reindex             # rebuild task specs from the refs
 tomte backup ./tomte-backup     # database + bundle of refs/tomte/*
 tomte restore ./tomte-backup    # into an empty state home and repository
 ```
 
 The storage layout and crash recovery are described in
-[docs/spec/store.md](docs/spec/store.md).
+[docs/spec/store.md](docs/spec/store.md); what is recorded, redacted and
+capped is in [docs/spec/recording.md](docs/spec/recording.md). Raw prompts
+and terminal output are not recorded.
 
 ## Host requirements
 

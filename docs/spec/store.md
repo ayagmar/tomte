@@ -44,8 +44,10 @@ open leaves another repository's owner as it was.
 
 Settings are applied and read back on every open: `journal_mode = WAL`,
 `synchronous = FULL`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`,
-`busy_timeout = 5 s`. A `PASSIVE` checkpoint runs when the engine closes and
-before a backup. Every write, metadata included, is one `BEGIN IMMEDIATE`
+`journal_size_limit` = the 64 MB WAL target, `busy_timeout = 5 s`. A
+`PASSIVE` checkpoint runs when the engine closes, before a backup, and
+before a write once the WAL passes its target; writes are refused below
+512 MB free ([recording.md](recording.md#storage-pressure)). Every write, metadata included, is one `BEGIN IMMEDIATE`
 transaction.
 
 Schema migrations are an append-only list in `store.rs`, tracked by
@@ -58,6 +60,7 @@ Schema migrations are an append-only list in `store.rs`, tracked by
 | `divergences` | SQLite | Durable `UnexpectedRefDivergence` records |
 | `task_aliases` | SQLite | Display aliases `#N`, never reused, never rebuilt from Git |
 | `task_specs` | Git (projection) | Folded task specs; rebuilt by `tomte tasks reindex` |
+| `excerpts`, `raw_records`, `recording_gaps`, `replay_capsules` | SQLite | Recording classes 2 and 3, gap markers and sealed capsules ([recording.md](recording.md)) |
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
@@ -191,10 +194,8 @@ with no database, or an unreadable marker, is refused.
 
 ## Not in S1-05
 
-- Disk-pressure limits from ADR-0001 §5: the 64 MB WAL soft target and the
-  incident when free space drops below 512 MB are not enforced. The WAL is
-  only bounded by `wal_autocheckpoint` and the `PASSIVE` checkpoint on close.
-  Deferred to S1-06 (data minimization) and S1-08 (full-disk stop path).
+- The full-disk stop path is S1-08; the WAL target and free-space floor
+  arrived with S1-06 ([recording.md](recording.md#storage-pressure)).
 - A SIGKILL inside Git's own ref transaction can leave
   `<ref>.lock` behind. Recovery still settles correctly from the ref, but
   later CAS attempts on that ref fail until the owner removes the stale lock.

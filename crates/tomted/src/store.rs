@@ -18,9 +18,17 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod recording;
+
+pub use recording::{
+    Excerpt, GapClass, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
+    gap_reason_text, guard_structured, guard_value,
+};
+
 /// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
 /// applied migrations are never edited, only appended to.
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -78,7 +86,71 @@ CREATE TABLE task_aliases (
     alias   INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL UNIQUE
 ) STRICT;
-"];
+",
+    r"
+-- S1-06 data minimization (ADR-0001 §5). Class 1 (structured) stays in
+-- the journal tables above and in replay_capsules; classes 2 and 3 below
+-- are capped per Launch here as well as in tomte_core::record.
+
+-- Class 2: excerpts, redacted before insert.
+CREATE TABLE excerpts (
+    launch_id   TEXT NOT NULL,
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    text        TEXT NOT NULL,
+    bytes       INTEGER NOT NULL CHECK (bytes = length(CAST(text AS BLOB))),
+    redactions  INTEGER NOT NULL CHECK (redactions >= 0),
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, seq)
+) STRICT;
+
+CREATE TRIGGER excerpts_cap BEFORE INSERT ON excerpts
+WHEN (SELECT coalesce(sum(bytes), 0) FROM excerpts WHERE launch_id = NEW.launch_id)
+       + NEW.bytes > 65536
+  OR (SELECT coalesce(sum(bytes), 0) FROM excerpts) + NEW.bytes > 10485760
+BEGIN SELECT RAISE(ABORT, 'excerpt cap exceeded'); END;
+
+-- Class 3: raw prompts and PTY output, written only when enabled.
+CREATE TABLE raw_records (
+    launch_id   TEXT NOT NULL,
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    kind        TEXT NOT NULL CHECK (kind IN ('prompt', 'pty')),
+    data        BLOB NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, seq)
+) STRICT;
+
+CREATE TRIGGER raw_records_cap BEFORE INSERT ON raw_records
+WHEN (SELECT coalesce(sum(length(data)), 0) FROM raw_records WHERE launch_id = NEW.launch_id)
+       + length(NEW.data) > 10485760
+BEGIN SELECT RAISE(ABORT, 'raw cap exceeded'); END;
+
+-- Gap markers: what a cap, the raw policy or disk pressure kept out. One
+-- row per Launch, class and reason; `after_seq` is the last record stored
+-- before the gap began (0 for none), a truncated record included.
+CREATE TABLE recording_gaps (
+    launch_id      TEXT NOT NULL,
+    class          TEXT NOT NULL CHECK (class IN ('excerpt', 'raw')),
+    reason         TEXT NOT NULL
+        CHECK (reason IN ('launch_cap', 'project_cap', 'raw_disabled', 'disk_pressure')),
+    after_seq      INTEGER NOT NULL CHECK (after_seq >= 0),
+    dropped_bytes  INTEGER NOT NULL CHECK (dropped_bytes > 0),
+    dropped_chunks INTEGER NOT NULL CHECK (dropped_chunks > 0),
+    first_at       INTEGER NOT NULL,
+    last_at        INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, class, reason)
+) STRICT;
+
+-- Sealed replay capsules: canonical JSON, validated before insert.
+CREATE TABLE replay_capsules (
+    capsule_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject        TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    body           TEXT NOT NULL,
+    sealed_at      INTEGER NOT NULL,
+    UNIQUE (subject, body)
+) STRICT;
+",
+];
 
 /// The newest schema version this build knows.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -120,10 +192,16 @@ pub struct ReindexCounts {
 
 impl Store {
     /// Opens (creating if needed) the database at `path`, applies the
-    /// durability settings and migrates the schema.
+    /// durability settings and migrates the schema. The WAL is truncated
+    /// back to the default 64 MB target after each checkpoint.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_wal_target(path, tomte_core::record::WAL_TARGET_BYTES)
+    }
+
+    /// [`Self::open`] with another WAL target (`journal_size_limit`).
+    pub fn open_with_wal_target(path: &Path, wal_target_bytes: u64) -> Result<Self> {
         let mut conn = Connection::open(path)?;
-        configure(&conn)?;
+        configure(&conn, int(wal_target_bytes))?;
         migrate(&mut conn)?;
         Ok(Self {
             conn,
@@ -214,13 +292,15 @@ impl Store {
             | JournalRefusal::SupersededNotTerminal
             | JournalRefusal::SupersededOtherRef => Error::Admission(format!("{refusal:?}")),
         })?;
+        let target = codec::encode_target(intent.target());
+        guard_structured("intent target", &target)?;
         tx.execute(
             "INSERT INTO intents (op_id, serial_key, target, supersedes, state, terminal, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
             params![
                 intent.op_id().as_str(),
                 key,
-                codec::encode_target(intent.target()),
+                target,
                 intent.supersedes().map(OpId::as_str),
                 intent.why().state,
                 int(now)
@@ -381,10 +461,23 @@ impl Store {
     }
 
     /// A `PASSIVE` WAL checkpoint (ADR-0001 §5); never blocks readers.
+    /// After it, the next write restarts the WAL and truncates it to the
+    /// target (`journal_size_limit`).
     pub fn checkpoint(&self) -> Result<()> {
         self.conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
         Ok(())
+    }
+
+    /// The WAL file's current size in bytes (0 when there is none).
+    pub fn wal_bytes(&self) -> Result<u64> {
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        match std::fs::metadata(&wal) {
+            Ok(meta) => Ok(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(crate::error::io_at(Path::new(&wal))(e)),
+        }
     }
 }
 
@@ -455,7 +548,7 @@ pub fn serial_key_text(key: &SerialKey) -> String {
     serde_json::to_string(&parts).unwrap_or_default()
 }
 
-fn configure(conn: &Connection) -> Result<()> {
+fn configure(conn: &Connection, journal_size_limit: i64) -> Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -466,11 +559,17 @@ fn configure(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+    conn.pragma_update(None, "journal_size_limit", journal_size_limit)?;
     let read = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
     let applied = [
         ("synchronous", read("synchronous")?, 2),
         ("foreign_keys", read("foreign_keys")?, 1),
         ("wal_autocheckpoint", read("wal_autocheckpoint")?, 1000),
+        (
+            "journal_size_limit",
+            read("journal_size_limit")?,
+            journal_size_limit,
+        ),
         ("busy_timeout", read("busy_timeout")?, 5000),
     ];
     if let Some((name, got, want)) = applied.iter().find(|(_, got, want)| got != want) {
@@ -516,12 +615,14 @@ fn append(
             current.op_id()
         ))
     })?;
+    let encoded = codec::encode_event(event);
+    guard_structured("intent event", &encoded)?;
     tx.execute(
         "INSERT INTO intent_events (op_id, seq, event, recorded_at) VALUES (?1, ?2, ?3, ?4)",
         params![
             current.op_id().as_str(),
             int(seq_before.saturating_add(1)),
-            codec::encode_event(event),
+            encoded,
             int(now)
         ],
     )?;
@@ -651,5 +752,69 @@ mod tests {
             [key],
         );
         assert!(raw.is_err(), "the partial unique index must refuse it");
+    }
+
+    /// The SQL triggers repeat the core caps; this keeps the two in step and
+    /// proves an insert that skips the planner still cannot pass the cap.
+    #[test]
+    fn cap_triggers_match_the_core_caps() {
+        use tomte_core::record::{EXCERPT_CAP_PER_LAUNCH, RAW_CAP_PER_LAUNCH};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let excerpt = |seq: i64, len: u64| {
+            let text = "x".repeat(usize::try_from(len).unwrap());
+            store.conn.execute(
+                "INSERT INTO excerpts (launch_id, seq, text, bytes, redactions, recorded_at)
+                 VALUES ('l', ?1, ?2, ?3, 0, 0)",
+                params![seq, text, int(len)],
+            )
+        };
+        excerpt(1, EXCERPT_CAP_PER_LAUNCH - 1).unwrap();
+        excerpt(2, 1).unwrap();
+        assert!(excerpt(3, 1).is_err(), "one byte over the excerpt cap");
+        let raw = |seq: i64, len: u64| {
+            store.conn.execute(
+                "INSERT INTO raw_records (launch_id, seq, kind, data, recorded_at)
+                 VALUES ('l', ?1, 'pty', zeroblob(?2), 0)",
+                params![seq, int(len)],
+            )
+        };
+        raw(1, RAW_CAP_PER_LAUNCH).unwrap();
+        assert!(raw(2, 1).is_err(), "one byte over the raw cap");
+    }
+
+    /// A state home written by the S1-05 build (schema 1) opens with its
+    /// journal intact and gains the recording tables. The reverse is refused
+    /// by the `NewerSchema` check: an S1-05 build does not open schema 2.
+    #[test]
+    fn schema_1_database_migrates_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO task_aliases (task_id) VALUES ('tm-0000000000000001')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            store.task_for_alias(1).unwrap().as_deref(),
+            Some("tm-0000000000000001")
+        );
+        assert!(
+            store
+                .gaps(&tomte_core::ids::LaunchId::new("l"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

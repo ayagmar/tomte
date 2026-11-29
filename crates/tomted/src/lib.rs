@@ -13,9 +13,14 @@
 //! - [`sandbox`]: the in-sandbox Landlock helper (`tomted sandbox-exec`).
 //! - [`workspace`]: the private Git clone.
 //!
+//! Data minimization (S1-06, ADR-0001 §5):
+//! - [`recorder`]: sanitized excerpts, opt-in raw records, the storage guard.
+//! - [`capsule`]: the versioned replay capsule format.
+//!
 //! Stdout is never written (workspace lints and `crates/tomted/clippy.toml`).
 
 pub mod backup;
+pub mod capsule;
 pub mod codec;
 pub mod engine;
 pub mod error;
@@ -24,6 +29,7 @@ pub mod host;
 pub mod ids;
 pub mod manifest;
 pub mod quiescence;
+pub mod recorder;
 pub mod sandbox;
 pub mod store;
 pub mod supervisor;

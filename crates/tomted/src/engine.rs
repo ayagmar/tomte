@@ -29,6 +29,7 @@ use tomte_core::intent::{
     Divergence, Intent, IntentEvent, IntentState, IntentTarget, Observation, OwnerDecision,
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
 };
+use tomte_core::record::{RawRecording, StorageLimits};
 
 use crate::codec::ref_value_out;
 use crate::error::{Error, Result, io_at};
@@ -65,16 +66,23 @@ pub struct Config {
     pub quiescence_wait: Duration,
     /// How long a CAS child may run before the dispatch counts as timed out.
     pub cas_timeout: Duration,
+    /// Whether raw prompts and PTY output are recorded (class 3).
+    pub raw_recording: RawRecording,
+    /// The WAL target and free-space floor.
+    pub storage: StorageLimits,
 }
 
 impl Config {
-    /// Defaults: wait 10 s for quiescence, time a CAS out after 30 s.
+    /// Defaults: wait 10 s for quiescence, time a CAS out after 30 s, no
+    /// raw recording, ADR-0001 storage limits.
     pub fn new(home: PathBuf, repo: PathBuf) -> Self {
         Self {
             home,
             repo,
             quiescence_wait: Duration::from_secs(10),
             cas_timeout: Duration::from_secs(30),
+            raw_recording: RawRecording::Disabled,
+            storage: StorageLimits::default(),
         }
     }
 }
@@ -169,7 +177,10 @@ impl Engine {
     pub(crate) fn open_locked(config: Config, locks: Locks, rebind: bool) -> Result<Self> {
         let Locks { writer, repo, git } = locks;
         let common = git.common_dir()?;
-        let mut store = Store::open(&config.home.join(DB_FILE))?;
+        let mut store = Store::open_with_wal_target(
+            &config.home.join(DB_FILE),
+            config.storage.wal_target_bytes,
+        )?;
         let git_dir = common.to_string_lossy().into_owned();
         // Check this home's binding before touching the repository's
         // ownership record, so a refused open leaves the repository as it was.
@@ -224,6 +235,7 @@ impl Engine {
 
     /// Creates a task: one journaled CAS from absent to its `create` commit.
     pub fn add_task(&mut self, new: NewTask) -> Result<Mutation> {
+        self.require_disk()?;
         let title = new.title.trim().to_owned();
         if title.is_empty() {
             return Err(Error::Invalid("task title must not be blank".into()));
@@ -255,6 +267,7 @@ impl Engine {
 
     /// Retires a task with a `tombstone` commit. Task refs are never deleted.
     pub fn tombstone_task(&mut self, task: &str, reason: &str) -> Result<Mutation> {
+        self.require_disk()?;
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(Error::Invalid("tombstone reason must not be blank".into()));
