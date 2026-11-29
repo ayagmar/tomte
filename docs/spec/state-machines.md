@@ -109,6 +109,8 @@ The `generation` is fixed at registration (`Launch::registered`); no event chang
 
 A **heartbeat timeout never changes the lifecycle**: `Running` stalls end through `ProgressTimeout`, and `Unreachable` ends only on a deterministic scope probe result or its deadline.
 
+**Persistence and restart (S1-08):** `tomted` registers a Launch in SQLite (`Preparing`) before spawning it and journals every accepted event; at startup each non-terminal Launch receives `DaemonRestarted` and is probed by its scope unit. A live scope gets `ScopeConfirmedLive`, a missing one `ScopeConfirmedGone`; any other probe answer applies no event, and only `ProbeDeadlineExpired` ends it. Owner reauthorization (`OwnerReauthorized`) has no command in S1-08, so `AwaitingReauthorization` ends by stop, scope exit or `ReauthorizationDeadlineExpired`. Details: [fencing-and-stop.md](fencing-and-stop.md).
+
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Preparing` | No | Launch Supervisor | Host capability probe & private workspace setup (timeout 30 s) |
@@ -151,7 +153,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 | `Reaping(Forced(StopRequested))` | `ScopeReaped` | All descendants gone | `Failed(Stopped)` | External intents remain independently tracked |
 | `Reaping(Forced(ProgressTimeout))` | `ScopeReaped` | All descendants gone | `Failed(ProgressTimeout)` | — |
 | `Reaping(Forced(NotReauthorized))` | `ScopeReaped` | All descendants gone | `Failed(NotReauthorized)` | — |
-| `Reaping` | `ReapDeadlineExpired` / `DaemonRestarted` | Scope cannot be confirmed empty | `Failed(ReapUnconfirmed)` | `RaiseIncident`; blocks automatic successor |
+| `Reaping` | `ReapDeadlineExpired` / `DaemonRestarted` | Scope cannot be confirmed empty | `Failed(ReapUnconfirmed)` | `RaiseIncident`; blocks automatic successor. Terminal for the machine, but the supervisor keeps it in the stop registry across restarts so an owner stop still fences and reaps its scope |
 | `Reaping` | `StopRequested` | — | unchanged | Already fenced; a repeated stop is idempotent |
 | `ExitedReportPending` | `ReportConsumed` | Valid report ingested by owning Attempt | `Completed` | Prevents invisible finished helpers |
 | `ExitedReportPending` | `ReportMissing` / `AckDeadlineExpired` | — | `Failed(ReportMissing)` | Surfaces loudly in `tomte why` |
@@ -162,7 +164,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 
 ### Generation fencing decision rule (`FenceTable`)
 
-The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4); S1-08 wraps it in the daemon's synchronization.
+The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4). `tomted::fence::FenceTable` holds it behind one mutex together with the per-Launch broker tokens and the listed dispatches; the broker's ordering point (`cross`) and the stop's fence are single critical sections on it ([fencing-and-stop.md](fencing-and-stop.md)). A listed dispatch has a `DispatchPhase`: `cross` lists it `Dispatching`; an authoritative outcome (`Applied`, `Rejected`) unlists it; an ambiguous end (timeout, lost response) moves it to `OutcomeUnknown`, which only `settle` unlists. Each Launch's launcher process is a `Launcher` in the supervisor: `NotSpawned` → `Running(pidfd)`, allowed only under the Launch's lock while the Launch is `Preparing`; `Running` → `Exited` (pidfd closed) once the exit is seen or the launcher reaped. A stop or restart probe treats the scope as possibly still being created while a `Running` launcher has not exited or anything holds the Launch's launcher lock.
 
 | Operation | Rule |
 |---|---|

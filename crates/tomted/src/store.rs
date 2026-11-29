@@ -1,5 +1,6 @@
 //! The SQLite WAL store: intent journal, task spec projection, display
-//! aliases and divergence records (ADR-0001 §1, §5).
+//! aliases, divergence records (ADR-0001 §1, §5) and the Launch registry
+//! (ADR-0002 §1).
 //!
 //! One `Store` owns the only connection, and the engine holds the state
 //! home's writer lock, so there is a single writer. Every write is one
@@ -19,8 +20,10 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod launches;
 mod recording;
 
+pub use launches::state_label;
 pub use recording::{
     Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
     gap_reason_text, guard_structured, guard_text, guard_value,
@@ -86,6 +89,28 @@ CREATE TABLE task_specs (
 CREATE TABLE task_aliases (
     alias   INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL UNIQUE
+) STRICT;
+",
+    r"
+-- One row per registered Launch, written before its scope is spawned
+-- (ADR-0002 §1). `state` and `terminal` are derived from the replayed events.
+CREATE TABLE launches (
+    launch_id  TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 0),
+    scope_unit TEXT NOT NULL UNIQUE,
+    manifest   TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    terminal   INTEGER NOT NULL CHECK (terminal IN (0, 1)),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE launch_events (
+    launch_id   TEXT NOT NULL REFERENCES launches(launch_id),
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    event       TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, seq)
 ) STRICT;
 ",
     r"
@@ -860,17 +885,21 @@ mod tests {
         assert!(raw(2, 1).is_err(), "one byte over the raw cap");
     }
 
-    /// A state home written by the S1-05 build (schema 1) opens with its
-    /// journal intact and gains the recording tables. The reverse is refused
-    /// by the `NewerSchema` check: an S1-05 build does not open schema 2.
+    /// A state home written by the S1-08 build (schema 2) opens with its
+    /// journal intact and gains the recording tables (schema 3). The reverse
+    /// is refused by the `NewerSchema` check: an S1-08 build does not open
+    /// schema 3.
     #[test]
-    fn schema_1_database_migrates_in_place() {
+    fn schema_2_database_migrates_in_place() {
+        assert_eq!(SCHEMA_VERSION, 3);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(MIGRATIONS[0]).unwrap();
-            conn.pragma_update(None, "user_version", 1).unwrap();
+            for migration in &MIGRATIONS[..2] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
             conn.execute(
                 "INSERT INTO task_aliases (task_id) VALUES ('tm-0000000000000001')",
                 [],

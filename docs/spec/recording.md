@@ -186,10 +186,10 @@ free-space floor still applies.
 
 ## Schema
 
-Migration 2 adds `excerpts`, `raw_records`, `recording_gaps`,
-`replay_capsules` and the two cap triggers. A schema 1 database migrates in
-place. An S1-05 build refuses a schema 2 database (`NewerSchema`) rather
-than misreading it.
+Migration 3 adds `excerpts`, `raw_records`, `recording_gaps`,
+`replay_capsules` and the two cap triggers. A schema 2 database (S1-08)
+migrates in place. An S1-08 build refuses a schema 3 database
+(`NewerSchema`) rather than misreading it.
 
 ## Not in S1-06
 

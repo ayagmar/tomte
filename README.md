@@ -61,8 +61,13 @@ unless the host has all of:
 - a systemd user manager (`systemd-run --user --scope`)
 - util-linux `setsid` and `git`
 
-Attach to a running Launch's terminal with `tomte attach <launch-id>`;
-`Ctrl-]` detaches without stopping it.
+`tomted serve --home <home> --repo <repo>` runs the daemon. Attach to a
+running Launch's terminal with `tomte attach <launch-id> --state-dir <home>`;
+`Ctrl-]` detaches without stopping it. `tomte stop <launch-id>` (or `--all`)
+fences the Launch's broker token and stops its scope without touching the
+state database, and reports what was fenced, what stopped, and which
+external outcomes are still unknown. If `tomted` itself is dead, `tomte stop`
+prints the exact `systemctl --user stop` command for the Launch's scope.
 
 ## License
 

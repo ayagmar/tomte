@@ -13,6 +13,12 @@
 //! - [`sandbox`]: the in-sandbox Landlock helper (`tomted sandbox-exec`).
 //! - [`workspace`]: the private Git clone.
 //!
+//! Linearized fencing and the independent stop (S1-08, ADR-0002 §4):
+//! - [`fence`]: the atomic fence table and broker tokens.
+//! - [`broker`]: each Launch's broker socket and the dispatch gate.
+//! - [`reconcile`]: restart probing of registered Launches by scope name.
+//! - [`daemon`] and [`control`]: `tomted serve` and its owner sockets.
+//!
 //! Data minimization (S1-06, ADR-0001 §5):
 //! - [`recorder`]: sanitized excerpts, opt-in raw records, the storage guard.
 //! - [`capsule`]: the versioned replay capsule format.
@@ -20,15 +26,20 @@
 //! Stdout is never written (workspace lints and `crates/tomted/clippy.toml`).
 
 pub mod backup;
+pub mod broker;
 pub mod capsule;
 pub mod codec;
+pub mod control;
+pub mod daemon;
 pub mod engine;
 pub mod error;
+pub mod fence;
 pub mod git;
 pub mod host;
 pub mod ids;
 pub mod manifest;
 pub mod quiescence;
+pub mod reconcile;
 pub mod recorder;
 pub mod sandbox;
 pub mod store;

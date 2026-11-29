@@ -4,24 +4,29 @@
 //!
 //! ```text
 //! prepare: probe host ── miss ──> Failed(IsolationUnsupported), nothing created
-//!          manifest + private clone + socket dir
-//! spawn:   PTY + attach bridge + readiness pipe; helper reports ready after
+//!          manifest + private clone + socket dir + token + broker socket
+//! spawn:   durable registration (when journaled) ── fail ──> nothing spawned
+//!          PTY + attach bridge + readiness pipe; helper reports ready after
 //!          sealing fds and enforcing Landlock ──> Running, Authorize
 //!          (exit before ready ──> Failed(IsolationUnsupported))
 //! wait:    leader exit ──> Revoke, reap scope ──> ExitedReportPending(Exited(code))
 //! stop:    Revoke, stop scope (SIGTERM, grace, SIGKILL) ──> Failed(Stopped)
 //! ```
 //!
-//! S1-07 keeps the Launch record and the fence table in memory; durable
-//! registration before spawn and the linearized fence arrive with S1-05 and
-//! S1-08.
+//! Every Launch lives in a shared cell, so [`Supervisor::stop`] works from
+//! any thread: it fences at the ordering point and stops the scope by its
+//! deterministic name, touching only memory and `systemctl`, never SQLite.
+//! Each applied event is sent to the optional [`JournalEntry`] channel in the
+//! order it was applied; the daemon's writer appends it when SQLite lets it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::io::Read;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -30,25 +35,37 @@ use std::time::{Duration, Instant};
 
 use std::os::unix::process::ExitStatusExt;
 
-use tomte_core::fence::{FenceRefusal, FenceTable};
-use tomte_core::ids::{AttemptId, Generation, LaunchId};
+use tomte_core::fence::{FenceEntry, FenceRefusal, FenceTable as FenceRule};
+use tomte_core::ids::{AttemptId, Generation, LaunchId, OpId, Quiescence};
 use tomte_core::launch::{
-    ATTACH_DIR, Launch, LaunchEffect, LaunchEvent, LaunchIncident, LaunchRefusal, LaunchState,
-    REAP_KILL_ESCALATION, REAP_TERM_GRACE, SETUP_TIMEOUT, attach_socket_file,
+    ATTACH_DIR, FailureReason, Launch, LaunchEffect, LaunchEvent, LaunchIncident, LaunchRefusal,
+    LaunchState, REAP_KILL_ESCALATION, REAP_TERM_GRACE, SETUP_TIMEOUT, attach_socket_file,
+    home_tag, scope_unit,
 };
 
 use crate::attach::Bridge;
+use crate::broker::{self, BROKER_SOCKET, Broker, Dispatcher, NoBrokerOps};
 use crate::cmd;
+use crate::fence::{FenceTable, InFlight};
 use crate::host::{self, HostTools, Unavailable};
 use crate::manifest::{
     IsolationManifest, LaunchDirs, ManifestError, ResourceLimits, validate_launch_id,
 };
 use crate::pty;
+use crate::quiescence;
+use crate::reconcile::{ScopeProbe, probe_scope};
 use crate::sandbox::READY;
 use crate::workspace;
 use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, pidfd_open, pidfd_send_signal, waitid,
+};
 
 const POLL: Duration = Duration::from_millis(25);
+
+/// How long spawn waits for the daemon's writer to make the registration
+/// durable before refusing to spawn.
+pub const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What to launch.
 #[derive(Debug, Clone)]
@@ -103,6 +120,19 @@ pub enum LaunchError {
     Refused(LaunchRefusal),
     /// The fence table refused authorization.
     Fence(FenceRefusal),
+    /// Durable registration failed; nothing was spawned.
+    Unregistered(String),
+    /// No Launch with this id is known to the supervisor.
+    UnknownLaunch(LaunchId),
+    /// The generation does not fit the store's signed 64-bit column.
+    GenerationOutOfRange(Generation),
+    /// A recorded scope unit is not this state home's name for the Launch.
+    ForeignUnit {
+        /// The recorded unit.
+        unit: String,
+        /// This home's unit for the Launch.
+        expected: String,
+    },
     /// Host I/O failed.
     Io(io::Error),
 }
@@ -120,6 +150,16 @@ impl fmt::Display for LaunchError {
             }
             Self::Refused(r) => write!(f, "launch event refused: {r:?}"),
             Self::Fence(r) => write!(f, "fence refused authorization: {r:?}"),
+            Self::Unregistered(err) => write!(f, "launch not durably registered: {err}"),
+            Self::UnknownLaunch(id) => write!(f, "unknown launch {id}"),
+            Self::GenerationOutOfRange(g) => {
+                write!(f, "generation {} is above {}", g.0, i64::MAX)
+            }
+            Self::ForeignUnit { unit, expected } => write!(
+                f,
+                "recorded scope unit {unit} is not this state home's ({expected}); \
+                 historical, never probed or stopped"
+            ),
             Self::Io(err) => err.fmt(f),
         }
     }
@@ -188,41 +228,149 @@ pub struct LaunchOutcome {
     pub pty_closed: bool,
 }
 
-type Fence = Arc<Mutex<FenceTable>>;
-
-fn lock(fence: &Fence) -> MutexGuard<'_, FenceTable> {
-    fence.lock().unwrap_or_else(PoisonError::into_inner)
+/// What the supervisor asks the daemon's SQLite writer to record, in the
+/// order it happened.
+#[derive(Debug)]
+pub enum JournalEntry {
+    /// Register a Launch in `Preparing`. Spawn waits for `durable` before
+    /// creating the scope.
+    Register {
+        /// The Launch in `Preparing`.
+        launch: Launch,
+        /// Its deterministic scope unit.
+        scope_unit: String,
+        /// The rendered manifest command line.
+        manifest: Vec<String>,
+        /// Answered once the registration committed, or failed.
+        durable: mpsc::Sender<Result<(), String>>,
+    },
+    /// An event the in-memory Launch accepted.
+    Event {
+        /// The Launch.
+        launch: LaunchId,
+        /// The event.
+        event: LaunchEvent,
+    },
 }
+
+/// What a stop did to the scope. On the wire: `reaped`, `already-gone`,
+/// `unconfirmed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScopeStop {
+    /// The scope was running and is now confirmed gone.
+    Reaped,
+    /// Neither a scope under the Launch's unit name nor a running launcher
+    /// existed when the stop began.
+    AlreadyGone,
+    /// The scope could not be confirmed gone within the reap deadlines.
+    Unconfirmed,
+}
+
+/// The independent stop path's report: what was fenced, what stopped, and
+/// which external outcomes stay unknown, each established separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReport {
+    /// The Launch.
+    pub launch: LaunchId,
+    /// Its generation.
+    pub generation: Generation,
+    /// The fence table holds `Fenced` for the Launch: no later broker call
+    /// crosses the ordering point.
+    pub fenced: bool,
+    /// The scope result.
+    pub scope: ScopeStop,
+    /// Dispatches that crossed the ordering point before the fence and had
+    /// no authoritative outcome: still running at the fence, or ended
+    /// ambiguously. Their intents stay `Executing`/`OutcomeUnknown` until an
+    /// authoritative observer settles them.
+    pub outcomes_unknown: Vec<OpId>,
+    /// The in-memory Launch state when the stop returned.
+    pub state: LaunchState,
+}
+
+/// One Launch as the supervisor sees it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchStatus {
+    /// The Launch record.
+    pub launch: Launch,
+    /// Its fence entry, if any.
+    pub fence: Option<FenceEntry>,
+    /// Its scope unit.
+    pub scope_unit: String,
+    /// Incidents raised.
+    pub incidents: Vec<LaunchIncident>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Registry = Arc<Mutex<BTreeMap<LaunchId, Arc<Cell>>>>;
 
 /// The supervisor for one daemon state directory.
 #[derive(Debug)]
 pub struct Supervisor {
-    tools: HostTools,
+    pub(crate) tools: HostTools,
     state_dir: PathBuf,
-    fence: Fence,
+    home: String,
+    fences: Arc<FenceTable>,
+    dispatcher: Arc<dyn Dispatcher>,
+    journal: Option<mpsc::Sender<JournalEntry>>,
+    registry: Registry,
 }
 
 impl Supervisor {
     /// A supervisor over `state_dir` (created `0700`). The fence table starts
-    /// empty: nothing is authorized until a Launch spawns.
+    /// empty: nothing is authorized until a Launch spawns, and no token from
+    /// an earlier daemon is known.
     pub fn new(tools: HostTools, state_dir: PathBuf) -> io::Result<Self> {
         workspace::private_dir(&state_dir.join(ATTACH_DIR))?;
         workspace::private_dir(&state_dir.join("launches"))?;
         Ok(Self {
             tools,
+            home: state_home_tag(&state_dir)?,
             state_dir,
-            fence: Arc::new(Mutex::new(FenceTable::at_startup())),
+            fences: FenceTable::at_startup(),
+            dispatcher: Arc::new(NoBrokerOps),
+            journal: None,
+            registry: Arc::default(),
         })
     }
 
-    /// A copy of the fence table.
-    pub fn fence_table(&self) -> FenceTable {
-        lock(&self.fence).clone()
+    /// Serves broker calls with `dispatcher`.
+    #[must_use]
+    pub fn with_dispatcher(mut self, dispatcher: Arc<dyn Dispatcher>) -> Self {
+        self.dispatcher = dispatcher;
+        self
+    }
+
+    /// Sends registrations and applied events to `journal`; spawn then
+    /// requires durable registration first.
+    #[must_use]
+    pub fn with_journal(mut self, journal: mpsc::Sender<JournalEntry>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// The fence table shared by the stop path and the broker gate.
+    pub fn fences(&self) -> &Arc<FenceTable> {
+        &self.fences
+    }
+
+    /// A copy of the fence rule.
+    pub fn fence_table(&self) -> FenceRule {
+        self.fences.rule()
     }
 
     /// The host directories a Launch would use.
     pub fn launch_dirs(&self, launch: &LaunchId) -> LaunchDirs {
         LaunchDirs::new(&self.state_dir.join("launches"), launch)
+    }
+
+    /// The scope unit a new Launch of this state home gets.
+    pub fn scope_unit(&self, launch: &LaunchId) -> String {
+        scope_unit(launch, &self.home)
     }
 
     /// The owner attach socket of `launch`.
@@ -232,10 +380,60 @@ impl Supervisor {
             .join(attach_socket_file(launch))
     }
 
-    /// Probes the host, builds the manifest and the private workspace. Fails
-    /// closed: on any probe miss nothing is created.
+    /// The host path of `launch`'s broker socket.
+    pub fn broker_socket(&self, launch: &LaunchId) -> PathBuf {
+        self.launch_dirs(launch).sock.join(BROKER_SOCKET)
+    }
+
+    /// Every Launch this supervisor knows, by id.
+    pub fn launches(&self) -> Vec<LaunchStatus> {
+        let cells: Vec<Arc<Cell>> = lock(&self.registry).values().cloned().collect();
+        let rule = self.fences.rule();
+        cells
+            .iter()
+            .map(|cell| {
+                let tracked = lock(&cell.tracked);
+                LaunchStatus {
+                    fence: rule.entry(tracked.launch.id()),
+                    launch: tracked.launch.clone(),
+                    scope_unit: cell.unit.clone(),
+                    incidents: tracked.incidents.clone(),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn cell(&self, launch: &LaunchId) -> Result<Arc<Cell>, LaunchError> {
+        lock(&self.registry)
+            .get(launch)
+            .cloned()
+            .ok_or_else(|| LaunchError::UnknownLaunch(launch.clone()))
+    }
+
+    fn new_cell(&self, launch: Launch, unit: String) -> Arc<Cell> {
+        Arc::new(Cell {
+            launcher_lock: self.launch_dirs(launch.id()).root.join(LAUNCHER_LOCK),
+            unit,
+            systemctl: self.tools.systemctl.clone(),
+            fences: Arc::clone(&self.fences),
+            tracked: Mutex::new(Tracked {
+                launch,
+                launcher: Launcher::NotSpawned,
+                incidents: Vec::new(),
+                journal: self.journal.clone(),
+            }),
+            broker: Mutex::new(None),
+        })
+    }
+
+    /// Probes the host, builds the manifest and the private workspace, mints
+    /// the Launch's token and binds its broker socket. Fails closed: on any
+    /// probe miss nothing is created.
     pub fn prepare(&self, spec: LaunchSpec) -> Result<PreparedLaunch, LaunchError> {
         validate_launch_id(&spec.launch)?;
+        if i64::try_from(spec.generation.0).is_err() {
+            return Err(LaunchError::GenerationOutOfRange(spec.generation));
+        }
         let launch = Launch::registered(spec.launch.clone(), spec.attempt, spec.generation);
         let host = match host::probe(self.tools.clone()) {
             Ok(host) => host,
@@ -250,110 +448,482 @@ impl Supervisor {
             }
         };
         let dirs = self.launch_dirs(&spec.launch);
+        let unit = self.scope_unit(&spec.launch);
         let manifest = IsolationManifest::tier1(
             &host,
             spec.launch.clone(),
+            unit.clone(),
             spec.generation,
             dirs.clone(),
             spec.command,
             spec.limits,
         )?;
         let attach_socket = self.attach_socket(&spec.launch);
-        if attach_socket.as_os_str().len() > crate::attach::MAX_SOCKET_PATH {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("attach socket path too long: {}", attach_socket.display()),
-            )
-            .into());
+        let broker_socket = dirs.sock.join(BROKER_SOCKET);
+        for socket in [&attach_socket, &broker_socket] {
+            if socket.as_os_str().len() > crate::attach::MAX_SOCKET_PATH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("socket path too long: {}", socket.display()),
+                )
+                .into());
+            }
         }
         workspace::create(&self.tools.git, &spec.source_repo, &dirs)?;
+        let token = self.fences.issue_token(&spec.launch, spec.generation)?;
+        broker::write_token(&dirs.sock, &token)?;
+        let broker = Broker::bind(
+            broker_socket,
+            spec.launch.clone(),
+            Arc::clone(&self.fences),
+            Arc::clone(&self.dispatcher),
+        )?;
         Ok(PreparedLaunch {
-            tracked: Tracked {
-                launch,
-                fence: Arc::clone(&self.fence),
-                systemctl: self.tools.systemctl.clone(),
-                incidents: Vec::new(),
-            },
+            cell: self.new_cell(launch, unit),
+            registry: Arc::clone(&self.registry),
+            broker,
             manifest,
             attach_socket,
         })
     }
-}
 
-/// The Launch record plus what its effects act on.
-#[derive(Debug)]
-struct Tracked {
-    launch: Launch,
-    fence: Fence,
-    systemctl: PathBuf,
-    incidents: Vec<LaunchIncident>,
-}
-
-impl Tracked {
-    fn unit(&self) -> String {
-        tomte_core::launch::scope_unit(self.launch.id())
-    }
-
-    /// Applies `event` and carries out its effects in the returned order.
-    fn step(&mut self, event: LaunchEvent) -> Result<(), LaunchError> {
-        let step = self.launch.apply(event).map_err(LaunchError::Refused)?;
-        self.launch = step.launch;
-        for effect in step.effects {
-            match effect {
-                LaunchEffect::Authorize(generation) => lock(&self.fence)
-                    .authorize(self.launch.id(), generation)
-                    .map_err(LaunchError::Fence)?,
-                LaunchEffect::Revoke(generation) => {
-                    lock(&self.fence).fence(self.launch.id(), generation);
-                }
-                LaunchEffect::SignalScope | LaunchEffect::ReapDescendants => self.stop_scope(),
-                LaunchEffect::RaiseIncident(incident) => self.incidents.push(incident),
-            }
+    /// Takes over a Launch replayed from SQLite after a restart, with the
+    /// scope unit recorded at its registration. A non-terminal Launch is
+    /// already past `DaemonRestarted`; a `Failed(ReapUnconfirmed)` one may
+    /// still have a live scope. Either becomes stoppable. Memory only: no
+    /// token is issued and no broker socket is bound, removed or changed,
+    /// since a recovered Launch can never dispatch again.
+    ///
+    /// A recorded unit that is not this state home's name for the Launch
+    /// (a database restored from another home) is historical: the Launch is
+    /// refused and its unit is never probed or signalled.
+    pub fn adopt(&self, launch: Launch, unit: String) -> Result<(), LaunchError> {
+        let expected = self.scope_unit(launch.id());
+        if unit != expected {
+            return Err(LaunchError::ForeignUnit { unit, expected });
         }
+        let id = launch.id().clone();
+        lock(&self.registry).insert(id, self.new_cell(launch, unit));
         Ok(())
     }
 
-    /// `systemctl --user stop`: SIGTERM to every process in the scope, then
-    /// SIGKILL after `TimeoutStopSec` ([`REAP_TERM_GRACE`]). Errors are not
-    /// fatal here: [`Tracked::confirm_reaped`] decides.
-    fn stop_scope(&self) {
-        let unit = self.unit();
-        if matches!(unit_state(&self.systemctl, &unit), Ok(UnitState::NotFound)) {
-            return;
-        }
-        let _ = cmd::run(
-            cmd::user_manager(&mut Command::new(&self.systemctl))
-                .args(["--user", "stop", "--", &unit]),
-            REAP_TERM_GRACE + REAP_KILL_ESCALATION,
-        );
+    /// The independent stop path. Fences `launch` at the ordering point,
+    /// then stops its scope by its deterministic unit name and waits until
+    /// both the scope and the launcher process are gone. It needs only
+    /// memory and `systemctl`: no SQLite read or write, so it works with the
+    /// writer locked or the state disk full. The applied `StopRequested` is
+    /// queued for the journal, not awaited.
+    pub fn stop(&self, launch: &LaunchId) -> Result<StopReport, LaunchError> {
+        Ok(self.cell(launch)?.stop())
     }
 
-    /// Polls up to [`REAP_KILL_ESCALATION`] until the scope unit is gone,
-    /// clearing a `failed` unit on the way.
-    fn wait_unit_gone(&self) -> bool {
-        let unit = self.unit();
-        let deadline = Instant::now() + REAP_KILL_ESCALATION;
-        loop {
-            match unit_state(&self.systemctl, &unit) {
-                Ok(UnitState::NotFound) => return true,
-                Ok(UnitState::Failed) => {
-                    let _ = cmd::run(
-                        cmd::user_manager(&mut Command::new(&self.systemctl)).args([
-                            "--user",
-                            "reset-failed",
-                            "--",
-                            &unit,
-                        ]),
-                        POLL * 40,
-                    );
+    /// [`Supervisor::stop`] for every Launch that may still have a scope:
+    /// non-terminal, or `Failed(ReapUnconfirmed)`.
+    pub fn stop_all(&self) -> Vec<StopReport> {
+        let cells: Vec<Arc<Cell>> = lock(&self.registry).values().cloned().collect();
+        cells
+            .iter()
+            .filter(|cell| may_have_scope(cell.launch().state()))
+            .map(|cell| cell.stop())
+            .collect()
+    }
+}
+
+/// The tag that makes this state home's scope units unique on the host
+/// (`tomte-launch-<id>-<tag>.scope`): a hash of its canonical path.
+pub fn state_home_tag(state_dir: &Path) -> io::Result<String> {
+    Ok(home_tag(
+        fs::canonicalize(state_dir)?.as_os_str().as_bytes(),
+    ))
+}
+
+/// Whether a Launch in `state` may still have a scope to stop.
+pub fn may_have_scope(state: LaunchState) -> bool {
+    match state {
+        LaunchState::Failed(FailureReason::ReapUnconfirmed) => true,
+        LaunchState::Completed | LaunchState::Failed(_) => false,
+        LaunchState::Preparing
+        | LaunchState::Running
+        | LaunchState::Unreachable(_)
+        | LaunchState::AwaitingReauthorization(_)
+        | LaunchState::Reaping(_)
+        | LaunchState::ExitedReportPending(_) => true,
+    }
+}
+
+/// The launcher lock file inside the Launch root (never mounted into the
+/// sandbox).
+pub const LAUNCHER_LOCK: &str = "launcher.lock";
+
+/// One Launch's shared record.
+#[derive(Debug)]
+pub(crate) struct Cell {
+    pub(crate) unit: String,
+    /// Held (`flock`) by the launcher and everything it starts until the
+    /// sandbox closes inherited descriptors, also across a daemon restart.
+    launcher_lock: PathBuf,
+    pub(crate) systemctl: PathBuf,
+    fences: Arc<FenceTable>,
+    tracked: Mutex<Tracked>,
+    broker: Mutex<Option<Broker>>,
+}
+
+/// The process the supervisor spawned to create the scope (`setsid` →
+/// `systemd-run` → `bwrap`). Moves from `None` to `Spawned` only under the
+/// cell lock and only while the Launch is `Preparing`, so once a stop has
+/// moved the Launch on, no launcher can start.
+///
+/// `NotSpawned → Running → Exited`; the pidfd is closed on `Exited`, so a
+/// long-running daemon keeps no descriptor per finished Launch. A launcher
+/// from before a restart is seen only through [`LAUNCHER_LOCK`].
+#[derive(Debug)]
+enum Launcher {
+    /// None was started by this daemon: not yet, never (stopped first), or
+    /// the Launch was adopted after a restart.
+    NotSpawned,
+    /// Started and not yet seen to exit; observed through its pidfd.
+    Running(OwnedFd),
+    /// Seen to exit (or reaped); the pidfd is closed.
+    Exited,
+}
+
+/// The Launch record and what its effects need. Guarded by the cell's
+/// mutex, which is never held across a scope stop or SQLite.
+#[derive(Debug)]
+struct Tracked {
+    launch: Launch,
+    launcher: Launcher,
+    incidents: Vec<LaunchIncident>,
+    journal: Option<mpsc::Sender<JournalEntry>>,
+}
+
+/// What applying one event did at the fence.
+#[derive(Debug, Default)]
+struct Applied {
+    /// `SignalScope` or `ReapDescendants` is due.
+    signal: bool,
+    /// The `Revoke` snapshot, taken before any scope I/O.
+    revoked: Option<Vec<InFlight>>,
+}
+
+impl Cell {
+    pub(crate) fn launch(&self) -> Launch {
+        lock(&self.tracked).launch.clone()
+    }
+
+    fn incidents(&self) -> Vec<LaunchIncident> {
+        lock(&self.tracked).incidents.clone()
+    }
+
+    /// Applies `event` and carries out its effects in the returned order:
+    /// authorization and revocation at the fence under the cell lock, then
+    /// the scope stop after releasing it.
+    pub(crate) fn step(&self, event: LaunchEvent) -> Result<(), LaunchError> {
+        self.step_if(|_| true, event).map(|_| ())
+    }
+
+    /// [`Cell::step`] only while the state is still `expected`; returns
+    /// whether the event was applied.
+    pub(crate) fn step_from(
+        &self,
+        expected: LaunchState,
+        event: LaunchEvent,
+    ) -> Result<bool, LaunchError> {
+        self.step_if(|state| state == expected, event)
+    }
+
+    fn step_if(
+        &self,
+        guard: impl FnOnce(LaunchState) -> bool,
+        event: LaunchEvent,
+    ) -> Result<bool, LaunchError> {
+        let Some(applied) = self.apply(guard, event)? else {
+            return Ok(false);
+        };
+        if applied.signal {
+            stop_scope(&self.systemctl, &self.unit);
+        }
+        Ok(true)
+    }
+
+    /// The fence half of a step: apply, journal, authorize or revoke, and
+    /// retire the broker socket once the Launch is fenced or terminal. No
+    /// scope I/O.
+    fn apply(
+        &self,
+        guard: impl FnOnce(LaunchState) -> bool,
+        event: LaunchEvent,
+    ) -> Result<Option<Applied>, LaunchError> {
+        let mut applied = Applied::default();
+        let retired = {
+            let mut tracked = lock(&self.tracked);
+            if !guard(tracked.launch.state()) {
+                return Ok(None);
+            }
+            let step = tracked.launch.apply(event).map_err(LaunchError::Refused)?;
+            tracked.launch = step.launch;
+            if let Some(journal) = &tracked.journal {
+                let _ = journal.send(JournalEntry::Event {
+                    launch: tracked.launch.id().clone(),
+                    event,
+                });
+            }
+            let id = tracked.launch.id().clone();
+            for effect in step.effects {
+                match effect {
+                    LaunchEffect::Authorize(generation) => self
+                        .fences
+                        .authorize(&id, generation)
+                        .map_err(LaunchError::Fence)?,
+                    LaunchEffect::Revoke(generation) => {
+                        applied
+                            .revoked
+                            .get_or_insert_with(Vec::new)
+                            .extend(self.fences.fence(&id, generation));
+                    }
+                    LaunchEffect::SignalScope | LaunchEffect::ReapDescendants => {
+                        applied.signal = true;
+                    }
+                    LaunchEffect::RaiseIncident(incident) => tracked.incidents.push(incident),
                 }
-                Ok(UnitState::Active | UnitState::Other) | Err(_) => {}
+            }
+            if applied.revoked.is_some() || tracked.launch.state().is_terminal() {
+                lock(&self.broker).take()
+            } else {
+                None
+            }
+        };
+        // Dropping the broker unbinds it; done outside the cell lock.
+        drop(retired);
+        Ok(Some(applied))
+    }
+
+    /// Starts the launcher, only while the Launch is still `Preparing`, and
+    /// hands it the broker socket. Under the cell lock, so it is ordered
+    /// against a stop: either the stop sees the launcher and waits for it,
+    /// or the launcher never starts.
+    fn spawn_launcher(
+        &self,
+        cmd: &mut Command,
+        ready: OwnedFd,
+        broker: Broker,
+    ) -> Result<Child, LaunchError> {
+        let mut tracked = lock(&self.tracked);
+        if tracked.launch.state() != LaunchState::Preparing {
+            return Err(LaunchError::Refused(LaunchRefusal::Terminal));
+        }
+        // The daemon's copy is closed by the spawn: only the launcher side
+        // holds the lock from here.
+        let held = quiescence::acquire_file(&self.launcher_lock)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut child =
+            cmd::spawn_inheriting(cmd::user_manager(cmd), [ready, OwnedFd::from(held)])?;
+        match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+            Ok(pidfd) => tracked.launcher = Launcher::Running(pidfd),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::from(err).into());
+            }
+        }
+        *lock(&self.broker) = Some(broker);
+        Ok(child)
+    }
+
+    /// Whether no launcher can still create the scope: the launcher this
+    /// daemon spawned has exited (checked with `WNOWAIT`, leaving the exit
+    /// status to the `Child` owner), and nothing holds [`LAUNCHER_LOCK`],
+    /// which also covers a launcher from before a restart.
+    pub(crate) fn launcher_quiescent(&self) -> bool {
+        {
+            let mut tracked = lock(&self.tracked);
+            let exited = match &tracked.launcher {
+                Launcher::NotSpawned | Launcher::Exited => true,
+                Launcher::Running(pidfd) => match waitid(
+                    WaitId::PidFd(pidfd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    // Already reaped by the `Child` owner.
+                    Err(err) => err == rustix::io::Errno::CHILD,
+                },
+            };
+            if !exited {
+                return false;
+            }
+            if let Launcher::Running(_) = tracked.launcher {
+                tracked.launcher = Launcher::Exited;
+            }
+        }
+        // An unreadable lock counts as held: unconfirmed, never gone.
+        matches!(
+            quiescence::probe_file(&self.launcher_lock, Duration::ZERO),
+            Ok(Quiescence::Confirmed)
+        )
+    }
+
+    /// The `Child` owner reaped the launcher: close its pidfd.
+    fn launcher_reaped(&self) {
+        lock(&self.tracked).launcher = Launcher::Exited;
+    }
+
+    /// SIGKILLs a launcher that has not created the scope yet.
+    fn kill_launcher(&self) {
+        if let Launcher::Running(pidfd) = &lock(&self.tracked).launcher {
+            let _ = pidfd_send_signal(pidfd, Signal::KILL);
+        }
+    }
+
+    /// Probes the scope by its unit. A unit that is not loaded while a
+    /// launcher may still create it is unidentifiable, not gone.
+    pub(crate) fn probe(&self) -> ScopeProbe {
+        match probe_scope(&self.systemctl, &self.unit) {
+            ScopeProbe::Gone if !self.launcher_quiescent() => {
+                ScopeProbe::Unidentifiable("launcher still running".into())
+            }
+            probe @ (ScopeProbe::Live | ScopeProbe::Gone | ScopeProbe::Unidentifiable(_)) => probe,
+        }
+    }
+
+    fn stop(&self) -> StopReport {
+        let launch = self.launch();
+        let (id, generation) = (launch.id().clone(), launch.generation());
+        // `StopRequested` fences where the state calls for it; a terminal
+        // Launch refuses it, which changes nothing here. The scope I/O is
+        // done below, after the snapshot.
+        let revoked = match self.apply(|_| true, LaunchEvent::StopRequested) {
+            Ok(Some(applied)) => applied.revoked,
+            Ok(None) | Err(_) => None,
+        };
+        // Fence unconditionally (sticky, idempotent) when the stop
+        // transition had no `Revoke`: `Preparing`, already reaping, or
+        // terminal. Either way the snapshot is taken before any scope I/O,
+        // and the broker socket is retired.
+        let mut unknown = match revoked {
+            Some(snapshot) => snapshot,
+            None => self.fences.fence(&id, generation),
+        };
+        drop(lock(&self.broker).take());
+        let scope = self.reap_scope();
+        // Calls that crossed before the fence and ended ambiguously during
+        // the reap stay unknown too.
+        unknown.extend(self.fences.in_flight(&id));
+        let mut outcomes_unknown: Vec<OpId> = Vec::new();
+        for f in unknown {
+            if !outcomes_unknown.contains(&f.op) {
+                outcomes_unknown.push(f.op);
+            }
+        }
+        StopReport {
+            fenced: matches!(self.fences.rule().entry(&id), Some(FenceEntry::Fenced(_))),
+            launch: id,
+            generation,
+            scope,
+            outcomes_unknown,
+            state: self.launch().state(),
+        }
+    }
+
+    /// Stops the scope and waits until it is gone and the launcher has
+    /// exited, so a scope still being created cannot appear after the
+    /// report. `AlreadyGone` only when neither existed when the stop began.
+    fn reap_scope(&self) -> ScopeStop {
+        let deadline = Instant::now() + REAP_TERM_GRACE + REAP_KILL_ESCALATION * 2;
+        let mut seen = !self.launcher_quiescent();
+        loop {
+            let present = !matches!(
+                unit_state(&self.systemctl, &self.unit),
+                Ok(UnitState::NotFound)
+            );
+            if present {
+                seen = true;
+                stop_scope(&self.systemctl, &self.unit);
+            }
+            let quiescent = self.launcher_quiescent();
+            if quiescent && wait_unit_gone(&self.systemctl, &self.unit) {
+                return if seen {
+                    ScopeStop::Reaped
+                } else {
+                    ScopeStop::AlreadyGone
+                };
+            }
+            if !quiescent && !present {
+                self.kill_launcher();
             }
             if Instant::now() >= deadline {
-                return false;
+                return ScopeStop::Unconfirmed;
             }
             thread::sleep(POLL);
         }
+    }
+
+    fn register(
+        &self,
+        journal: &mpsc::Sender<JournalEntry>,
+        manifest: &IsolationManifest,
+    ) -> Result<(), LaunchError> {
+        let (durable, done) = mpsc::channel();
+        let entry = JournalEntry::Register {
+            launch: self.launch(),
+            scope_unit: self.unit.clone(),
+            manifest: manifest
+                .command_line(None)
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+            durable,
+        };
+        journal
+            .send(entry)
+            .map_err(|_| LaunchError::Unregistered("journal writer gone".into()))?;
+        match done.recv_timeout(REGISTRATION_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(LaunchError::Unregistered(err)),
+            Err(_) => Err(LaunchError::Unregistered(format!(
+                "not durable within {REGISTRATION_TIMEOUT:?}"
+            ))),
+        }
+    }
+}
+
+/// `systemctl --user stop`: SIGTERM to every process in the scope, then
+/// SIGKILL after `TimeoutStopSec` ([`REAP_TERM_GRACE`]). Errors are not
+/// fatal here: [`wait_unit_gone`] decides.
+pub(crate) fn stop_scope(systemctl: &Path, unit: &str) {
+    if matches!(unit_state(systemctl, unit), Ok(UnitState::NotFound)) {
+        return;
+    }
+    let _ = cmd::run(
+        cmd::user_manager(&mut Command::new(systemctl)).args(["--user", "stop", "--", unit]),
+        REAP_TERM_GRACE + REAP_KILL_ESCALATION,
+    );
+}
+
+/// Polls up to [`REAP_KILL_ESCALATION`] until the scope unit is gone,
+/// clearing a `failed` unit on the way.
+pub(crate) fn wait_unit_gone(systemctl: &Path, unit: &str) -> bool {
+    let deadline = Instant::now() + REAP_KILL_ESCALATION;
+    loop {
+        match unit_state(systemctl, unit) {
+            Ok(UnitState::NotFound) => return true,
+            Ok(UnitState::Failed) => {
+                let _ = cmd::run(
+                    cmd::user_manager(&mut Command::new(systemctl)).args([
+                        "--user",
+                        "reset-failed",
+                        "--",
+                        unit,
+                    ]),
+                    POLL * 40,
+                );
+            }
+            Ok(UnitState::Active | UnitState::Other) | Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL);
     }
 }
 
@@ -405,18 +975,21 @@ pub fn unit_state(systemctl: &Path, unit: &str) -> io::Result<UnitState> {
     )
 }
 
-/// A Launch with its workspace ready and nothing spawned.
+/// A Launch with its workspace, token and broker socket ready and nothing
+/// spawned.
 #[derive(Debug)]
 pub struct PreparedLaunch {
-    tracked: Tracked,
+    cell: Arc<Cell>,
+    registry: Registry,
+    broker: Broker,
     manifest: IsolationManifest,
     attach_socket: PathBuf,
 }
 
 impl PreparedLaunch {
     /// The Launch record (`Preparing`).
-    pub fn launch(&self) -> &Launch {
-        &self.tracked.launch
+    pub fn launch(&self) -> Launch {
+        self.cell.launch()
     }
 
     /// The manifest the Launch will run under.
@@ -424,17 +997,26 @@ impl PreparedLaunch {
         &self.manifest
     }
 
-    /// Spawns the scope on a fresh PTY and waits for the sandbox helper to
+    /// Registers the Launch durably when the supervisor is journaled, then
+    /// spawns the scope on a fresh PTY and waits for the sandbox helper to
     /// report readiness, which it does only after sealing inherited
     /// descriptors and enforcing Landlock. Only then is the Launch `Running`
     /// and authorized. From the moment of spawn the returned or dropped
     /// [`RunningLaunch`] owns cleanup, so every error path stops the scope.
     pub fn spawn(self) -> Result<RunningLaunch, LaunchError> {
         let Self {
-            tracked,
+            cell,
+            registry,
+            broker,
             manifest,
             attach_socket,
         } = self;
+        let journal = lock(&cell.tracked).journal.clone();
+        if let Some(journal) = &journal {
+            cell.register(journal, &manifest)?;
+        }
+        // From here a stop can reach the Launch: before any launcher runs.
+        lock(&registry).insert(manifest.launch().clone(), Arc::clone(&cell));
         let pty = pty::open()?;
         let bridge = Bridge::start(pty.master, attach_socket.clone())?;
         let (ready_read, ready_write) = pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)?;
@@ -449,11 +1031,11 @@ impl PreparedLaunch {
                 .stdin(pty.slave.try_clone()?)
                 .stdout(pty.slave.try_clone()?)
                 .stderr(pty.slave);
-            cmd::spawn_inheriting(cmd::user_manager(&mut cmd), ready_write)?
+            cell.spawn_launcher(&mut cmd, ready_write, broker)?
             // `cmd` drops here, closing the daemon's copies of the slave.
         };
         let mut running = RunningLaunch {
-            tracked,
+            cell,
             child,
             bridge: Some(bridge),
             manifest,
@@ -461,8 +1043,10 @@ impl PreparedLaunch {
             settled: false,
         };
         match await_ready(ready_read) {
+            // A stop that landed during setup leaves the Launch terminal, so
+            // `ScopeSpawned` is refused and the drop tears the scope down.
             Readiness::Ready => {
-                running.tracked.step(LaunchEvent::ScopeSpawned)?;
+                running.cell.step(LaunchEvent::ScopeSpawned)?;
                 Ok(running)
             }
             // The cleanup result is carried in the error, never dropped: an
@@ -514,7 +1098,7 @@ const PTY_DRAIN: Duration = Duration::from_secs(5);
 /// A spawned Launch. Dropping it unsettled revokes and stops its scope.
 #[derive(Debug)]
 pub struct RunningLaunch {
-    tracked: Tracked,
+    cell: Arc<Cell>,
     child: Child,
     bridge: Option<Bridge>,
     manifest: IsolationManifest,
@@ -524,13 +1108,13 @@ pub struct RunningLaunch {
 
 impl RunningLaunch {
     /// The Launch record.
-    pub fn launch(&self) -> &Launch {
-        &self.tracked.launch
+    pub fn launch(&self) -> Launch {
+        self.cell.launch()
     }
 
     /// The state.
     pub fn state(&self) -> LaunchState {
-        self.tracked.launch.state()
+        self.cell.launch().state()
     }
 
     /// The host PID of the scope leader (`bwrap`).
@@ -554,18 +1138,22 @@ impl RunningLaunch {
     }
 
     /// Waits for the leader to exit, revokes, reaps the scope and returns the
-    /// outcome (`ExitedReportPending(Exited(code))` when reaped).
+    /// outcome (`ExitedReportPending(Exited(code))` when reaped). When the
+    /// independent stop path stopped the Launch first, the exit is the
+    /// stop's and the outcome is `Failed(Stopped)`.
     pub fn wait(mut self) -> Result<LaunchOutcome, LaunchError> {
         let status = self.child.wait()?;
+        self.cell.launcher_reaped();
         let code = exit_code(status);
-        self.tracked.step(LaunchEvent::ProcessExited(code))?;
+        self.cell
+            .step_from(LaunchState::Running, LaunchEvent::ProcessExited(code))?;
         self.settle(Some(code))
     }
 
-    /// Revokes, stops the scope (SIGTERM, grace, SIGKILL), reaps the leader
-    /// and returns the outcome (`Failed(Stopped)` when reaped).
+    /// Runs the independent stop path, reaps the leader and returns the
+    /// outcome (`Failed(Stopped)` when reaped).
     pub fn stop(mut self) -> Result<LaunchOutcome, LaunchError> {
-        self.tracked.step(LaunchEvent::StopRequested)?;
+        self.cell.stop();
         let code = self.reap_leader();
         self.settle(code)
     }
@@ -575,11 +1163,16 @@ impl RunningLaunch {
         let deadline = Instant::now() + REAP_KILL_ESCALATION;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(exit_code(status)),
+                Ok(Some(status)) => {
+                    self.cell.launcher_reaped();
+                    return Some(exit_code(status));
+                }
                 Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
                 Ok(None) | Err(_) => {
                     let _ = self.child.kill();
-                    return self.child.wait().ok().map(exit_code);
+                    let status = self.child.wait().ok()?;
+                    self.cell.launcher_reaped();
+                    return Some(exit_code(status));
                 }
             }
         }
@@ -588,18 +1181,24 @@ impl RunningLaunch {
     /// Confirms the scope gone within bounded time, then drains the PTY.
     /// When the scope is unconfirmed the PTY is not waited for.
     fn settle(&mut self, exit_code: Option<i32>) -> Result<LaunchOutcome, LaunchError> {
-        let reaped = self.tracked.wait_unit_gone();
+        let reaped = wait_unit_gone(&self.cell.systemctl, &self.cell.unit);
         self.settled = true;
-        self.tracked.step(if reaped {
-            LaunchEvent::ScopeReaped
-        } else {
-            LaunchEvent::ReapDeadlineExpired
-        })?;
+        let launch = self.cell.launch();
+        if let LaunchState::Reaping(_) = launch.state() {
+            self.cell.step_from(
+                launch.state(),
+                if reaped {
+                    LaunchEvent::ScopeReaped
+                } else {
+                    LaunchEvent::ReapDeadlineExpired
+                },
+            )?;
+        }
         let pty_closed = reaped && self.bridge.take().is_some_and(|b| b.join(PTY_DRAIN));
         Ok(LaunchOutcome {
-            launch: self.tracked.launch.clone(),
+            launch: self.cell.launch(),
             exit_code,
-            incidents: self.tracked.incidents.clone(),
+            incidents: self.cell.incidents(),
             pty_closed,
         })
     }
@@ -611,19 +1210,16 @@ impl RunningLaunch {
     /// [`REAP_KILL_ESCALATION`] for the unit, then [`PTY_DRAIN`].
     fn teardown(&mut self) -> Teardown {
         self.settled = true;
-        let (id, generation) = (
-            self.tracked.launch.id().clone(),
-            self.tracked.launch.generation(),
-        );
-        lock(&self.tracked.fence).fence(&id, generation);
-        self.tracked.stop_scope();
+        let launch = self.cell.launch();
+        self.cell.fences.fence(launch.id(), launch.generation());
+        stop_scope(&self.cell.systemctl, &self.cell.unit);
         let exit_code = self.reap_leader();
-        let scope = if self.tracked.wait_unit_gone() {
+        let scope = if wait_unit_gone(&self.cell.systemctl, &self.cell.unit) {
             ScopeCleanup::Reaped {
                 pty_closed: self.bridge.take().is_some_and(|b| b.join(PTY_DRAIN)),
             }
         } else {
-            self.tracked
+            lock(&self.cell.tracked)
                 .incidents
                 .push(LaunchIncident::ScopeUnconfirmed);
             ScopeCleanup::Unconfirmed
@@ -635,8 +1231,8 @@ impl RunningLaunch {
     /// both events, so a refusal is not expected; if one happens the Launch
     /// is returned as it stands rather than losing the cleanup result.
     fn fail_setup(&mut self, event: LaunchEvent) -> Launch {
-        let _ = self.tracked.step(event);
-        self.tracked.launch.clone()
+        let _ = self.cell.step(event);
+        self.cell.launch()
     }
 }
 

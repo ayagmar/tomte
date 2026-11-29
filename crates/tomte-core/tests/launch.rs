@@ -358,3 +358,22 @@ fn launch_ids_must_be_unit_safe() {
         );
     }
 }
+
+/// Two state homes on one host using the same Launch id get different
+/// scope units, so one daemon can never probe or stop the other's Launch;
+/// the same home always derives the same unit.
+#[test]
+fn scope_units_are_unique_per_state_home() {
+    use tomte_core::launch::{home_tag, scope_unit};
+    let id = LaunchId::new("L1").unwrap();
+    let (a, b) = (
+        home_tag(b"/home/o/.local/state/tomte"),
+        home_tag(b"/srv/tomte"),
+    );
+    assert_ne!(scope_unit(&id, &a), scope_unit(&id, &b));
+    assert_eq!(
+        scope_unit(&id, &a),
+        scope_unit(&id, &home_tag(b"/home/o/.local/state/tomte"))
+    );
+    assert_eq!(a.len(), 16);
+}

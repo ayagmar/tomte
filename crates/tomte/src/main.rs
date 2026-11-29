@@ -1,13 +1,15 @@
 //! Tomte command-line interface.
 //!
-//! In S1-05 the CLI runs the `tomted` engine in-process: each command takes
-//! the state home's single-writer lock, which is a daemon start, so it
-//! reconciles unresolved intents before doing anything else.
+//! The task commands run the `tomted` engine in-process: each takes the state
+//! home's single-writer lock, which is a daemon start, so it reconciles
+//! unresolved intents before doing anything else. `stop` and `attach` talk
+//! to a running `tomted serve` over its owner sockets and open no store.
 
 // The CLI is the one binary that talks to a human on stdout and stderr.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod attach;
+mod stop;
 
 use std::env;
 use std::ffi::OsString;
@@ -67,6 +69,19 @@ enum Command {
     Restore {
         /// Backup directory.
         src: PathBuf,
+    },
+    /// Fence and stop a Launch (or all) through tomted's owner stop socket,
+    /// without touching the state database.
+    Stop {
+        /// The Launch id; omit with --all.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        launch: Option<String>,
+        /// Stop every non-terminal Launch.
+        #[arg(long)]
+        all: bool,
+        /// Print the daemon's JSON answer.
+        #[arg(long)]
+        json: bool,
     },
     /// Attach this terminal to a running Launch; `Ctrl-]` detaches.
     Attach {
@@ -148,6 +163,10 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         Some(home) => home,
         None => default_home()?,
     };
+    // Stop talks to the daemon's stop socket; it opens no store.
+    if let Command::Stop { launch, json, .. } = &cli.command {
+        return Ok(stop::run(&home, launch.as_deref(), *json));
+    }
     let mut config = Config::new(home, cli.repo);
     config.quiescence_wait = Duration::from_millis(cli.quiescence_wait_ms);
     if let Command::Restore { src } = &cli.command {
@@ -232,7 +251,9 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         }
         // Handled above: restore runs before an engine is opened, attach
         // without one.
-        Command::Restore { .. } | Command::Attach { .. } => Ok(ExitCode::SUCCESS),
+        Command::Restore { .. } | Command::Attach { .. } | Command::Stop { .. } => {
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

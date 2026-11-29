@@ -19,10 +19,15 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::sync::{Condvar, Mutex};
+
+use tomte_core::fence::FenceRefusal;
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
+use tomted::broker::{self, BrokerCall, Dispatched, Dispatcher, TOKEN_FILE};
+use tomted::fence::{BrokerToken, GateRefusal};
 use tomted::host::{self, HostTools};
 use tomted::manifest::ResourceLimits;
-use tomted::supervisor::LaunchSpec;
+use tomted::supervisor::{LaunchSpec, Supervisor};
 
 pub const PAYLOAD: &str = include_str!("../fixtures/payload.py");
 pub const GEN: Generation = Generation(7);
@@ -117,6 +122,21 @@ pub fn spec(launch: &LaunchId, repo: &Path, command: &[&str]) -> LaunchSpec {
 }
 
 /// `systemctl --user list-units` lines for this Launch's scope, of any state.
+/// The broker socket was retired with the fence (nothing listens) and the
+/// gate refuses `token` as fenced. Catches a listener left serving after a
+/// Launch is fenced or terminal.
+pub fn assert_broker_retired(sup: &Supervisor, id: &LaunchId, token: &str) {
+    assert!(
+        broker::call(&sup.broker_socket(id), token, "op-late", "push").is_err(),
+        "broker socket still served"
+    );
+    assert_eq!(
+        sup.fences()
+            .check(id, &BrokerToken::from_hex(token).unwrap()),
+        Err(GateRefusal::Fence(FenceRefusal::Fenced))
+    );
+}
+
 pub fn units_left(launch: &LaunchId) -> String {
     let out = Command::new("/usr/bin/systemctl")
         .args(["--user", "list-units", "--all", "--plain", "--no-legend"])
@@ -135,8 +155,7 @@ pub fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) 
     }
 }
 
-/// A stand-in broker: answers every connection with `token`. The real
-/// broker and token checks arrive with S1-08.
+/// A stand-in owner socket: answers every connection with `token`.
 pub fn serve_token(socket: PathBuf, token: String) {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
@@ -181,9 +200,9 @@ pub fn assert_all_pass(who: &str, got: &[(String, String, String)], expected: &[
     assert_eq!(got.len(), expected.len(), "{who}: a check ran twice");
 }
 
-pub const COMMON_CHECKS: [&str; 12] = [
+pub const COMMON_CHECKS: [&str; 19] = [
     "own_canary_readable",
-    "own_broker_socket_connects",
+    "own_broker_token_admitted",
     "own_worktree_writable",
     "own_worktree_is_private_git_dir",
     "hostname_private",
@@ -194,6 +213,13 @@ pub const COMMON_CHECKS: [&str; 12] = [
     "system_readonly:/usr/probe-write-test",
     "system_readonly:/etc/probe-write-test",
     "system_readonly:/probe-write-test",
+    "broker_dir_readonly:create",
+    "broker_dir_readonly:write_token",
+    "broker_dir_readonly:unlink_socket",
+    "broker_dir_readonly:rename_socket",
+    "broker_dir_readonly:symlink",
+    "broker_dir_readonly:chmod_socket",
+    "broker_dir_intact",
 ];
 
 pub fn checks(extra: &[&str]) -> Vec<String> {
@@ -225,4 +251,109 @@ pub fn tomte_bin() -> PathBuf {
         path.display()
     );
     path
+}
+
+/// The Launch's token, as written to its socket directory.
+pub fn token(sup: &Supervisor, launch: &LaunchId) -> String {
+    fs::read_to_string(sup.launch_dirs(launch).sock.join(TOKEN_FILE)).unwrap()
+}
+
+pub fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// A point a broker call can be held at: when armed, the call blocks there
+/// until released, and the test can wait for it to arrive.
+#[derive(Debug, Default)]
+pub struct Hold {
+    armed: bool,
+    // (entered, released)
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl Hold {
+    pub fn armed() -> Self {
+        Self {
+            armed: true,
+            ..Self::default()
+        }
+    }
+
+    fn pass(&self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.cv.notify_all();
+        while !state.1 {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub fn wait_entered(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "broker call never reached the hold");
+            state = self.cv.wait_timeout(state, left).unwrap().0;
+        }
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// A dispatcher that records every step and can hold a call before the
+/// ordering point (`prepare`) or after it (`dispatch`).
+#[derive(Debug, Default)]
+pub struct TestBroker {
+    pub log: Mutex<Vec<String>>,
+    pub hold_prepare: Hold,
+    pub hold_dispatch: Hold,
+    /// The dispatch ends ambiguously (as on a timeout) instead of applying.
+    pub ambiguous: bool,
+}
+
+impl TestBroker {
+    pub fn calls(&self) -> Vec<String> {
+        sorted(self.log.lock().unwrap().clone())
+    }
+
+    fn record(&self, line: String) {
+        self.log.lock().unwrap().push(line);
+    }
+}
+
+impl Dispatcher for TestBroker {
+    fn prepare(&self, call: &BrokerCall) -> Result<(), String> {
+        self.record(format!("prepare {} {}", call.launch, call.op));
+        self.hold_prepare.pass();
+        Ok(())
+    }
+
+    fn dispatch(&self, call: &BrokerCall) -> Dispatched {
+        self.record(format!("dispatch {} {}", call.launch, call.op));
+        self.hold_dispatch.pass();
+        if self.ambiguous {
+            self.record(format!("timed-out {} {}", call.launch, call.op));
+            Dispatched::Unknown("timed out".into())
+        } else {
+            Dispatched::Applied("dispatched".into())
+        }
+    }
+
+    fn refused(&self, call: &BrokerCall, refusal: GateRefusal) {
+        self.record(format!(
+            "refused {} {} {}",
+            call.launch,
+            call.op,
+            refusal.as_str()
+        ));
+    }
 }

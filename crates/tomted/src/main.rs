@@ -1,13 +1,14 @@
 //! Tomte daemon. Stdout is reserved for protocol output, so printing macros
 //! stay denied here (workspace lints); diagnostics go to stderr.
 //!
-//! In S1-05 the store engine (`tomted` library) runs in-process under the
-//! state home's single-writer lock, driven by the `tomte` CLI; the
-//! long-running daemon and its control socket arrive with S1-08 and S1-10.
+//! `tomted serve` runs the long-running daemon (Launch supervisor, owner stop
+//! socket, restart reconciliation). The task commands still run the store
+//! engine in-process from the `tomte` CLI under the same writer lock.
 
 use std::io::Write;
 use std::process::ExitCode;
 
+use tomted::daemon;
 use tomted::sandbox::{self, HelperError};
 
 fn main() -> ExitCode {
@@ -20,11 +21,32 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => fail(&err),
         },
+        Some("serve") => serve(args),
         _ => {
             let _ = tomte_core::VERSION;
             ExitCode::SUCCESS
         }
     }
+}
+
+fn serve(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let helper = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => return message(&format!("cannot locate tomted: {err}"), 1),
+    };
+    let config = match daemon::parse_args(args, helper) {
+        Ok(config) => config,
+        Err(err) => return message(&format!("serve: {err}"), 2),
+    };
+    match daemon::serve(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => message(&err.to_string(), 1),
+    }
+}
+
+fn message(text: &str, code: u8) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "tomted: {text}");
+    ExitCode::from(code)
 }
 
 fn fail(err: &HelperError) -> ExitCode {

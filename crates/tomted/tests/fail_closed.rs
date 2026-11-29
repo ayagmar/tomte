@@ -11,9 +11,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use common::*;
-use tomte_core::launch::{FailureReason, LaunchState};
+use tomte_core::ids::AttemptId;
+use tomte_core::launch::{FailureReason, Launch, LaunchEvent, LaunchState, scope_unit};
 use tomted::host::{HostTools, Requirement};
-use tomted::supervisor::{LaunchError, Supervisor};
+use tomted::supervisor::{LaunchError, Supervisor, state_home_tag};
 
 /// Scenario 12c: with a requirement simulated unavailable, `prepare` fails
 /// closed: the Launch is `Failed(IsolationUnsupported)`, no workspace or
@@ -109,4 +110,30 @@ fn attach_to_absent_launch_fails() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
+}
+
+/// A database restored from another state home records that home's scope
+/// units. Adoption refuses such a unit as historical: the Launch never
+/// enters the stop registry, so its unit (possibly another daemon's live
+/// Launch) is never probed or stopped, while the same Launch with this
+/// home's unit is adopted. Catches a restart that trusts any recorded unit.
+#[test]
+fn foreign_scope_unit_is_never_adopted() {
+    let tmp = TempDir::new("foreign");
+    let other = TempDir::new("other-home");
+    let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
+    let id = launch_id("F");
+    let launch = Launch::registered(id.clone(), AttemptId::new("att").unwrap(), GEN)
+        .apply(LaunchEvent::DaemonRestarted)
+        .unwrap()
+        .launch;
+    let foreign = scope_unit(&id, &state_home_tag(other.path()).unwrap());
+    assert!(matches!(
+        sup.adopt(launch.clone(), foreign),
+        Err(LaunchError::ForeignUnit { .. })
+    ));
+    assert!(matches!(sup.stop(&id), Err(LaunchError::UnknownLaunch(_))));
+    assert!(sup.stop_all().is_empty());
+    sup.adopt(launch, sup.scope_unit(&id)).unwrap();
+    assert_eq!(sup.launches().len(), 1);
 }

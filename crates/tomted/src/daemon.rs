@@ -1,0 +1,315 @@
+//! `tomted serve`: the long-running daemon (ADR-0002 §1, §4).
+//!
+//! ```text
+//! start:  engine (writer lock, intent recovery)
+//!         every open Launch gets DaemonRestarted, durably, and is adopted
+//!         with a fresh, empty fence table (all old tokens denied)
+//!         writer thread  <── JournalEntry channel ── supervisor
+//!         stop.sock thread (memory + systemctl only)
+//!         one reconciler thread per adopted Launch (scope probe by name)
+//!         owner.sock on the main thread (start: register, then spawn)
+//! ```
+//!
+//! The writer thread owns the engine and appends Launch events in the order
+//! they were applied. When SQLite refuses a write (writer locked, disk
+//! full) it retries; nothing else waits for it except a spawn, which needs
+//! its registration to be durable first.
+
+use std::fs::{self, Permissions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tomte_core::ids::{AttemptId, Generation, LaunchId};
+
+use crate::control::{
+    CONTROL_DIR, MAX_REQUEST, StopAnswer, error_json, owner_socket, status_json, stop_socket,
+};
+use crate::engine::{Config, Engine};
+use crate::error::{Error, Result, io_at};
+use crate::host::HostTools;
+use crate::manifest::ResourceLimits;
+use crate::reconcile::Deadlines;
+use crate::supervisor::{JournalEntry, LaunchSpec, Supervisor};
+use crate::workspace;
+
+/// Pause between attempts to append a journal entry SQLite refused.
+const WRITE_RETRY: Duration = Duration::from_millis(500);
+
+/// Daemon settings.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// The state home: database, locks, Launch directories, control sockets.
+    pub home: PathBuf,
+    /// The managed repository; Launch workspaces are cloned from it.
+    pub repo: PathBuf,
+    /// Host tools.
+    pub tools: HostTools,
+    /// Restart reconciliation deadlines.
+    pub deadlines: Deadlines,
+}
+
+/// Writes one line to stderr; the daemon never writes stdout.
+pub(crate) fn log(message: &str) {
+    let _ = writeln!(io::stderr(), "tomted: {message}");
+}
+
+/// Runs the daemon. Returns only when startup fails.
+pub fn serve(config: DaemonConfig) -> Result<()> {
+    let DaemonConfig {
+        home,
+        repo,
+        tools,
+        deadlines,
+    } = config;
+    let mut engine = Engine::open(Config::new(home.clone(), repo.clone()))?;
+    let restarted = engine.restart_launches()?;
+    let (journal, entries) = mpsc::channel();
+    let sup = Arc::new(
+        Supervisor::new(tools, home.clone())
+            .map_err(io_at(&home))?
+            .with_journal(journal),
+    );
+    thread::spawn(move || writer(engine, &entries));
+
+    // The stop socket is bound before anything a Launch could have touched;
+    // restart never rebinds broker sockets. Adoption is memory only, so it
+    // cannot fail on anything a Launch controls, and it completes before the
+    // stop loop serves: `stop-all` never misses an adopted Launch.
+    let control_dir = home.join(CONTROL_DIR);
+    workspace::private_dir(&control_dir).map_err(io_at(&control_dir))?;
+    let stop = bind(&stop_socket(&home))?;
+    let mut adopted = Vec::new();
+    for (launch, unit) in restarted {
+        match sup.adopt(launch.clone(), unit) {
+            Ok(()) => adopted.push(launch),
+            Err(err) => log(&format!("{}: not adopted: {err}", launch.id())),
+        }
+    }
+    {
+        let sup = Arc::clone(&sup);
+        thread::spawn(move || serve_stop(&stop, &sup));
+    }
+    for launch in adopted {
+        if launch.state().is_terminal() {
+            continue;
+        }
+        let sup = Arc::clone(&sup);
+        thread::spawn(move || match sup.reconcile(launch.id(), deadlines) {
+            Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
+            Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
+        });
+    }
+    let owner = bind(&owner_socket(&home))?;
+    log(&format!("serving {}", home.display()));
+    for conn in owner.incoming() {
+        let Ok(conn) = conn else { continue };
+        let (sup, repo) = (Arc::clone(&sup), repo.clone());
+        // A start waits for the sandbox to come up, so each runs apart.
+        thread::spawn(move || {
+            let _ = answer(conn, |line| owner_request(line, &sup, &repo));
+        });
+    }
+    Ok(())
+}
+
+/// How long the stop loop waits on one client's request line or answer.
+const STOP_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The stop socket's loop, on its own thread from startup: one request at a
+/// time, served on this thread, so the stop path never needs a new thread
+/// or anything another component holds.
+fn serve_stop(listener: &UnixListener, sup: &Supervisor) {
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        let _ = conn.set_read_timeout(Some(STOP_CLIENT_TIMEOUT));
+        let _ = conn.set_write_timeout(Some(STOP_CLIENT_TIMEOUT));
+        let _ = answer(conn, |line| stop_request(line, sup));
+    }
+}
+
+/// Binds an owner socket (`0600`), replacing the file a killed daemon left:
+/// the writer lock proves no other daemon serves this home.
+fn bind(path: &Path) -> Result<UnixListener> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(io_at(path)(err)),
+        Ok(()) | Err(_) => {}
+    }
+    let listener = UnixListener::bind(path).map_err(io_at(path))?;
+    fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(io_at(path))?;
+    Ok(listener)
+}
+
+fn answer(conn: UnixStream, handler: impl FnOnce(&str) -> Value) -> io::Result<()> {
+    let mut writer = conn.try_clone()?;
+    let mut line = String::new();
+    BufReader::new(conn.take(MAX_REQUEST)).read_line(&mut line)?;
+    let reply = handler(line.trim_end());
+    writer.write_all(format!("{reply}\n").as_bytes())
+}
+
+/// The stop socket: memory and `systemctl` only, never the engine.
+fn stop_request(line: &str, sup: &Supervisor) -> Value {
+    let mut words = line.split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("stop"), Some(id), None) => match LaunchId::new(id) {
+            Err(err) => error_json(Error::from(err)),
+            Ok(id) => match sup.stop(&id) {
+                Ok(report) => StopAnswer::reports([&report]).to_json(),
+                Err(err) => error_json(err),
+            },
+        },
+        (Some("stop-all"), None, None) => StopAnswer::reports(&sup.stop_all()).to_json(),
+        (Some("status"), None, None) => {
+            let launches: Vec<Value> = sup.launches().iter().map(status_json).collect();
+            json!({ "launches": launches })
+        }
+        _ => error_json("expected `stop <launch-id>`, `stop-all` or `status`"),
+    }
+}
+
+/// `start` request body.
+#[derive(Debug, Deserialize)]
+struct StartRequest {
+    launch: String,
+    attempt: String,
+    generation: u64,
+    command: Vec<String>,
+}
+
+/// The owner socket: `start <json>` registers, spawns and watches a Launch.
+fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
+    let Some(body) = line.strip_prefix("start ") else {
+        return error_json("expected `start <json>`");
+    };
+    let start: StartRequest = match serde_json::from_str(body) {
+        Ok(start) => start,
+        Err(err) => return error_json(format!("bad start request: {err}")),
+    };
+    let ids = LaunchId::new(start.launch).and_then(|l| Ok((l, AttemptId::new(start.attempt)?)));
+    let (launch, attempt) = match ids {
+        Ok(ids) => ids,
+        Err(err) => return error_json(Error::from(err)),
+    };
+    let spec = LaunchSpec {
+        launch,
+        attempt,
+        generation: Generation(start.generation),
+        source_repo: repo.to_path_buf(),
+        command: start.command.into_iter().map(Into::into).collect(),
+        limits: ResourceLimits::default(),
+    };
+    let running = match sup.prepare(spec).and_then(|prepared| prepared.spawn()) {
+        Ok(running) => running,
+        Err(err) => return error_json(err),
+    };
+    let reply = json!({
+        "started": running.launch().id().as_str(),
+        "scope_unit": running.scope_unit(),
+        "broker_socket": sup.broker_socket(running.launch().id()),
+    });
+    thread::spawn(move || {
+        let id = running.launch().id().clone();
+        match running.wait() {
+            Ok(outcome) => log(&format!("{id} ended: {:?}", outcome.launch.state())),
+            Err(err) => log(&format!("{id}: {err}")),
+        }
+    });
+    reply
+}
+
+/// Appends journal entries in order. A write SQLite refuses for a reason
+/// that may pass (busy writer, full disk) is retried; one the core refuses
+/// is dropped and logged, because retrying cannot change the answer.
+fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
+    for entry in entries {
+        match entry {
+            JournalEntry::Register {
+                launch,
+                scope_unit,
+                manifest,
+                durable,
+            } => {
+                let result = engine
+                    .register_launch(&launch, &scope_unit, &manifest)
+                    .map_err(|err| err.to_string());
+                let _ = durable.send(result);
+            }
+            JournalEntry::Event { launch, event } => {
+                let mut attempts = 0u64;
+                loop {
+                    match engine.record_launch_event(&launch, event) {
+                        Ok(_) => break,
+                        Err(err @ (Error::Admission(_) | Error::NotFound(_))) => {
+                            log(&format!("journal dropped {launch} {event:?}: {err}"));
+                            break;
+                        }
+                        Err(err) => {
+                            if attempts.is_multiple_of(20) {
+                                log(&format!("journal retrying {launch} {event:?}: {err}"));
+                            }
+                            attempts = attempts.saturating_add(1);
+                            thread::sleep(WRITE_RETRY);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `tomted serve` arguments: `--home H --repo R [--tool name=path]...
+/// [--scope-probe-deadline-ms N] [--reauthorization-deadline-ms N]`.
+pub fn parse_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    helper: PathBuf,
+) -> std::result::Result<DaemonConfig, String> {
+    let mut home = None;
+    let mut repo = None;
+    let mut tools = HostTools::system(helper);
+    let mut deadlines = Deadlines::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or("non-UTF-8 flag")?.to_owned();
+        let mut value = || args.next().ok_or(format!("{flag} needs a value"));
+        let ms = |v: std::ffi::OsString| {
+            v.to_str()
+                .and_then(|s| s.parse().ok())
+                .map(Duration::from_millis)
+                .ok_or(format!("{flag} needs milliseconds"))
+        };
+        match flag.as_str() {
+            "--home" => home = Some(PathBuf::from(value()?)),
+            "--repo" => repo = Some(PathBuf::from(value()?)),
+            "--scope-probe-deadline-ms" => deadlines.scope_probe = ms(value()?)?,
+            "--reauthorization-deadline-ms" => deadlines.reauthorization = ms(value()?)?,
+            "--tool" => {
+                let spec = value()?;
+                let spec = spec.to_str().ok_or("non-UTF-8 --tool")?;
+                let (name, path) = spec.split_once('=').ok_or("--tool needs name=path")?;
+                let path = PathBuf::from(path);
+                match name {
+                    "bwrap" => tools.bwrap = path,
+                    "systemd-run" => tools.systemd_run = path,
+                    "systemctl" => tools.systemctl = path,
+                    "setsid" => tools.setsid = path,
+                    "git" => tools.git = path,
+                    other => return Err(format!("unknown tool {other}")),
+                }
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(DaemonConfig {
+        home: home.ok_or("--home is required")?,
+        repo: repo.ok_or("--repo is required")?,
+        tools,
+        deadlines,
+    })
+}
