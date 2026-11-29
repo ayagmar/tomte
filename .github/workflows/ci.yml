@@ -27,9 +27,31 @@ jobs:
         run: rustup toolchain install
       - name: Install mold
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      # Caches dependency builds (rusqlite's bundled SQLite included) keyed on
+      # the toolchain and Cargo.lock. Only main saves, so PRs reuse it read-only.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-deny@0.21.0,cargo-nextest@0.9.146
+          tool: cargo-deny@0.21.0,cargo-nextest@0.9.146,cargo-machete@0.10.1,typos@1.52.2
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: actionlint
+        run: actionlint
+      - name: typos
+        run: typos
+      - name: cargo machete
+        run: cargo machete
       - name: cargo fmt
         run: cargo fmt --check
       - name: cargo clippy
@@ -47,13 +69,13 @@ jobs:
       - name: Tier-1 isolation tests not run on this runner
         run: |
           echo "::notice::tier1 isolation tests (Scenario 5) excluded: runner lacks Landlock ABI 6 and a user systemd manager"
+      # Reuses the target dir the tests just built. rust-cache never restores
+      # workspace crates, so these binaries were linked in this run.
       - name: Binaries are linked by mold
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/mold-check
         run: |
           cargo build --workspace --bins --locked
           for bin in tomte tomted; do
-            readelf -p .comment "$CARGO_TARGET_DIR/debug/$bin" | grep -q mold \
+            readelf -p .comment "target/debug/$bin" | grep -q mold \
               || { echo "$bin was not linked by mold"; exit 1; }
           done
 
