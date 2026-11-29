@@ -47,6 +47,20 @@ tomte restore ./tomte-backup    # into an empty state home and repository
 The storage layout and crash recovery are described in
 [docs/spec/store.md](docs/spec/store.md).
 
+## Host requirements
+
+`tomted` runs each agent Launch in its own sandbox and refuses to start one
+unless the host has all of:
+
+- Linux with Landlock ABI 6 or later (Linux 6.12+), which scopes abstract
+  unix sockets and signals to the Launch
+- unprivileged user namespaces and `bwrap` (bubblewrap)
+- a systemd user manager (`systemd-run --user --scope`)
+- util-linux `setsid` and `git`
+
+Attach to a running Launch's terminal with `tomte attach <launch-id>`;
+`Ctrl-]` detaches without stopping it.
+
 ## License
 
 Licensed under either of MIT or Apache-2.0, at your option.

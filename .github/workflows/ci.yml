@@ -38,8 +38,15 @@ jobs:
         run: cargo deny --locked check
       - name: cargo deny (pure-core bans)
         run: cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml --config crates/tomte-core/deny.toml check bans
-      - name: cargo nextest
-        run: cargo nextest run --workspace --locked
+      - name: cargo nextest (without host-kernel isolation tests)
+        # GitHub runners lack Landlock ABI 6 and a user systemd manager, so the
+        # `tier1` test binary (Scenario 5, PTY attach, stop and reap) is
+        # excluded here, not reported as passed. It runs in the local gate on a
+        # Tier-1 host. Scenario 12c (`fail_closed`) runs here.
+        run: cargo nextest run --workspace --locked -E 'not binary(tier1)'
+      - name: Tier-1 isolation tests not run on this runner
+        run: |
+          echo "::notice::tier1 isolation tests (Scenario 5) excluded: runner lacks Landlock ABI 6 and a user systemd manager"
       - name: Binaries are linked by mold
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/mold-check

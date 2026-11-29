@@ -7,7 +7,10 @@
 // The CLI is the one binary that talks to a human on stdout and stderr.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod attach;
+
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -59,7 +62,15 @@ enum Command {
         /// Backup directory.
         src: PathBuf,
     },
+    /// Attach this terminal to a running Launch; `Ctrl-]` detaches.
+    Attach {
+        /// `<launch-id> [--state-dir <dir>]`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<OsString>,
+    },
 }
+
+const ATTACH_USAGE: &str = "usage: tomte attach <launch-id> [--state-dir <dir>]";
 
 #[derive(Subcommand)]
 enum TaskCommand {
@@ -117,6 +128,16 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
+    // Attach talks to the daemon's attach socket; it opens no store.
+    if let Command::Attach { args } = cli.command {
+        return Ok(match attach::Args::parse(args) {
+            Some(parsed) => attach::run(&parsed),
+            None => {
+                eprintln!("{ATTACH_USAGE}");
+                ExitCode::from(2)
+            }
+        });
+    }
     let home = match cli.home {
         Some(home) => home,
         None => default_home()?,
@@ -197,8 +218,9 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        // Handled above, before the engine is opened on a non-empty home.
-        Command::Restore { .. } => Ok(ExitCode::SUCCESS),
+        // Handled above: restore runs before an engine is opened, attach
+        // without one.
+        Command::Restore { .. } | Command::Attach { .. } => Ok(ExitCode::SUCCESS),
     }
 }
 
