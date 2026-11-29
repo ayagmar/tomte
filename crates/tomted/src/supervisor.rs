@@ -81,16 +81,23 @@ pub enum LaunchError {
     /// The manifest was refused; nothing was created or spawned.
     Manifest(ManifestError),
     /// The sandbox helper did not report readiness within [`SETUP_TIMEOUT`];
-    /// the scope was stopped and the Launch is `Failed(SetupTimeout)`.
-    SetupTimeout(Launch),
+    /// the Launch is `Failed(SetupTimeout)`. `cleanup` says whether the
+    /// scope was confirmed gone.
+    SetupTimeout {
+        /// The failed Launch.
+        launch: Launch,
+        /// How cleanup ended.
+        cleanup: Teardown,
+    },
     /// The sandbox exited before reporting readiness (bwrap, descriptor
-    /// sealing or Landlock failed); the scope was stopped, the command never
-    /// ran, and the Launch is `Failed(IsolationUnsupported)`.
+    /// sealing or Landlock failed); the command never ran and the Launch is
+    /// `Failed(IsolationUnsupported)`. `cleanup` says whether the scope was
+    /// confirmed gone.
     SandboxInitFailed {
         /// The failed Launch.
         launch: Launch,
-        /// The leader's exit code.
-        exit_code: Option<i32>,
+        /// How cleanup ended.
+        cleanup: Teardown,
     },
     /// The state machine refused an event.
     Refused(LaunchRefusal),
@@ -105,9 +112,11 @@ impl fmt::Display for LaunchError {
         match self {
             Self::IsolationUnsupported { unavailable, .. } => unavailable.fmt(f),
             Self::Manifest(err) => err.fmt(f),
-            Self::SetupTimeout(_) => write!(f, "sandbox not ready within {SETUP_TIMEOUT:?}"),
-            Self::SandboxInitFailed { exit_code, .. } => {
-                write!(f, "sandbox exited before readiness (exit {exit_code:?})")
+            Self::SetupTimeout { cleanup, .. } => {
+                write!(f, "sandbox not ready within {SETUP_TIMEOUT:?}; {cleanup}")
+            }
+            Self::SandboxInitFailed { cleanup, .. } => {
+                write!(f, "sandbox exited before readiness; {cleanup}")
             }
             Self::Refused(r) => write!(f, "launch event refused: {r:?}"),
             Self::Fence(r) => write!(f, "fence refused authorization: {r:?}"),
@@ -127,6 +136,39 @@ impl From<io::Error> for LaunchError {
 impl From<ManifestError> for LaunchError {
     fn from(err: ManifestError) -> Self {
         Self::Manifest(err)
+    }
+}
+
+/// Whether cleanup outside the state machine confirmed the scope gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeCleanup {
+    /// The scope unit is gone; `pty_closed` says whether the PTY also closed.
+    Reaped {
+        /// The PTY closed and the attach socket was removed.
+        pty_closed: bool,
+    },
+    /// The scope could not be confirmed gone within the reap deadlines. A
+    /// [`LaunchIncident::ScopeUnconfirmed`] case: automatic successors must
+    /// not start until the owner resolves it.
+    Unconfirmed,
+}
+
+/// The result of cleaning up a Launch that never became `Running`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Teardown {
+    /// The leader's exit code, if it was reaped.
+    pub exit_code: Option<i32>,
+    /// Whether the scope was confirmed gone.
+    pub scope: ScopeCleanup,
+}
+
+impl fmt::Display for Teardown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.scope {
+            ScopeCleanup::Reaped { .. } => "scope reaped",
+            ScopeCleanup::Unconfirmed => "scope NOT confirmed gone",
+        };
+        write!(f, "leader exit {:?}, {scope}", self.exit_code)
     }
 }
 
@@ -423,18 +465,17 @@ impl PreparedLaunch {
                 running.tracked.step(LaunchEvent::ScopeSpawned)?;
                 Ok(running)
             }
+            // The cleanup result is carried in the error, never dropped: an
+            // unconfirmed scope must reach the owner.
             Readiness::Closed => {
-                let exit_code = running.teardown();
-                running.tracked.step(LaunchEvent::CapabilityProbeFailed)?;
-                Err(LaunchError::SandboxInitFailed {
-                    launch: running.tracked.launch.clone(),
-                    exit_code,
-                })
+                let cleanup = running.teardown();
+                let launch = running.fail_setup(LaunchEvent::CapabilityProbeFailed);
+                Err(LaunchError::SandboxInitFailed { launch, cleanup })
             }
             Readiness::TimedOut => {
-                running.teardown();
-                running.tracked.step(LaunchEvent::SetupTimeout)?;
-                Err(LaunchError::SetupTimeout(running.tracked.launch.clone()))
+                let cleanup = running.teardown();
+                let launch = running.fail_setup(LaunchEvent::SetupTimeout);
+                Err(LaunchError::SetupTimeout { launch, cleanup })
             }
         }
     }
@@ -564,8 +605,11 @@ impl RunningLaunch {
     }
 
     /// Cleanup outside the state machine (setup failures and drop): fence,
-    /// stop the scope, reap the leader, all bounded.
-    fn teardown(&mut self) -> Option<i32> {
+    /// stop the scope, reap the leader, confirm the scope gone, drain the
+    /// PTY. Every step is bounded: at most `systemctl stop`'s budget, then
+    /// [`REAP_KILL_ESCALATION`] for the leader (SIGKILL after), then
+    /// [`REAP_KILL_ESCALATION`] for the unit, then [`PTY_DRAIN`].
+    fn teardown(&mut self) -> Teardown {
         self.settled = true;
         let (id, generation) = (
             self.tracked.launch.id().clone(),
@@ -573,20 +617,36 @@ impl RunningLaunch {
         );
         lock(&self.tracked.fence).fence(&id, generation);
         self.tracked.stop_scope();
-        let code = self.reap_leader();
-        if self.tracked.wait_unit_gone()
-            && let Some(bridge) = self.bridge.take()
-        {
-            bridge.join(PTY_DRAIN);
-        }
-        code
+        let exit_code = self.reap_leader();
+        let scope = if self.tracked.wait_unit_gone() {
+            ScopeCleanup::Reaped {
+                pty_closed: self.bridge.take().is_some_and(|b| b.join(PTY_DRAIN)),
+            }
+        } else {
+            self.tracked
+                .incidents
+                .push(LaunchIncident::ScopeUnconfirmed);
+            ScopeCleanup::Unconfirmed
+        };
+        Teardown { exit_code, scope }
+    }
+
+    /// Records a setup failure on the `Preparing` Launch. `Preparing` accepts
+    /// both events, so a refusal is not expected; if one happens the Launch
+    /// is returned as it stands rather than losing the cleanup result.
+    fn fail_setup(&mut self, event: LaunchEvent) -> Launch {
+        let _ = self.tracked.step(event);
+        self.tracked.launch.clone()
     }
 }
 
 impl Drop for RunningLaunch {
+    /// Last-resort cleanup with the same bounds as [`RunningLaunch::teardown`].
+    /// A drop cannot report an unconfirmed scope; `wait`, `stop` and the
+    /// setup errors do.
     fn drop(&mut self) {
         if !self.settled {
-            self.teardown();
+            let _ = self.teardown();
         }
     }
 }

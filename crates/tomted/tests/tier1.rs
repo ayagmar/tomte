@@ -33,9 +33,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use tomte_core::fence::FenceEntry;
+use tomte_core::launch::LaunchIncident;
 use tomte_core::launch::{ExitRecord, FailureReason, LaunchState};
 use tomted::host::HostTools;
-use tomted::supervisor::{LaunchError, Supervisor, UnitState, unit_state};
+use tomted::supervisor::{LaunchError, ScopeCleanup, Supervisor, UnitState, unit_state};
 
 /// Scenario 5: two simultaneous Launches. Launch B first proves it can read
 /// its own worktree, canary and broker socket and create IPC and abstract
@@ -460,19 +461,8 @@ fn sandbox_init_failure_is_not_running() {
     require_tier1();
     let tmp = TempDir::new("init");
     let repo = fixture_repo(tmp.path());
-    // Passes the host probe as the real helper; fails inside the sandbox.
-    let helper = tmp.path().join("helper");
-    fs::write(
-        &helper,
-        format!(
-            "#!/bin/sh\n[ \"$1\" = landlock-check ] && exec {} landlock-check\nexit 97\n",
-            env!("CARGO_BIN_EXE_tomted")
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
     let tools = HostTools {
-        sandbox_helper: helper,
+        sandbox_helper: failing_helper(tmp.path()),
         ..tools()
     };
     let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
@@ -482,10 +472,11 @@ fn sandbox_init_failure_is_not_running() {
         .unwrap()
         .spawn()
         .unwrap_err();
-    let LaunchError::SandboxInitFailed { launch, exit_code } = err else {
+    let LaunchError::SandboxInitFailed { launch, cleanup } = err else {
         panic!("expected SandboxInitFailed, got {err:?}");
     };
-    assert_eq!(exit_code, Some(97));
+    assert_eq!(cleanup.exit_code, Some(97));
+    assert_eq!(cleanup.scope, ScopeCleanup::Reaped { pty_closed: true });
     assert_eq!(
         launch.state(),
         LaunchState::Failed(FailureReason::IsolationUnsupported)
@@ -502,5 +493,110 @@ fn sandbox_init_failure_is_not_running() {
         !sup.attach_socket(&id).exists(),
         "attach socket left behind"
     );
+    assert_eq!(units_left(&id), "");
+}
+
+fn executable(path: &Path, script: &str) -> PathBuf {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_owned()
+}
+
+/// A helper that passes the host probe as the real one and fails inside the
+/// sandbox, the way a Landlock or descriptor-sealing failure does.
+fn failing_helper(dir: &Path) -> PathBuf {
+    executable(
+        &dir.join("helper"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = landlock-check ] && exec {} landlock-check\nexit 97\n",
+            env!("CARGO_BIN_EXE_tomted")
+        ),
+    )
+}
+
+/// A `systemctl` that really stops units but never reports one gone, so
+/// scope confirmation fails.
+fn unconfirming_systemctl(dir: &Path) -> PathBuf {
+    executable(
+        &dir.join("systemctl"),
+        "#!/bin/sh\ncase \"$*\" in *LoadState,ActiveState*) \
+         printf 'LoadState=loaded\\nActiveState=active\\n'; exit 0;; esac\n\
+         exec /usr/bin/systemctl \"$@\"\n",
+    )
+}
+
+/// Reap deadlines plus slack: unconfirmed cleanup must end in bounded time.
+const CLEANUP_BOUND: Duration = Duration::from_secs(60);
+
+/// When a sandbox fails before readiness and its scope cannot be confirmed
+/// gone, the setup error says so (`ScopeCleanup::Unconfirmed`) within
+/// bounded time instead of reporting a clean failure. Catches cleanup
+/// results being swallowed on the init-failure path.
+#[test]
+fn init_failure_with_unconfirmed_scope_reports_it() {
+    require_tier1();
+    let tmp = TempDir::new("unc1");
+    let repo = fixture_repo(tmp.path());
+    let tools = HostTools {
+        sandbox_helper: failing_helper(tmp.path()),
+        systemctl: unconfirming_systemctl(tmp.path()),
+        ..tools()
+    };
+    let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
+    let id = launch_id("U");
+    let started = Instant::now();
+    let err = sup
+        .prepare(spec(&id, &repo, &["/usr/bin/true"]))
+        .unwrap()
+        .spawn()
+        .unwrap_err();
+    assert!(started.elapsed() < CLEANUP_BOUND, "{:?}", started.elapsed());
+    let LaunchError::SandboxInitFailed { launch, cleanup } = err else {
+        panic!("expected SandboxInitFailed, got {err:?}");
+    };
+    assert_eq!(cleanup.scope, ScopeCleanup::Unconfirmed, "{cleanup}");
+    assert_eq!(
+        launch.state(),
+        LaunchState::Failed(FailureReason::IsolationUnsupported)
+    );
+    assert_ne!(
+        sup.fence_table().entry(&id),
+        Some(FenceEntry::Authorized(GEN))
+    );
+    // The fake only hid the state; the real scope is gone.
+    assert_eq!(units_left(&id), "");
+}
+
+/// After a normal exit, a scope that cannot be confirmed gone ends as
+/// `Failed(ReapUnconfirmed)` with a `ScopeUnconfirmed` incident, in bounded
+/// time, without waiting on the PTY. Catches `wait` reporting a clean exit
+/// or blocking on an unreaped terminal.
+#[test]
+fn exit_with_unconfirmed_scope_is_reap_unconfirmed() {
+    require_tier1();
+    let tmp = TempDir::new("unc2");
+    let repo = fixture_repo(tmp.path());
+    let tools = HostTools {
+        systemctl: unconfirming_systemctl(tmp.path()),
+        ..tools()
+    };
+    let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
+    let id = launch_id("R");
+    let launch = sup
+        .prepare(spec(&id, &repo, &["/usr/bin/true"]))
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let out = launch.wait().unwrap();
+    assert!(started.elapsed() < CLEANUP_BOUND, "{:?}", started.elapsed());
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(
+        out.launch.state(),
+        LaunchState::Failed(FailureReason::ReapUnconfirmed)
+    );
+    assert_eq!(out.incidents, vec![LaunchIncident::ScopeUnconfirmed]);
+    assert!(!out.pty_closed);
+    assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
     assert_eq!(units_left(&id), "");
 }

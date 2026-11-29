@@ -249,9 +249,12 @@ pub fn seal_inherited_fds() -> Result<(), HelperError> {
         if fd <= 2 {
             continue;
         }
-        // The directory being listed is itself open; it may be gone by now.
-        let Ok(info) = std::fs::read_to_string(entry.path()) else {
-            continue;
+        // The directory being listed is itself open and may be gone by now;
+        // any other read failure refuses, since this is a fail-closed check.
+        let info = match std::fs::read_to_string(entry.path()) {
+            Ok(info) => info,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(leak(format!("fd {fd}: fdinfo unreadable: {err}"))),
         };
         let flags = info
             .lines()
