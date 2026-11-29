@@ -8,19 +8,18 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use tomted::daemon;
-use tomted::sandbox::{self, HelperError};
+use tomted::{daemon, helper};
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
+    let all: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Inside bwrap (`sandbox-exec`), for the host probe, or the agent's
+    // broker client.
+    if let Some(code) = helper::dispatch(&all) {
+        return code;
+    }
+    let mut args = all.into_iter().skip(1);
     let sub = args.next();
     match sub.as_ref().and_then(|s| s.to_str()) {
-        // Runs inside bwrap: enforce Landlock, then exec the Launch command.
-        Some(sandbox::SANDBOX_EXEC) => fail(&sandbox::sandbox_exec(args)),
-        Some(sandbox::LANDLOCK_CHECK) => match sandbox::check_landlock() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => fail(&err),
-        },
         Some("serve") => serve(args),
         _ => {
             let _ = tomte_core::VERSION;
@@ -47,9 +46,4 @@ fn serve(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
 fn message(text: &str, code: u8) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "tomted: {text}");
     ExitCode::from(code)
-}
-
-fn fail(err: &HelperError) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "tomted: {err}");
-    ExitCode::from(err.exit_code())
 }

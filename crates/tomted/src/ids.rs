@@ -53,6 +53,16 @@ pub fn new_op_id() -> Result<OpId> {
     Ok(OpId::new(format!("op-{}", ulid()?))?)
 }
 
+/// A fresh Attempt id, `att-<26 chars>`.
+pub fn new_attempt_id() -> Result<tomte_core::ids::AttemptId> {
+    Ok(tomte_core::ids::AttemptId::new(format!("att-{}", ulid()?))?)
+}
+
+/// A fresh Launch id, `l-<26 chars>`: unit-, hostname- and file-name-safe.
+pub fn new_launch_id() -> Result<tomte_core::ids::LaunchId> {
+    Ok(tomte_core::ids::LaunchId::new(format!("l-{}", ulid()?))?)
+}
+
 /// Whether `id` has the task id shape (`tm-` and 16 base32 characters).
 pub fn is_task_id(id: &str) -> bool {
     id.strip_prefix("tm-")

@@ -2,8 +2,9 @@
 //! real host kernel: acceptance Scenario 5 (filesystem, PID, IPC,
 //! abstract-socket, canary, broker socket and token isolation between two
 //! simultaneous Launches), descriptor sealing, readiness gating, PTY attach,
-//! and scope stop and reaping. [`fencing`] covers Scenario 10 and
-//! [`restart`] Scenarios 8 and 11 against `tomted serve`.
+//! and scope stop and reaping. [`fencing`] covers Scenario 10,
+//! [`restart`] Scenarios 8 and 11 against `tomted serve`, and [`closure`]
+//! the integrated S1 flow through the `tomte` CLI.
 //!
 //! Every test here needs `bwrap`, Landlock ABI >= 6 and a systemd user
 //! manager, and fails when they are missing. Hosts known to lack them run
@@ -20,6 +21,7 @@
 )]
 
 mod broker;
+mod closure;
 #[path = "../common/mod.rs"]
 mod common;
 mod fencing;

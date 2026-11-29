@@ -30,3 +30,27 @@ Slice 1 is complete only when **every empirical probe is recorded** and **all 12
 | **10** | **Linearized stop & generation fencing** | Test both races at the atomic ordering point: (a) fence wins → queued broker call refused, zero dispatch; (b) dispatch wins → stop still reaps local scope and reports fenced, stopped, and external `OutcomeUnknown` separately. Normal exit also revokes mutation capability and reaps descendants. |
 | **11** | **Stop with full disk / wedged SQLite + restart** | Lock SQLite writer (or fill state volume) and run `tomte stop`. Independent supervisor stop path fences tokens and reaps scopes without SQLite append. Then restart `tomted`: old pre-stop token remains **denied** by default. |
 | **12** | **Projection rebuild, backup/restore & fail-closed probe** | (a) Delete SQLite task spec projection rows and run `tomte tasks reindex` → exact spec reconstruction while preserving SQLite-owned execution state and aliases. (b) Run `tomte backup`, restore into an empty fixture, and reconcile cleanly. (c) Simulate missing Landlock/namespace support → `tomted` fails closed before spawning. |
+
+---
+
+## Part C: Integrated S1 Closure (S1-10)
+
+Every scenario runs against the final S1 binaries with
+`cargo nextest run --workspace --locked`; hosts without Tier-1 isolation run
+`-E 'not binary(tier1)'` and do not count as passing the `tier1` rows.
+
+| # | Test (file: function) | Binary |
+|---|---|---|
+| 1 | `crates/tomte/tests/store.rs`: `scenario_1_add_writes_journaled_task_ref_and_show_returns_exact_spec` | host-independent |
+| 2 | `crates/tomte/tests/store.rs`: `scenario_2_crash_before_cas_with_dead_child_settles_not_applied`, `scenario_2_crash_before_cas_with_surviving_child_waits_for_quiescence` | host-independent |
+| 3 | `crates/tomte/tests/store.rs`: `scenario_3_crash_after_cas_before_settle_reconciles_applied_once` | host-independent |
+| 4 | `crates/tomte/tests/store.rs`: `scenario_4_unexpected_ref_edit_is_recorded_and_never_overwritten` | host-independent |
+| 5 | `crates/tomted/tests/tier1/main.rs`: `scenario_5_two_simultaneous_launches_are_isolated` | tier1 |
+| 6 | `crates/tomted/tests/tier1/broker.rs`: `scenario_6_broker_ignores_candidate_config_and_pushes_exact_oid` | tier1 |
+| 7 | `crates/tomted/tests/broker.rs`: `scenario_7a_*`, `scenario_7b_*` | host-independent |
+| 8 | `crates/tomted/tests/tier1/restart.rs`: `scenario_8a_restart_between_registration_and_spawn`, `scenario_8b_restart_during_steady_state` | tier1 |
+| 9 | `crates/tomted/tests/broker.rs`: `scenario_9_human_merge_of_matching_and_modified_head`; persisted and observed through the CLI in `tier1/closure.rs` | both |
+| 10 | `crates/tomted/tests/tier1/fencing.rs`: `scenario_10a_*`, `scenario_10b_*`; `tier1/broker.rs`: `scenario_10a_full_broker_fence_wins`, `scenario_10b_full_broker_dispatch_wins` | tier1 |
+| 11 | `crates/tomted/tests/tier1/restart.rs`: `scenario_11_stop_with_wedged_sqlite_then_restart` | tier1 |
+| 12 | `crates/tomte/tests/store.rs`: `scenario_12a_*`, `scenario_12b_*`; `crates/tomted/tests/fail_closed.rs`: `scenario_12c_*` | host-independent |
+| E2E | `crates/tomted/tests/tier1/closure.rs`: `s1_closure_init_try_status_why_and_human_merge` (init refused then accepted, task add, try with a mock `claude` in the real sandbox submitting through the broker, trusted push, mock GitHub PR, redacted excerpts capped at 64 KiB with a gap marker, sealed Launch and intent capsules, API key removed, a second Attempt refused while the PR is open, a cut-off session's Change and capsules recovered at the next daemon start, status, why, human merge observed by `status` and by `tomte serve`) | tier1 |

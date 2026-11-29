@@ -86,7 +86,7 @@ any other drop starts a row at its own position.
 | Column | Meaning |
 |---|---|
 | `class` | `excerpt` or `raw` |
-| `reason` | `launch_cap`, `project_cap`, `raw_disabled`, `disk_pressure` or `expired` |
+| `reason` | `launch_cap`, `project_cap`, `raw_disabled`, `disk_pressure`, `expired` or `backpressure` (schema version 5: PTY output the recorder's bounded queue could not take, or still queued at the Launch's drain deadline) |
 | `after_seq` | The last record stored before the gap began (0 for none); a record with this seq that was truncated lost its tail |
 | `through_seq` | `expired` only: excerpts `1..=through_seq` were pruned |
 | `dropped_bytes`, `dropped_chunks` | Totals, added to on every drop |
@@ -193,15 +193,16 @@ migrates in place. An S1-08 build refuses a schema 3 database
 
 ## Not in S1-06
 
-- Nothing produces excerpts or raw records yet: the Claude adapter (S1-10)
-  calls `record_excerpt` and `record_raw`, and the PTY bridge is not wired
-  to raw recording. Intent capsules carry no Launch link until intents
-  record their Launch.
+- S1-10 wires the producer: a `try` Launch's PTY output is stripped of
+  terminal escapes, streamed through `ExcerptSanitizer` into excerpts, and
+  offered to `record_raw` (a `raw_disabled` gap marker unless raw recording
+  is on). Intent capsules carry no Launch link until intents record their
+  Launch ([runtime.md](runtime.md)).
 - Retention runs on writes and opens; without a long-running daemon, an
   idle state home keeps expired excerpts until its next open.
 - Identifiers may not contain whitespace, so a remote given as a local path
   with spaces is refused.
 - The disk-pressure incident is the refusal and the gap marker; there is no
   durable incident record, and the stop path under a full disk is S1-08.
-- Raw recording is a `Config` field; `tomte init` exposes the opt-in with
-  S1-10.
+- Raw recording is opt-in with `tomte init --raw-recording`
+  (`[recording] raw` in `tomte.toml`).

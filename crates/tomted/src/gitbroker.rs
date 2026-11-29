@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use tomte_core::change::CandidateEvaluated;
+use tomte_core::change::{CandidateEvaluated, Change, ChangeEvent};
 use tomte_core::fence::{Admission, FenceRefusal};
 use tomte_core::ids::{
     BranchName, LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue, Remote, Repo,
@@ -82,6 +82,12 @@ pub trait IntentLog: Send + Sync + fmt::Debug {
     fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<Submission>>;
     /// `launch`'s submissions, newest first.
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>>;
+    /// Every submission, oldest first.
+    fn all_submissions(&self) -> Result<Vec<Submission>>;
+    /// The Change of the submission `push_op`, if one is recorded.
+    fn change(&self, push_op: &OpId) -> Result<Option<Change>>;
+    /// Appends a Change event for the submission `push_op`.
+    fn record_change(&self, push_op: &OpId, event: &ChangeEvent) -> Result<Change>;
 }
 
 fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
@@ -124,6 +130,18 @@ impl IntentLog for Mutex<Engine> {
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
         engine(self).submissions(launch)
     }
+
+    fn all_submissions(&self) -> Result<Vec<Submission>> {
+        engine(self).store().all_submissions()
+    }
+
+    fn change(&self, push_op: &OpId) -> Result<Option<Change>> {
+        engine(self).store().change(push_op)
+    }
+
+    fn record_change(&self, push_op: &OpId, event: &ChangeEvent) -> Result<Change> {
+        engine(self).record_change(push_op, event)
+    }
 }
 
 /// The daemon's journal: each call runs on the writer thread that owns the
@@ -137,7 +155,8 @@ impl WriterLog {
         Self(journal)
     }
 
-    fn ask<T: Send + 'static>(
+    /// Runs `job` on the writer thread and waits for its answer.
+    pub fn ask<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -195,6 +214,20 @@ impl IntentLog for WriterLog {
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
         let launch = launch.clone();
         self.ask(move |e| e.submissions(&launch))
+    }
+
+    fn all_submissions(&self) -> Result<Vec<Submission>> {
+        self.ask(|e| e.store().all_submissions())
+    }
+
+    fn change(&self, push_op: &OpId) -> Result<Option<Change>> {
+        let op = push_op.clone();
+        self.ask(move |e| e.store().change(&op))
+    }
+
+    fn record_change(&self, push_op: &OpId, event: &ChangeEvent) -> Result<Change> {
+        let (op, event) = (push_op.clone(), event.clone());
+        self.ask(move |e| e.record_change(&op, &event))
     }
 }
 
@@ -327,6 +360,11 @@ impl GitBroker {
             fences,
             unknown: Mutex::default(),
         })
+    }
+
+    /// The forge client.
+    pub fn forge(&self) -> &GitHub {
+        &self.forge
     }
 
     /// The trusted repository.
@@ -911,6 +949,34 @@ impl GitBroker {
             }
         }
         Ok(out)
+    }
+
+    /// Starts tracking the Change of every submission (of `launch`, or all)
+    /// whose push and PR are applied and that has no Change yet, with
+    /// `PrCreated`. Idempotent; run when a `try` session ends and at daemon
+    /// start after reconciliation, so a PR whose session was cut off, or
+    /// whose creation was only recovered by reconciliation, is still
+    /// observed. Returns the push ops newly tracked.
+    pub fn track_changes(&self, launch: Option<&LaunchId>) -> Result<Vec<OpId>> {
+        let submissions = match launch {
+            Some(launch) => self.log.submissions(launch)?,
+            None => self.log.all_submissions()?,
+        };
+        let mut tracked = Vec::new();
+        for submission in submissions {
+            let push = submission.push_op;
+            if submission.pr_op.is_none() || self.log.change(&push)?.is_some() {
+                continue;
+            }
+            // Not both applied (yet): nothing to track.
+            let Ok(evaluated) = self.candidate_evaluated(&push) else {
+                continue;
+            };
+            self.log
+                .record_change(&push, &ChangeEvent::PrCreated(evaluated))?;
+            tracked.push(push);
+        }
+        Ok(tracked)
     }
 
     /// The immutable evaluated candidate of a submission whose push and PR

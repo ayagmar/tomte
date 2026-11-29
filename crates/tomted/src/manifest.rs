@@ -50,15 +50,28 @@ pub const SCOPE_FLAGS: [&str; 5] = [
 pub const WORK_DIR: &str = "/work";
 /// The Launch's private socket directory inside the sandbox.
 pub const SOCK_DIR: &str = "/run/tomte";
-/// Where the Landlock helper is mounted inside the sandbox.
-const HELPER: &str = "/run/tomte-helper/tomted";
+/// Where the Landlock helper is mounted inside the sandbox. The Launch may
+/// run it again for its broker client (`tomted submit`).
+pub const HELPER: &str = "/run/tomte-helper/tomted";
+/// The helper's directory inside the sandbox.
+const HELPER_DIR: &str = "/run/tomte-helper";
+/// Where runtime binaries (the agent CLI) are mounted read-only.
+pub const RUNTIME_DIR: &str = "/run/tomte-runtime";
+/// Environment the manifest always sets; a Launch spec cannot override it.
+const BASE_ENV: [(&str, &str); 4] = [
+    ("PATH", "/usr/bin:/run/tomte-runtime"),
+    ("HOME", WORK_DIR),
+    ("TERM", "xterm-256color"),
+    // P3 finding 5: LANG set explicitly so Python does not add LC_CTYPE.
+    ("LANG", "C.UTF-8"),
+];
 
 /// Read-only system roots for Landlock. `/dev` is read-write for ttys and
 /// `/dev/null`.
 /// [`SOCK_DIR`] is read-only: connecting to the broker socket and reading
 /// the token need no write access, and a writable directory would let a
 /// Launch replace the socket the daemon later removes or rebinds.
-const LANDLOCK_READ_ONLY: [&str; 4] = ["/usr", "/etc", "/proc", SOCK_DIR];
+const LANDLOCK_READ_ONLY: [&str; 5] = ["/usr", "/etc", "/proc", SOCK_DIR, HELPER_DIR];
 const LANDLOCK_READ_WRITE: [&str; 3] = ["/dev", WORK_DIR, "/tmp"];
 
 /// System files under `/etc` the toolchain and TLS need. Optional ones may be
@@ -146,6 +159,16 @@ impl Default for ResourceLimits {
     }
 }
 
+/// A host file mounted read-only at `/run/tomte-runtime/<name>`, such as the
+/// agent CLI binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeFile {
+    /// The host file.
+    pub host: PathBuf,
+    /// Its name under [`RUNTIME_DIR`]: `[A-Za-z0-9._-]+`, not `.` or `..`.
+    pub name: String,
+}
+
 /// The host directories private to one Launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchDirs {
@@ -179,6 +202,10 @@ pub enum ManifestError {
     EmptyCommand,
     /// A Launch directory is not absolute.
     RelativePath(PathBuf),
+    /// A runtime file name is not a plain file name.
+    InvalidRuntimeName(String),
+    /// An environment variable name is malformed or one the manifest owns.
+    InvalidEnv(String),
 }
 
 impl fmt::Display for ManifestError {
@@ -187,6 +214,8 @@ impl fmt::Display for ManifestError {
             Self::InvalidLaunchId(id) => write!(f, "invalid launch id {id:?}"),
             Self::EmptyCommand => f.write_str("empty launch command"),
             Self::RelativePath(p) => write!(f, "launch path {} is not absolute", p.display()),
+            Self::InvalidRuntimeName(name) => write!(f, "invalid runtime file name {name:?}"),
+            Self::InvalidEnv(key) => write!(f, "launch environment variable {key:?} refused"),
         }
     }
 }
@@ -215,13 +244,28 @@ pub struct IsolationManifest {
     dirs: LaunchDirs,
     new_session: bool,
     limits: ResourceLimits,
-    env: Vec<(&'static str, &'static str)>,
+    env: Vec<(String, String)>,
+    runtime: Vec<RuntimeFile>,
+    token_env: bool,
     command: Vec<OsString>,
+}
+
+/// What a Launch adds to the fixed manifest: environment variables (never
+/// one of the manifest's own) and read-only runtime files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchExtras {
+    /// Extra environment, set after the manifest's own.
+    pub env: Vec<(String, String)>,
+    /// Export the broker token as `TOMTE_BROKER_TOKEN` inside the sandbox.
+    pub token_env: bool,
+    /// Files mounted under [`RUNTIME_DIR`].
+    pub runtime: Vec<RuntimeFile>,
 }
 
 impl IsolationManifest {
     /// The Tier-1 manifest for `launch` on a probed host, running in the
     /// scope `unit` (`tomte_core::launch::scope_unit`).
+    #[allow(clippy::too_many_arguments)]
     pub fn tier1(
         host: &VerifiedHost,
         launch: LaunchId,
@@ -230,6 +274,7 @@ impl IsolationManifest {
         dirs: LaunchDirs,
         command: Vec<OsString>,
         limits: ResourceLimits,
+        extras: LaunchExtras,
     ) -> Result<Self, ManifestError> {
         validate_launch_id(&launch)?;
         if command.is_empty() {
@@ -240,6 +285,36 @@ impl IsolationManifest {
                 return Err(ManifestError::RelativePath(path.clone()));
             }
         }
+        for file in &extras.runtime {
+            let plain = !file.name.is_empty()
+                && file.name != "."
+                && file.name != ".."
+                && file
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            if !plain {
+                return Err(ManifestError::InvalidRuntimeName(file.name.clone()));
+            }
+            if !file.host.is_absolute() {
+                return Err(ManifestError::RelativePath(file.host.clone()));
+            }
+        }
+        for (key, _) in &extras.env {
+            let shaped = key != crate::sandbox::TOKEN_ENV
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !shaped || BASE_ENV.iter().any(|(base, _)| base == key) {
+                return Err(ManifestError::InvalidEnv(key.clone()));
+            }
+        }
+        let mut env: Vec<(String, String)> = BASE_ENV
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        env.extend(extras.env);
         Ok(Self {
             unit,
             launch,
@@ -254,13 +329,9 @@ impl IsolationManifest {
                 Tiocsti::EnabledOrUnknown => true,
             },
             limits,
-            // P3 finding 5: LANG set explicitly so Python does not add LC_CTYPE.
-            env: vec![
-                ("PATH", "/usr/bin"),
-                ("HOME", WORK_DIR),
-                ("TERM", "xterm-256color"),
-                ("LANG", "C.UTF-8"),
-            ],
+            env,
+            runtime: extras.runtime,
+            token_env: extras.token_env,
             command,
         })
     }
@@ -325,7 +396,7 @@ impl IsolationManifest {
         }
         argv.push("--clearenv".into());
         for (key, value) in &self.env {
-            argv.extend(["--setenv", key, value].map(OsString::from));
+            argv.extend(["--setenv", key.as_str(), value.as_str()].map(OsString::from));
         }
         argv.extend(render_mounts(&self.system));
         argv.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
@@ -339,15 +410,22 @@ impl IsolationManifest {
             "--ro-bind".into(),
             t.sandbox_helper.clone().into(),
             HELPER.into(),
-            "--chdir".into(),
-            WORK_DIR.into(),
         ]);
+        for file in &self.runtime {
+            argv.extend([
+                "--ro-bind".into(),
+                file.host.clone().into(),
+                Path::new(RUNTIME_DIR).join(&file.name).into(),
+            ]);
+        }
+        argv.extend(["--chdir".into(), WORK_DIR.into()]);
         // P3 finding 3: last mount op, so the sandbox root tmpfs is read-only.
         argv.extend(["--remount-ro", "/", "--", HELPER, SANDBOX_EXEC].map(OsString::from));
         let landlock = SandboxArgs {
             read_only: self.landlock_read_only(),
             read_write: LANDLOCK_READ_WRITE.map(PathBuf::from).to_vec(),
             ready_fd,
+            token_env: self.token_env,
             command: self.command.clone(),
         };
         argv.extend(landlock.to_args());
@@ -358,6 +436,9 @@ impl IsolationManifest {
     /// top-level directory bound from the host.
     fn landlock_read_only(&self) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = LANDLOCK_READ_ONLY.map(PathBuf::from).to_vec();
+        if !self.runtime.is_empty() {
+            roots.push(RUNTIME_DIR.into());
+        }
         for mount in &self.system {
             if let Mount::ReadOnlyTry(_, dst) = mount
                 && USR_ALIASES.iter().any(|a| Path::new(a) == dst)
@@ -386,6 +467,7 @@ mod tests {
             dirs.clone(),
             vec!["/bin/sh".into()],
             ResourceLimits::default(),
+            LaunchExtras::default(),
         )
         .unwrap();
         let argv = manifest

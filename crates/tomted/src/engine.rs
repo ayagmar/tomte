@@ -23,14 +23,15 @@ use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use tomte_core::change::{Change, ChangeEvent};
 use tomte_core::fence::{Admission, FenceRefusal};
-use tomte_core::ids::{LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
+use tomte_core::ids::{AttemptId, LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
 use tomte_core::intent::{
     Divergence, Intent, IntentEvent, IntentState, IntentTarget, Observation, OwnerDecision,
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
 };
 use tomte_core::launch::{Launch, LaunchEvent};
-use tomte_core::record::{RawRecording, StorageLimits, WriteKind};
+use tomte_core::record::{GapClass, GapReason, RawRecording, StorageLimits, WriteKind};
 
 use crate::supervisor::may_have_scope;
 
@@ -314,26 +315,130 @@ impl Engine {
 
     /// The projected task behind an id or `#alias`.
     pub fn show(&self, task: &str) -> Result<TaskView> {
-        let task_id = self.resolve_task(task)?;
-        let (spec, alias) = self
-            .store
-            .task(&task_id)?
-            .ok_or_else(|| Error::NotFound(format!("task {task_id}")))?;
-        Ok(TaskView { spec, alias })
+        self.store.task_view(task)
     }
 
     /// The intent behind an op id, or the latest intent on a task's ref.
     pub fn intent_for(&self, target: &str) -> Result<Intent> {
-        if ids::is_op_id(target) {
-            return self
-                .store
-                .intent(&OpId::new(target)?)?
-                .ok_or_else(|| Error::NotFound(format!("intent {target}")));
+        self.store.intent_for(target)
+    }
+
+    /// Starts an Attempt on an active task. Refused while any earlier
+    /// Attempt on it still holds it (`status::task_hold`): at most one
+    /// Attempt that can act, and at most one open PR, per task.
+    pub fn begin_attempt(&mut self, task: &str) -> Result<(AttemptId, TaskView)> {
+        let view = self.show(task)?;
+        if let Some(reason) = &view.spec.tombstone {
+            return Err(Error::Invalid(format!(
+                "{} is tombstoned ({reason})",
+                view.spec.task_id
+            )));
         }
-        let task_id = self.resolve_task(target)?;
+        for earlier in self.store.attempts(&view.spec.task_id)? {
+            let report = crate::status::attempt_report(&self.store, earlier)?;
+            if let Some(why) = crate::status::task_hold(&report) {
+                return Err(Error::Invalid(format!(
+                    "{} already has attempt {} ({why}); see `tomte why {}`",
+                    view.spec.task_id, report.id, view.spec.task_id
+                )));
+            }
+        }
+        let attempt = ids::new_attempt_id()?;
         self.store
-            .latest_for(&SerialKey::LocalRef(task_ref(&task_id)?))?
-            .ok_or_else(|| Error::NotFound(format!("intent on task {task_id}")))
+            .insert_attempt(&attempt, &view.spec.task_id, now_ms())?;
+        Ok((attempt, view))
+    }
+
+    /// Appends a Change event for the submission `push_op`.
+    pub fn record_change(&mut self, push_op: &OpId, event: &ChangeEvent) -> Result<Change> {
+        self.store.record_change(push_op, event, now_ms())
+    }
+
+    /// Marks every Attempt that has no Launch and no recorded setup
+    /// failure: at daemon start no `try` is running, so a crash cut it off.
+    pub fn close_orphan_attempts(&mut self) -> Result<usize> {
+        self.store
+            .close_orphan_attempts("interrupted before its Launch was registered")
+    }
+
+    /// Marks an Attempt whose Launch setup failed before registration.
+    pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str) -> Result<()> {
+        self.store.mark_setup_failed(attempt, why)
+    }
+
+    /// Records output the recorder could not take as `backpressure` gaps:
+    /// excerpt, and raw when raw recording is enabled.
+    pub fn record_backpressure(&mut self, launch: &LaunchId, bytes: usize) -> Result<()> {
+        let now = now_ms();
+        self.store.record_dropped(
+            launch,
+            GapClass::Excerpt,
+            bytes,
+            GapReason::Backpressure,
+            now,
+        )?;
+        if self.config.raw_recording == RawRecording::Enabled {
+            self.store.record_dropped(
+                launch,
+                GapClass::Raw,
+                bytes,
+                GapReason::Backpressure,
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Seals `launch`'s capsule, then those of its submissions' settled
+    /// intents. Idempotent: sealing the same facts returns the same rows.
+    pub fn seal_launch(&mut self, launch: &LaunchId) -> Result<Vec<u64>> {
+        let mut sealed = vec![
+            self.seal_capsule(&crate::capsule::Subject::launch(launch))?
+                .id,
+        ];
+        let mut ops: Vec<OpId> = Vec::new();
+        for submission in self.submissions(launch)? {
+            ops.push(submission.push_op);
+            ops.extend(submission.pr_op);
+        }
+        for op in ops {
+            if self
+                .store
+                .intent(&op)?
+                .is_some_and(|i| i.state().is_terminal())
+            {
+                sealed.push(self.seal_capsule(&crate::capsule::Subject::intent(&op))?.id);
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Seals what a cut-off `try` session left unsealed: each terminal
+    /// `try` Launch without a Launch capsule and each settled push or PR
+    /// intent of their submissions without an intent capsule, independently.
+    /// Returns the subjects sealed; a second call seals nothing.
+    pub fn seal_unsealed(&mut self) -> Result<Vec<String>> {
+        let (launches, ops) = self.store.unsealed_try_subjects()?;
+        let mut sealed = Vec::new();
+        for launch in &launches {
+            self.seal_capsule(&crate::capsule::Subject::launch(launch))?;
+            sealed.push(format!("launch:{launch}"));
+        }
+        for op in &ops {
+            self.seal_capsule(&crate::capsule::Subject::intent(op))?;
+            sealed.push(format!("intent:{op}"));
+        }
+        Ok(sealed)
+    }
+
+    /// Open Changes, by their submission's push op.
+    pub fn open_changes(&self) -> Result<Vec<(OpId, Change)>> {
+        self.store.open_changes()
+    }
+
+    /// The state database, for reads.
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// The divergence records of `op`.
@@ -402,23 +507,7 @@ impl Engine {
     }
 
     fn resolve_task(&self, task: &str) -> Result<String> {
-        let digits = task.strip_prefix('#').unwrap_or(task);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            let alias: u64 = digits
-                .parse()
-                .map_err(|_| Error::Invalid(format!("alias {task} is out of range")))?;
-            return self
-                .store
-                .task_for_alias(alias)?
-                .ok_or_else(|| Error::NotFound(format!("alias #{alias}")));
-        }
-        if ids::is_task_id(task) {
-            Ok(task.to_owned())
-        } else {
-            Err(Error::Invalid(format!(
-                "{task:?} is neither a task id (tm-...) nor an alias (#N)"
-            )))
-        }
+        self.store.resolve_task(task)
     }
 
     /// The journal-before-CAS protocol for one task ref (module docs).

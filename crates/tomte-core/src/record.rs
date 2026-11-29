@@ -78,6 +78,21 @@ pub enum GapReason {
     DiskPressure,
     /// Stored excerpts were pruned after [`EXCERPT_RETENTION_MS`].
     Expired,
+    /// The recorder could not keep up: output overflowed its bounded queue,
+    /// or was still queued when the Launch's drain deadline passed.
+    Backpressure,
+}
+
+impl GapReason {
+    /// Every reason, for parsing stored names.
+    pub const ALL: [Self; 6] = [
+        Self::LaunchCap,
+        Self::ProjectCap,
+        Self::RawDisabled,
+        Self::DiskPressure,
+        Self::Expired,
+        Self::Backpressure,
+    ];
 }
 
 /// Excerpts recorded before this time have passed their retention.

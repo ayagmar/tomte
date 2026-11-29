@@ -120,6 +120,7 @@ pub fn spec(launch: &LaunchId, repo: &Path, command: &[&str]) -> LaunchSpec {
         source_repo: repo.to_owned(),
         command: command.iter().map(Into::into).collect(),
         limits: ResourceLimits::default(),
+        extras: tomted::manifest::LaunchExtras::default(),
     }
 }
 
