@@ -23,8 +23,9 @@ use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use tomte_core::change::{Change, ChangeEvent};
 use tomte_core::fence::{Admission, FenceRefusal};
-use tomte_core::ids::{LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
+use tomte_core::ids::{AttemptId, LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
 use tomte_core::intent::{
     Divergence, Intent, IntentEvent, IntentState, IntentTarget, Observation, OwnerDecision,
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
@@ -314,26 +315,42 @@ impl Engine {
 
     /// The projected task behind an id or `#alias`.
     pub fn show(&self, task: &str) -> Result<TaskView> {
-        let task_id = self.resolve_task(task)?;
-        let (spec, alias) = self
-            .store
-            .task(&task_id)?
-            .ok_or_else(|| Error::NotFound(format!("task {task_id}")))?;
-        Ok(TaskView { spec, alias })
+        self.store.task_view(task)
     }
 
     /// The intent behind an op id, or the latest intent on a task's ref.
     pub fn intent_for(&self, target: &str) -> Result<Intent> {
-        if ids::is_op_id(target) {
-            return self
-                .store
-                .intent(&OpId::new(target)?)?
-                .ok_or_else(|| Error::NotFound(format!("intent {target}")));
+        self.store.intent_for(target)
+    }
+
+    /// Starts an Attempt on an active task.
+    pub fn begin_attempt(&mut self, task: &str) -> Result<(AttemptId, TaskView)> {
+        let view = self.show(task)?;
+        if let Some(reason) = &view.spec.tombstone {
+            return Err(Error::Invalid(format!(
+                "{} is tombstoned ({reason})",
+                view.spec.task_id
+            )));
         }
-        let task_id = self.resolve_task(target)?;
+        let attempt = ids::new_attempt_id()?;
         self.store
-            .latest_for(&SerialKey::LocalRef(task_ref(&task_id)?))?
-            .ok_or_else(|| Error::NotFound(format!("intent on task {task_id}")))
+            .insert_attempt(&attempt, &view.spec.task_id, now_ms())?;
+        Ok((attempt, view))
+    }
+
+    /// Appends a Change event for the submission `push_op`.
+    pub fn record_change(&mut self, push_op: &OpId, event: &ChangeEvent) -> Result<Change> {
+        self.store.record_change(push_op, event, now_ms())
+    }
+
+    /// Open Changes, by their submission's push op.
+    pub fn open_changes(&self) -> Result<Vec<(OpId, Change)>> {
+        self.store.open_changes()
+    }
+
+    /// The state database, for reads.
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// The divergence records of `op`.
@@ -402,23 +419,7 @@ impl Engine {
     }
 
     fn resolve_task(&self, task: &str) -> Result<String> {
-        let digits = task.strip_prefix('#').unwrap_or(task);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            let alias: u64 = digits
-                .parse()
-                .map_err(|_| Error::Invalid(format!("alias {task} is out of range")))?;
-            return self
-                .store
-                .task_for_alias(alias)?
-                .ok_or_else(|| Error::NotFound(format!("alias #{alias}")));
-        }
-        if ids::is_task_id(task) {
-            Ok(task.to_owned())
-        } else {
-            Err(Error::Invalid(format!(
-                "{task:?} is neither a task id (tm-...) nor an alias (#N)"
-            )))
-        }
+        self.store.resolve_task(task)
     }
 
     /// The journal-before-CAS protocol for one task ref (module docs).

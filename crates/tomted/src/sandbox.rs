@@ -16,8 +16,11 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::broker::TOKEN_FILE;
+use crate::manifest::SOCK_DIR;
 
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -41,6 +44,11 @@ pub const EXIT_EXEC: u8 = 94;
 pub const EXIT_FD_LEAK: u8 = 95;
 /// The readiness descriptor could not be opened or written.
 pub const EXIT_READY: u8 = 96;
+
+/// `sandbox-exec` flag: export the broker token (see [`SandboxArgs::token_env`]).
+pub const TOKEN_ENV_FLAG: &str = "--broker-token-env";
+/// The variable the broker token is exported as.
+pub const TOKEN_ENV: &str = "TOMTE_BROKER_TOKEN";
 
 /// Written to the readiness descriptor once the sandbox is enforced.
 pub const READY: &[u8] = b"ok\n";
@@ -109,6 +117,10 @@ pub struct SandboxArgs {
     pub read_write: Vec<PathBuf>,
     /// Descriptor number to write [`READY`] to after enforcement.
     pub ready_fd: Option<u32>,
+    /// Export the Launch's broker token (read from its socket directory) to
+    /// the command as `TOMTE_BROKER_TOKEN`, so it never appears in the
+    /// command line or the journaled manifest.
+    pub token_env: bool,
     /// The command and its arguments.
     pub command: Vec<OsString>,
 }
@@ -120,6 +132,9 @@ impl SandboxArgs {
         if let Some(fd) = self.ready_fd {
             out.push("--ready-fd".into());
             out.push(fd.to_string().into());
+        }
+        if self.token_env {
+            out.push(TOKEN_ENV_FLAG.into());
         }
         for path in &self.read_only {
             out.push("--ro".into());
@@ -140,6 +155,7 @@ impl SandboxArgs {
             read_only: Vec::new(),
             read_write: Vec::new(),
             ready_fd: None,
+            token_env: false,
             command: Vec::new(),
         };
         let mut args = args.into_iter();
@@ -161,6 +177,10 @@ impl SandboxArgs {
                             ));
                         }
                     }
+                    continue;
+                }
+                Some(TOKEN_ENV_FLAG) => {
+                    parsed.token_env = true;
                     continue;
                 }
                 Some("--ro") => &mut parsed.read_only,
@@ -297,7 +317,18 @@ pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
     }
     let mut command = parsed.command.into_iter();
     let program = command.next().unwrap_or_default();
-    HelperError::Exec(Command::new(program).args(command).exec())
+    let mut cmd = Command::new(program);
+    cmd.args(command);
+    if parsed.token_env {
+        // Read after Landlock: the socket directory is a read-only root.
+        match std::fs::read_to_string(Path::new(SOCK_DIR).join(TOKEN_FILE)) {
+            Ok(token) => {
+                cmd.env(TOKEN_ENV, token.trim());
+            }
+            Err(err) => return HelperError::Exec(err),
+        }
+    }
+    HelperError::Exec(cmd.exec())
 }
 
 #[cfg(test)]
@@ -312,6 +343,7 @@ mod tests {
             read_only: vec!["/usr".into(), "/etc".into()],
             read_write: vec!["/work".into()],
             ready_fd: Some(7),
+            token_env: true,
             command: vec!["/bin/sh".into(), "-c".into(), "--ro".into()],
         };
         assert_eq!(SandboxArgs::parse(args.to_args()).unwrap(), args);

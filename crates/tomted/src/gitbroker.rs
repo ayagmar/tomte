@@ -137,7 +137,8 @@ impl WriterLog {
         Self(journal)
     }
 
-    fn ask<T: Send + 'static>(
+    /// Runs `job` on the writer thread and waits for its answer.
+    pub fn ask<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -327,6 +328,11 @@ impl GitBroker {
             fences,
             unknown: Mutex::default(),
         })
+    }
+
+    /// The forge client.
+    pub fn forge(&self) -> &GitHub {
+        &self.forge
     }
 
     /// The trusted repository.

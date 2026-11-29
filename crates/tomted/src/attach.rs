@@ -57,8 +57,13 @@ impl std::fmt::Debug for Bridge {
 }
 
 impl Bridge {
-    /// Binds `socket` (mode `0600`) and starts serving `master`.
-    pub fn start(master: File, socket: PathBuf) -> io::Result<Self> {
+    /// Binds `socket` (mode `0600`) and starts serving `master`. Every
+    /// output chunk is also sent to `tap`, if any, until its receiver goes.
+    pub fn start(
+        master: File,
+        socket: PathBuf,
+        tap: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> io::Result<Self> {
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -75,7 +80,7 @@ impl Bridge {
             let socket = socket.clone();
             let done = done.clone();
             thread::spawn(move || {
-                pump(master, &shared, &socket);
+                pump(master, &shared, &socket, tap);
                 let _ = done.send(());
             })
         };
@@ -108,7 +113,7 @@ impl Bridge {
     }
 }
 
-fn pump(mut master: File, shared: &Shared, socket: &Path) {
+fn pump(mut master: File, shared: &Shared, socket: &Path, mut tap: Option<mpsc::Sender<Vec<u8>>>) {
     let mut buf = [0u8; 4096];
     loop {
         let n = match master.read(&mut buf) {
@@ -119,6 +124,12 @@ fn pump(mut master: File, shared: &Shared, socket: &Path) {
             Err(_) => break,
         };
         let chunk = buf.get(..n).unwrap_or_default();
+        if tap
+            .as_ref()
+            .is_some_and(|t| t.send(chunk.to_vec()).is_err())
+        {
+            tap = None;
+        }
         let mut state = shared.lock();
         state.replay.extend(chunk);
         let excess = state.replay.len().saturating_sub(REPLAY_BYTES);

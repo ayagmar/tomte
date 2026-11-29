@@ -27,9 +27,12 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
+use tomte_core::record::RawRecording;
 
+use crate::claude::ClaudeRuntime;
 use crate::control::{
-    CONTROL_DIR, MAX_REQUEST, StopAnswer, error_json, owner_socket, status_json, stop_socket,
+    CONTROL_DIR, MAX_REQUEST, StopAnswer, TryMessage, TryRequest, error_json, owner_socket,
+    status_json, stop_socket,
 };
 use crate::engine::{Config, Engine};
 use crate::error::{Error, Result, io_at};
@@ -58,6 +61,12 @@ pub struct DaemonConfig {
     pub deadlines: Deadlines,
     /// The Git and forge broker; without it every broker call is refused.
     pub forge: Option<ForgeSettings>,
+    /// The agent runtime `try` launches; without it `try` is refused.
+    pub runtime: Option<ClaudeRuntime>,
+    /// Class 3 raw recording of Launch output.
+    pub raw_recording: RawRecording,
+    /// Pause between two polls of open PRs (with a forge).
+    pub observe_interval: Duration,
 }
 
 /// `tomted serve` broker flags: trusted configuration only.
@@ -110,104 +119,173 @@ pub(crate) fn log(message: &str) {
     let _ = writeln!(io::stderr(), "tomted: {message}");
 }
 
+/// A started daemon: the engine on its writer thread, the supervisor, the
+/// stop socket and restart reconciliation, without the owner socket yet.
+/// `tomted serve` and `tomte serve` add the owner socket and the landing
+/// observer ([`Daemon::serve`]); `tomte try` without a running daemon uses
+/// one in-process for a single Launch ([`Daemon::try_task`]).
+#[derive(Debug)]
+pub struct Daemon {
+    pub(crate) home: PathBuf,
+    pub(crate) repo: PathBuf,
+    pub(crate) sup: Arc<Supervisor>,
+    pub(crate) journal: WriterLog,
+    pub(crate) broker: Option<Arc<GitBroker>>,
+    pub(crate) runtime: Option<ClaudeRuntime>,
+    observe_interval: Duration,
+}
+
 /// Runs the daemon. Returns only when startup fails.
 pub fn serve(config: DaemonConfig) -> Result<()> {
-    let DaemonConfig {
-        home,
-        repo,
-        tools,
-        deadlines,
-        forge,
-    } = config;
-    let mut engine = Engine::open(Config::new(home.clone(), repo.clone()))?;
-    let restarted = engine.restart_launches()?;
-    let (journal, entries) = mpsc::channel();
-    let git = tools.git.clone();
-    let mut sup = Supervisor::new(tools, home.clone())
-        .map_err(io_at(&home))?
-        .with_journal(journal.clone());
-    let broker = match forge {
-        Some(forge) => {
-            let broker = Arc::new(GitBroker::new(
-                broker_config(&home, &git, forge)?,
-                Arc::new(WriterLog::new(journal)),
-                Arc::clone(sup.fences()),
-            )?);
-            sup = sup.with_dispatcher(broker.clone());
-            Some(broker)
-        }
-        None => None,
-    };
-    let sup = Arc::new(sup);
-    thread::spawn(move || writer(engine, &entries));
-    if let Some(broker) = &broker {
-        // Before any Launch can submit: drop pins a crash left behind.
-        match broker.sweep_pins() {
-            Ok(removed) => {
-                for pin in removed {
-                    log(&format!("removed orphaned candidate pin {pin}"));
-                }
+    Daemon::start(config)?.serve()
+}
+
+impl Daemon {
+    /// Takes the writer lock, recovers, adopts restarted Launches and binds
+    /// the stop socket.
+    pub fn start(config: DaemonConfig) -> Result<Self> {
+        let DaemonConfig {
+            home,
+            repo,
+            tools,
+            deadlines,
+            forge,
+            runtime,
+            raw_recording,
+            observe_interval,
+        } = config;
+        let mut engine_config = Config::new(home.clone(), repo.clone());
+        engine_config.raw_recording = raw_recording;
+        let mut engine = Engine::open(engine_config)?;
+        let restarted = engine.restart_launches()?;
+        let (journal, entries) = mpsc::channel();
+        let git = tools.git.clone();
+        let mut sup = Supervisor::new(tools, home.clone())
+            .map_err(io_at(&home))?
+            .with_journal(journal.clone());
+        let broker = match forge {
+            Some(forge) => {
+                let broker = Arc::new(GitBroker::new(
+                    broker_config(&home, &git, forge)?,
+                    Arc::new(WriterLog::new(journal.clone())),
+                    Arc::clone(sup.fences()),
+                )?);
+                sup = sup.with_dispatcher(broker.clone());
+                Some(broker)
             }
-            Err(err) => log(&format!("broker pin sweep: {err}")),
-        }
-    }
-    if let Some(broker) = broker {
-        thread::spawn(move || match broker.reconcile_unresolved() {
-            Ok(results) => {
-                for result in results {
-                    match result {
-                        Ok(intent) => log(&format!(
-                            "reconciled {}: {}",
-                            intent.op_id(),
-                            intent.why().state
-                        )),
-                        Err(err) => log(&format!("broker reconcile: {err}")),
+            None => None,
+        };
+        let sup = Arc::new(sup);
+        thread::spawn(move || writer(engine, &entries));
+        if let Some(broker) = &broker {
+            // Before any Launch can submit: drop pins a crash left behind.
+            match broker.sweep_pins() {
+                Ok(removed) => {
+                    for pin in removed {
+                        log(&format!("removed orphaned candidate pin {pin}"));
                     }
                 }
+                Err(err) => log(&format!("broker pin sweep: {err}")),
             }
-            Err(err) => log(&format!("broker reconcile: {err}")),
-        });
+            let broker = Arc::clone(broker);
+            thread::spawn(move || match broker.reconcile_unresolved() {
+                Ok(results) => {
+                    for result in results {
+                        match result {
+                            Ok(intent) => log(&format!(
+                                "reconciled {}: {}",
+                                intent.op_id(),
+                                intent.why().state
+                            )),
+                            Err(err) => log(&format!("broker reconcile: {err}")),
+                        }
+                    }
+                }
+                Err(err) => log(&format!("broker reconcile: {err}")),
+            });
+        }
+
+        // The stop socket is bound before anything a Launch could have touched;
+        // restart never rebinds broker sockets. Adoption is memory only, so it
+        // cannot fail on anything a Launch controls, and it completes before the
+        // stop loop serves: `stop-all` never misses an adopted Launch.
+        let control_dir = home.join(CONTROL_DIR);
+        workspace::private_dir(&control_dir).map_err(io_at(&control_dir))?;
+        let stop = bind(&stop_socket(&home))?;
+        let mut adopted = Vec::new();
+        for (launch, unit) in restarted {
+            match sup.adopt(launch.clone(), unit) {
+                Ok(()) => adopted.push(launch),
+                Err(err) => log(&format!("{}: not adopted: {err}", launch.id())),
+            }
+        }
+        {
+            let sup = Arc::clone(&sup);
+            thread::spawn(move || serve_stop(&stop, &sup));
+        }
+        for launch in adopted {
+            if launch.state().is_terminal() {
+                continue;
+            }
+            let sup = Arc::clone(&sup);
+            thread::spawn(move || match sup.reconcile(launch.id(), deadlines) {
+                Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
+                Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
+            });
+        }
+        Ok(Self {
+            home,
+            repo,
+            sup,
+            journal: WriterLog::new(journal),
+            broker,
+            runtime,
+            observe_interval,
+        })
     }
 
-    // The stop socket is bound before anything a Launch could have touched;
-    // restart never rebinds broker sockets. Adoption is memory only, so it
-    // cannot fail on anything a Launch controls, and it completes before the
-    // stop loop serves: `stop-all` never misses an adopted Launch.
-    let control_dir = home.join(CONTROL_DIR);
-    workspace::private_dir(&control_dir).map_err(io_at(&control_dir))?;
-    let stop = bind(&stop_socket(&home))?;
-    let mut adopted = Vec::new();
-    for (launch, unit) in restarted {
-        match sup.adopt(launch.clone(), unit) {
-            Ok(()) => adopted.push(launch),
-            Err(err) => log(&format!("{}: not adopted: {err}", launch.id())),
+    /// The supervisor.
+    pub fn supervisor(&self) -> &Arc<Supervisor> {
+        &self.sup
+    }
+
+    /// Runs `job` on the writer thread's engine and waits for its answer.
+    /// Every entry queued before it has been applied when it runs.
+    pub fn ask<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.journal.ask(job)
+    }
+
+    /// Binds the owner socket, starts the landing observer, and serves
+    /// owner requests until the process ends.
+    pub fn serve(self) -> Result<()> {
+        let owner = bind(&owner_socket(&self.home))?;
+        let daemon = Arc::new(self);
+        if daemon.broker.is_some() {
+            let daemon = Arc::clone(&daemon);
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(daemon.observe_interval);
+                    for line in crate::observer::observe(&daemon) {
+                        log(&line);
+                    }
+                }
+            });
         }
-    }
-    {
-        let sup = Arc::clone(&sup);
-        thread::spawn(move || serve_stop(&stop, &sup));
-    }
-    for launch in adopted {
-        if launch.state().is_terminal() {
-            continue;
+        log(&format!("serving {}", daemon.home.display()));
+        for conn in owner.incoming() {
+            let Ok(conn) = conn else { continue };
+            let daemon = Arc::clone(&daemon);
+            // A start or a try runs for as long as its Launch, so each
+            // request gets its own thread.
+            thread::spawn(move || {
+                let _ = owner_connection(conn, &daemon);
+            });
         }
-        let sup = Arc::clone(&sup);
-        thread::spawn(move || match sup.reconcile(launch.id(), deadlines) {
-            Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
-            Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
-        });
+        Ok(())
     }
-    let owner = bind(&owner_socket(&home))?;
-    log(&format!("serving {}", home.display()));
-    for conn in owner.incoming() {
-        let Ok(conn) = conn else { continue };
-        let (sup, repo) = (Arc::clone(&sup), repo.clone());
-        // A start waits for the sandbox to come up, so each runs apart.
-        thread::spawn(move || {
-            let _ = answer(conn, |line| owner_request(line, &sup, &repo));
-        });
-    }
-    Ok(())
 }
 
 /// How long the stop loop waits on one client's request line or answer.
@@ -274,10 +352,40 @@ struct StartRequest {
     command: Vec<String>,
 }
 
+/// One owner connection: `try <json>` streams its messages; any other
+/// request gets one answer line.
+fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
+    let mut writer = conn.try_clone()?;
+    let mut line = String::new();
+    BufReader::new(conn.take(MAX_REQUEST)).read_line(&mut line)?;
+    let line = line.trim_end();
+    if let Some(body) = line.strip_prefix("try ") {
+        let request: TryRequest = match serde_json::from_str(body) {
+            Ok(request) => request,
+            Err(err) => {
+                let reply = TryMessage::Error(format!("bad try request: {err}"));
+                return writer.write_all(format!("{}\n", reply.to_json()).as_bytes());
+            }
+        };
+        let mut send = |message: TryMessage| {
+            // A client that went away does not stop the Launch.
+            let _ = writer.write_all(format!("{}\n", message.to_json()).as_bytes());
+        };
+        let last = match daemon.try_task(&request.task, &mut send) {
+            Ok(outcome) => TryMessage::Outcome(outcome),
+            Err(err) => TryMessage::Error(err.to_string()),
+        };
+        send(last);
+        return Ok(());
+    }
+    let reply = owner_request(line, &daemon.sup, &daemon.repo);
+    writer.write_all(format!("{reply}\n").as_bytes())
+}
+
 /// The owner socket: `start <json>` registers, spawns and watches a Launch.
 fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
     let Some(body) = line.strip_prefix("start ") else {
-        return error_json("expected `start <json>`");
+        return error_json("expected `start <json>` or `try <json>`");
     };
     let start: StartRequest = match serde_json::from_str(body) {
         Ok(start) => start,
@@ -295,6 +403,7 @@ fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
         source_repo: repo.to_path_buf(),
         command: start.command.into_iter().map(Into::into).collect(),
         limits: ResourceLimits::default(),
+        extras: crate::manifest::LaunchExtras::default(),
     };
     let running = match sup.prepare(spec).and_then(|prepared| prepared.spawn()) {
         Ok(running) => running,
@@ -446,6 +555,9 @@ pub fn parse_args(
         tools,
         deadlines,
         forge,
+        runtime: None,
+        raw_recording: RawRecording::Disabled,
+        observe_interval: Duration::from_secs(crate::config::OBSERVE_INTERVAL_SECS),
     })
 }
 

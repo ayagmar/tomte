@@ -20,10 +20,12 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod changes;
 mod launches;
 mod recording;
 pub(crate) mod submissions;
 
+pub use changes::label as change_label;
 pub use launches::state_label;
 pub use recording::{
     Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
@@ -201,6 +203,34 @@ CREATE TABLE submissions (
 
 CREATE INDEX submissions_by_launch ON submissions (launch_id, created_at);
 ",
+    r"
+-- S1-10: the task each Attempt works on. The Attempt's state is derived on
+-- read from its Launches, intents and Change, never stored.
+CREATE TABLE attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id    TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX attempts_by_task ON attempts (task_id, created_at);
+CREATE INDEX launches_by_attempt ON launches (attempt_id);
+
+-- The Change of one submission, event-sourced like intents. `state` and
+-- `terminal` are derived from the replayed events and kept for queries.
+CREATE TABLE changes (
+    push_op  TEXT PRIMARY KEY REFERENCES submissions(push_op),
+    state    TEXT NOT NULL,
+    terminal INTEGER NOT NULL CHECK (terminal IN (0, 1))
+) STRICT;
+
+CREATE TABLE change_events (
+    push_op     TEXT NOT NULL REFERENCES changes(push_op),
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    event       TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (push_op, seq)
+) STRICT;
+",
 ];
 
 /// The newest schema version this build knows.
@@ -295,6 +325,81 @@ impl Store {
             path: path.to_path_buf(),
             raw: options.raw,
         })
+    }
+
+    /// Opens the database read-only: no writer lock, no migration, no
+    /// recovery. For reading while `tomted` serves the home (it reconciled
+    /// at its own start). Refuses a database at another schema version.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Err(Error::NotFound(format!(
+                "state database {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(Error::NewerSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if found < SCHEMA_VERSION {
+            return Err(Error::Invalid(format!(
+                "state database is at schema {found}; a write command (or tomted) migrates it to {SCHEMA_VERSION}"
+            )));
+        }
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            raw: RawRecording::Disabled,
+        })
+    }
+
+    /// The task id behind a task id or `#alias`.
+    pub fn resolve_task(&self, task: &str) -> Result<String> {
+        let digits = task.strip_prefix('#').unwrap_or(task);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let alias: u64 = digits
+                .parse()
+                .map_err(|_| Error::Invalid(format!("alias {task} is out of range")))?;
+            return self
+                .task_for_alias(alias)?
+                .ok_or_else(|| Error::NotFound(format!("alias #{alias}")));
+        }
+        if crate::ids::is_task_id(task) {
+            Ok(task.to_owned())
+        } else {
+            Err(Error::Invalid(format!(
+                "{task:?} is neither a task id (tm-...) nor an alias (#N)"
+            )))
+        }
+    }
+
+    /// The projected task behind an id or `#alias`.
+    pub fn task_view(&self, task: &str) -> Result<crate::engine::TaskView> {
+        let task_id = self.resolve_task(task)?;
+        let (spec, alias) = self
+            .task(&task_id)?
+            .ok_or_else(|| Error::NotFound(format!("task {task_id}")))?;
+        Ok(crate::engine::TaskView { spec, alias })
+    }
+
+    /// The intent behind an op id, or the latest intent on a task's ref.
+    pub fn intent_for(&self, target: &str) -> Result<Intent> {
+        if crate::ids::is_op_id(target) {
+            return self
+                .intent(&OpId::new(target)?)?
+                .ok_or_else(|| Error::NotFound(format!("intent {target}")));
+        }
+        let task_id = self.resolve_task(target)?;
+        self.latest_for(&SerialKey::LocalRef(crate::task::task_ref(&task_id)?))?
+            .ok_or_else(|| Error::NotFound(format!("intent on task {task_id}")))
     }
 
     /// The database file.
@@ -451,11 +556,20 @@ impl Store {
 
     /// The divergence records of `op`, oldest first.
     pub fn divergences(&self, op: &OpId) -> Result<Vec<DivergenceRecord>> {
-        let mut stmt = self.conn.prepare(
+        self.divergences_where("WHERE op_id = ?1", &[op.as_str()])
+    }
+
+    /// Every divergence record, oldest first.
+    pub fn all_divergences(&self) -> Result<Vec<DivergenceRecord>> {
+        self.divergences_where("", &[])
+    }
+
+    fn divergences_where(&self, filter: &str, args: &[&str]) -> Result<Vec<DivergenceRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT op_id, ref_name, expected_old, expected_new, observed, recorded_at
-             FROM divergences WHERE op_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map([op.as_str()], |r| {
+             FROM divergences {filter} ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             Ok(DivergenceRecord {
                 op_id: r.get(0)?,
                 ref_name: r.get(1)?,
@@ -929,7 +1043,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

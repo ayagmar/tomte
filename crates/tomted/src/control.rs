@@ -7,9 +7,10 @@
 //! - `stop.sock`, the independent stop path: `stop <launch-id>`, `stop-all`
 //!   and `status`. Its handler touches only memory and `systemctl`.
 //! - `owner.sock`: `start <json>`, which registers a Launch in SQLite before
-//!   spawning it.
+//!   spawning it, and `try {"task": ".."}`, which runs one builder Launch for
+//!   a task and streams [`TryMessage`] lines until its outcome.
 //!
-//! Every answer is one JSON object; failures carry `"error"`.
+//! Every answer is one JSON object per line; failures carry `"error"`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -153,4 +154,69 @@ pub fn status_json(status: &LaunchStatus) -> Value {
 /// An error answer.
 pub fn error_json(message: impl std::fmt::Display) -> Value {
     json!({ "error": message.to_string() })
+}
+
+/// `try` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TryRequest {
+    /// Task id or `#alias`.
+    pub task: String,
+}
+
+/// How a `try` ended, once its Launch is settled and its capsules sealed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TryOutcome {
+    /// The task.
+    pub task_id: String,
+    /// The Attempt started for it.
+    pub attempt: String,
+    /// The builder Launch.
+    pub launch: String,
+    /// The Launch state at the end.
+    pub launch_state: String,
+    /// The agent's exit code, if it exited by itself.
+    pub exit_code: Option<i32>,
+    /// Sealed replay capsules: the Launch's, then each submission intent's.
+    pub capsules: Vec<u64>,
+}
+
+/// One line of a `try` stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TryMessage {
+    /// The Launch is running.
+    Started {
+        /// The Launch.
+        launch: String,
+        /// Its scope unit.
+        scope_unit: String,
+    },
+    /// Sanitized terminal output, as recorded (secrets redacted).
+    Excerpt(String),
+    /// The final message on success.
+    Outcome(TryOutcome),
+    /// The final message on failure.
+    Error(String),
+}
+
+impl TryMessage {
+    /// As one JSON value.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(error_json)
+    }
+}
+
+/// Sends one request line and hands each JSON answer line to `each` until
+/// the daemon closes the connection. No read timeout: a `try` lasts as long
+/// as its Launch.
+pub fn request_stream(socket: &Path, line: &str, mut each: impl FnMut(Value)) -> io::Result<()> {
+    let mut conn = UnixStream::connect(socket)?;
+    conn.write_all(format!("{line}\n").as_bytes())?;
+    for answer in BufReader::new(conn).lines() {
+        let answer = answer?;
+        let value = serde_json::from_str(&answer)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        each(value);
+    }
+    Ok(())
 }

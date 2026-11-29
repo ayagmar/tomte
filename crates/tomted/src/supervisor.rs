@@ -49,7 +49,7 @@ use crate::cmd;
 use crate::fence::{FenceTable, InFlight};
 use crate::host::{self, HostTools, Unavailable};
 use crate::manifest::{
-    IsolationManifest, LaunchDirs, ManifestError, ResourceLimits, validate_launch_id,
+    IsolationManifest, LaunchDirs, LaunchExtras, ManifestError, ResourceLimits, validate_launch_id,
 };
 use crate::pty;
 use crate::quiescence;
@@ -82,6 +82,8 @@ pub struct LaunchSpec {
     pub command: Vec<OsString>,
     /// Scope limits.
     pub limits: ResourceLimits,
+    /// Extra environment and read-only runtime files.
+    pub extras: LaunchExtras,
 }
 
 /// Why a Launch could not be prepared, spawned or settled.
@@ -484,6 +486,7 @@ impl Supervisor {
             dirs.clone(),
             spec.command,
             spec.limits,
+            spec.extras,
         )?;
         let attach_socket = self.attach_socket(&spec.launch);
         let broker_socket = dirs.sock.join(BROKER_SOCKET);
@@ -511,6 +514,7 @@ impl Supervisor {
             broker,
             manifest,
             attach_socket,
+            output: None,
         })
     }
 
@@ -542,6 +546,18 @@ impl Supervisor {
     /// queued for the journal, not awaited.
     pub fn stop(&self, launch: &LaunchId) -> Result<StopReport, LaunchError> {
         Ok(self.cell(launch)?.stop())
+    }
+
+    /// The owning Attempt consumed `launch`'s exit report:
+    /// `ExitedReportPending` becomes `Completed`. Any other state is left
+    /// as it is. Returns the state afterwards.
+    pub fn report_consumed(&self, launch: &LaunchId) -> Result<LaunchState, LaunchError> {
+        let cell = self.cell(launch)?;
+        let state = cell.launch().state();
+        if let LaunchState::ExitedReportPending(_) = state {
+            cell.step_from(state, LaunchEvent::ReportConsumed)?;
+        }
+        Ok(cell.launch().state())
     }
 
     /// [`Supervisor::stop`] for every Launch that may still have a scope:
@@ -1011,6 +1027,7 @@ pub struct PreparedLaunch {
     broker: Broker,
     manifest: IsolationManifest,
     attach_socket: PathBuf,
+    output: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl PreparedLaunch {
@@ -1022,6 +1039,14 @@ impl PreparedLaunch {
     /// The manifest the Launch will run under.
     pub fn manifest(&self) -> &IsolationManifest {
         &self.manifest
+    }
+
+    /// Sends a copy of every PTY output chunk to `output`, for the
+    /// recorder. The terminal never waits for it.
+    #[must_use]
+    pub fn with_output(mut self, output: mpsc::Sender<Vec<u8>>) -> Self {
+        self.output = Some(output);
+        self
     }
 
     /// Registers the Launch durably when the supervisor is journaled, then
@@ -1037,6 +1062,7 @@ impl PreparedLaunch {
             broker,
             manifest,
             attach_socket,
+            output,
         } = self;
         let journal = lock(&cell.tracked).journal.clone();
         if let Some(journal) = &journal {
@@ -1045,7 +1071,7 @@ impl PreparedLaunch {
         // From here a stop can reach the Launch: before any launcher runs.
         lock(&registry).insert(manifest.launch().clone(), Arc::clone(&cell));
         let pty = pty::open()?;
-        let bridge = Bridge::start(pty.master, attach_socket.clone())?;
+        let bridge = Bridge::start(pty.master, attach_socket.clone(), output)?;
         let (ready_read, ready_write) = pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)?;
         let ready_fd = u32::try_from(ready_write.as_raw_fd())
             .map_err(|_| io::Error::other("negative descriptor"))?;
