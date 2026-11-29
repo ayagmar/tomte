@@ -350,7 +350,10 @@ impl Git {
     }
 
     /// Fetches a bundle's `refs/tomte/*` refs as they are, all or none.
-    pub fn bundle_fetch(&self, path: &Path) -> Result<()> {
+    /// The fetch child inherits `quiescence_lock` as its stdin, like the
+    /// task CAS, so a restore resumed after a crash can tell whether it is
+    /// still running.
+    pub fn bundle_fetch(&self, path: &Path, quiescence_lock: File) -> Result<()> {
         let args: [&OsStr; 7] = [
             "fetch".as_ref(),
             "--quiet".as_ref(),
@@ -360,7 +363,36 @@ impl Git {
             path.as_os_str(),
             "refs/tomte/*:refs/tomte/*".as_ref(),
         ];
-        self.run(args, None).map(drop)
+        let fail = |detail: String| Error::Git {
+            args: "fetch <bundle> refs/tomte/*:refs/tomte/*".into(),
+            detail,
+        };
+        let out = self
+            .command()
+            .args(args)
+            .stdin(Stdio::from(quiescence_lock))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(Child::wait_with_output)
+            .map_err(|e| fail(e.to_string()))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(fail(format!(
+                "{}: {}",
+                out.status,
+                text(&out.stderr).trim()
+            )))
+        }
+    }
+
+    /// The object id `path`'s content would have as a blob (nothing is
+    /// written), used as a content digest.
+    pub fn hash_file(&self, path: &Path) -> Result<Oid> {
+        let args: [&OsStr; 3] = ["hash-object".as_ref(), "--".as_ref(), path.as_os_str()];
+        let out = self.run(args, None)?;
+        parse_oid(text(&out).trim())
     }
 }
 

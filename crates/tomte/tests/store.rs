@@ -38,6 +38,12 @@ case " $* " in
           exit $rc ;;
       esac
     fi ;;
+  *" fetch "*" refs/tomte/*:refs/tomte/*"*)
+    if [ -n "$ctl" ] && [ "$(cat "$ctl/mode" 2>/dev/null)" = fetch-pause ]; then
+      printf '%s\n' "$*" > "$ctl/args"
+      echo $$ > "$ctl/pid.tmp" && mv "$ctl/pid.tmp" "$ctl/pid"
+      while [ ! -e "$ctl/go" ]; do sleep 0.02; done
+    fi ;;
 esac
 exec "$TOMTE_TEST_REAL_GIT" "$@"
 "#;
@@ -110,6 +116,10 @@ impl Fixture {
     }
 
     fn tomte_with_home(&self, home: &std::path::Path) -> Command {
+        self.tomte_at(home, &self.repo)
+    }
+
+    fn tomte_at(&self, home: &std::path::Path, repo: &std::path::Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tomte"));
         cmd.env_clear()
             .env("PATH", self.path_env())
@@ -119,7 +129,7 @@ impl Fixture {
             .arg("--home")
             .arg(home)
             .arg("--repo")
-            .arg(&self.repo);
+            .arg(repo);
         cmd
     }
 
@@ -275,9 +285,12 @@ impl Fixture {
         }
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
         let args = fs::read_to_string(self.ctl.join("args")).unwrap();
+        // Task CAS children name the ref and its new value; fetches do not.
         let mut words = args.split_whitespace();
-        let ref_name = words.find(|w| w.starts_with("refs/tomte/tasks/")).unwrap();
-        let new_oid = words.next().unwrap().to_owned();
+        let ref_name = words
+            .find(|w| w.starts_with("refs/tomte/tasks/"))
+            .unwrap_or_default();
+        let new_oid = words.next().unwrap_or_default().to_owned();
         let task_id = ref_name.trim_start_matches("refs/tomte/tasks/").to_owned();
         (
             child,
@@ -287,6 +300,17 @@ impl Fixture {
                 new_oid,
             },
         )
+    }
+}
+
+impl Drop for Fixture {
+    /// Reaps a still-paused wrapper child even when an assertion failed, so
+    /// no test leaves a process behind.
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.ctl.join("mode"));
+        if let Ok(pid) = fs::read_to_string(self.ctl.join("pid")) {
+            kill_pid(pid.trim());
+        }
     }
 }
 
@@ -777,33 +801,122 @@ fn backup_and_restore_resolve_relative_paths_against_the_cwd() {
     assert_eq!(g.show_json(&a)["title"], "A");
 }
 
-/// Catches a restore killed after fetching the refs leaving a repository
-/// that can neither be opened safely nor restored again.
+/// Catches a resumed restore racing the fetch child of the killed one:
+/// while that child lives, rerunning the restore is refused.
 #[test]
-fn interrupted_restore_blocks_open_and_resumes() {
+fn restore_resume_waits_for_a_surviving_fetch_child() {
     let f = Fixture::new();
     let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
     let dest = f.root.join("backup");
     f.ok(&["backup", dest.to_str().unwrap()]);
 
-    // The state a restore killed between fetch and database install leaves.
     let g = f.sibling();
-    fs::create_dir_all(&g.home).unwrap();
-    fs::write(g.home.join("restore-in-progress"), "").unwrap();
-    g.git(
-        &[
-            "fetch",
-            "--quiet",
-            dest.join("refs.bundle").to_str().unwrap(),
-            "refs/tomte/*:refs/tomte/*",
-        ],
-        None,
-    );
+    let (mut tomte, paused) = g.until_paused("fetch-pause", &["restore", dest.to_str().unwrap()]);
+    sigkill(&mut tomte);
+    assert!(alive(&paused.pid), "the fetch child must outlive tomte");
+    // A resume that ignored the live child would fetch again; let that run
+    // through so a broken guard fails here instead of hanging.
+    g.clear_mode();
 
+    let out = g
+        .tomte()
+        .args([
+            "--quiescence-wait-ms",
+            "100",
+            "restore",
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("fetch is still running"),
+        "{out:?}"
+    );
     let stderr = g.fails(&["task", "show", &a]);
     assert!(stderr.contains("interrupted restore"), "{stderr}");
+
+    g.release_child();
+    wait_gone(&paused.pid);
     g.ok(&["restore", dest.to_str().unwrap()]);
     assert_eq!(g.show_json(&a), f.show_json(&a));
+    assert!(!g.home.join("restore-in-progress").exists());
+}
+
+/// Catches a resume that trusts any marker: after a restore killed with its
+/// fetch child, rerunning it with another backup or into another repository
+/// is refused, and the original restore still completes.
+#[test]
+fn restore_resume_after_a_dead_fetch_child_checks_backup_and_repo() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let dest = f.root.join("backup");
+    f.ok(&["backup", dest.to_str().unwrap()]);
+    f.ok(&["task", "add", "--title", "B"]);
+    let other_backup = f.root.join("backup-2");
+    f.ok(&["backup", other_backup.to_str().unwrap()]);
+
+    let g = f.sibling();
+    let (mut tomte, paused) = g.until_paused("fetch-pause", &["restore", dest.to_str().unwrap()]);
+    sigkill(&mut tomte);
+    kill_pid(&paused.pid);
+    g.clear_mode();
+    let marker: Value =
+        serde_json::from_str(&fs::read_to_string(g.home.join("restore-in-progress")).unwrap())
+            .unwrap();
+    assert_eq!(marker["phase"], "fetching");
+
+    let stderr = g.fails(&["restore", other_backup.to_str().unwrap()]);
+    assert!(stderr.contains("different backup"), "{stderr}");
+    let other_repo = g.root.join("other-repo");
+    g.git(&["init", "-q", other_repo.to_str().unwrap()], None);
+    let out = g
+        .tomte_at(&g.home, &other_repo)
+        .args(["restore", dest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("interrupted restore into repository"),
+        "{out:?}"
+    );
+
+    g.ok(&["restore", dest.to_str().unwrap()]);
+    assert_eq!(g.show_json(&a), f.show_json(&a));
+    g.fails(&["task", "show", "#2"]);
+}
+
+/// Catches an open that is refused for a home bound to another repository
+/// but still rewrites that repository's ownership record.
+#[test]
+fn refused_open_leaves_the_other_repository_ownership_alone() {
+    let f = Fixture::new();
+    f.ok(&["task", "add", "--title", "A"]);
+    let owner_marker = |fx: &Fixture| fs::read(fx.repo.join(".git/tomte-owner")).ok();
+
+    // Repository B owned by its own home.
+    let g = f.sibling();
+    g.ok(&["task", "add", "--title", "B"]);
+    let before = owner_marker(&g);
+    assert!(before.is_some());
+    // Repository C never opened.
+    let h = f.sibling();
+
+    for (target, expected) in [(&g, before), (&h, None)] {
+        let out = f
+            .tomte_at(&f.home, &target.repo)
+            .args(["task", "show", "#1"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bound to repository"),
+            "{out:?}"
+        );
+        assert_eq!(owner_marker(target), expected);
+    }
+    assert_eq!(g.show_json("#1")["title"], "B");
+    h.ok(&["task", "add", "--title", "C"]);
 }
 
 /// Scenario 12b. Catches a backup whose database and refs disagree, or a

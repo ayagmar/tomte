@@ -44,39 +44,13 @@ impl OpLocks {
     /// Creates and exclusively locks the op's lock file. Pass a clone to the
     /// child's stdin before spawning it.
     pub fn acquire(&self, op: &OpId) -> Result<File> {
-        let path = self.path(op);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_at(&path))?;
-        file.lock().map_err(io_at(&path))?;
-        Ok(file)
+        acquire_file(&self.path(op))
     }
 
     /// Whether every process holding the op's lock has exited, waiting up to
     /// `wait` for it to be released.
     pub fn probe(&self, op: &OpId, wait: Duration) -> Result<Quiescence> {
-        let path = self.path(op);
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Quiescence::Confirmed),
-            Err(e) => return Err(io_at(&path)(e)),
-        };
-        let deadline = Instant::now().checked_add(wait);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Quiescence::Confirmed),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(e)) => return Err(io_at(&path)(e)),
-            }
-            if deadline.is_none_or(|d| Instant::now() >= d) {
-                return Ok(Quiescence::NotConfirmed);
-            }
-            std::thread::sleep(RETRY);
-        }
+        probe_file(&self.path(op), wait)
     }
 
     /// Removes the op's lock file once its intent is settled.
@@ -104,5 +78,58 @@ impl OpLocks {
         }
         ops.sort();
         Ok(ops)
+    }
+}
+
+/// Creates and exclusively locks the lock file at `path`; hand a clone to a
+/// child's stdin to make the lock live as long as the child.
+pub fn acquire_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_at(path))?;
+    file.lock().map_err(io_at(path))?;
+    Ok(file)
+}
+
+/// Whether every process holding the lock at `path` has exited, waiting up to
+/// `wait`. A missing file means no child was ever given it.
+pub fn probe_file(path: &Path, wait: Duration) -> Result<Quiescence> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Quiescence::Confirmed),
+        Err(e) => return Err(io_at(path)(e)),
+    };
+    let deadline = Instant::now().checked_add(wait);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Quiescence::Confirmed),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(io_at(path)(e)),
+        }
+        if deadline.is_none_or(|d| Instant::now() >= d) {
+            return Ok(Quiescence::NotConfirmed);
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+/// Like [`acquire_file`], but returns `None` instead of waiting when another
+/// process (a surviving child) holds the lock.
+pub fn try_acquire_file(path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_at(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(io_at(path)(e)),
     }
 }

@@ -27,18 +27,21 @@ the common directory. `tomte restore` takes the repository over.
 | `tomte.db` | SQLite database (WAL) |
 | `tomted.lock` | Single-writer lock |
 | `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
+| `restore-in-progress` | JSON restore marker, present only during a restore |
+| `restore-fetch.lock` | Quiescence lock of restore's `git fetch` child |
 
 The home is created with mode `0700`. The database records the repository's
-common Git directory and refuses to open against another repository.
-`restore-in-progress` exists only while a restore installs refs and the
-database.
+common Git directory and refuses to open against another repository. That
+check runs before the repository's ownership record is touched, so a refused
+open leaves another repository's owner as it was.
 
 ## SQLite
 
 Settings are applied and read back on every open: `journal_mode = WAL`,
 `synchronous = FULL`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`,
 `busy_timeout = 5 s`. A `PASSIVE` checkpoint runs when the engine closes and
-before a backup. Every write is one `BEGIN IMMEDIATE` transaction.
+before a backup. Every write, metadata included, is one `BEGIN IMMEDIATE`
+transaction.
 
 Schema migrations are an append-only list in `store.rs`, tracked by
 `PRAGMA user_version`; a database with a newer version is refused.
@@ -96,6 +99,9 @@ warning from `for-each-ref` (such as a broken ref it skipped).
    lock check applies. Settling applied also upserts the task projection and
    its alias.
 5. A settled intent drops its staging pin and lock file.
+
+A mutation on a ref whose latest intent settled not applied journals the new
+intent with `supersedes_op_id` naming it, as the retry of that intent.
 
 ## Quiescence
 
@@ -157,15 +163,33 @@ from it.
 repository without `refs/tomte/*`. Before writing anything it checks the
 bundle's heads against the manifest and opens a staged copy of the database
 (`tomte.db.restoring`), which rejects a newer schema. It then claims the
-repository for the home, writes `restore-in-progress`, fetches the bundle,
-checks the refs again, renames the database into place, rebinds it, opens
-the engine (which reconciles), checks every task projection against its ref
-and only then removes the marker. While the marker exists a normal open is
-refused; rerunning the restore resumes from any step, provided every
-`refs/tomte/*` ref present is at its backed-up value.
+repository for the home and writes the marker `restore-in-progress`:
+
+```json
+{ "format": 1, "manifest": "<blob id of backup.json>",
+  "database": "<blob id of the backup database>",
+  "repo": "<target common Git directory>", "phase": "fetching" }
+```
+
+It then fetches the bundle with a locked `restore-fetch.lock` as the fetch
+child's stdin (as for a CAS), checks the refs again, renames the database
+into place, sets `phase` to `installed`, rebinds the database, opens the
+engine (which reconciles), checks every task projection against its ref and
+only then removes the marker.
+
+While the marker exists a normal open is refused. Rerunning the restore
+resumes from any step, but only with the same backup (both blob ids) into
+the same repository, only once the previous fetch child has released its
+lock (waiting up to `--quiescence-wait-ms`), and only if every
+`refs/tomte/*` ref present is at its backed-up value. An `installed` marker
+with no database, or an unreadable marker, is refused.
 
 ## Not in S1-05
 
+- Disk-pressure limits from ADR-0001 §5: the 64 MB WAL soft target and the
+  incident when free space drops below 512 MB are not enforced. The WAL is
+  only bounded by `wal_autocheckpoint` and the `PASSIVE` checkpoint on close.
+  Deferred to S1-06 (data minimization) and S1-08 (full-disk stop path).
 - A SIGKILL inside Git's own ref transaction can leave
   `<ref>.lock` behind. Recovery still settles correctly from the ref, but
   later CAS attempts on that ref fail until the owner removes the stale lock.

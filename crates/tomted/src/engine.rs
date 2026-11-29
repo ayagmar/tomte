@@ -165,17 +165,23 @@ impl Engine {
     pub(crate) fn open_locked(config: Config, locks: Locks, rebind: bool) -> Result<Self> {
         let Locks { writer, repo, git } = locks;
         let common = git.common_dir()?;
-        claim_repo(&common, &config.home, rebind)?;
         let mut store = Store::open(&config.home.join(DB_FILE))?;
         let git_dir = common.to_string_lossy().into_owned();
-        match store.meta(META_REPO)? {
-            Some(bound) if bound != git_dir && !rebind => {
-                return Err(Error::RepoMismatch {
-                    bound,
-                    given: git_dir,
-                });
-            }
-            Some(_) | None => store.set_meta(META_REPO, &git_dir)?,
+        // Check this home's binding before touching the repository's
+        // ownership record, so a refused open leaves the repository as it was.
+        let bound = store.meta(META_REPO)?;
+        if let Some(bound) = &bound
+            && bound != &git_dir
+            && !rebind
+        {
+            return Err(Error::RepoMismatch {
+                bound: bound.clone(),
+                given: git_dir,
+            });
+        }
+        claim_repo(&common, &config.home, rebind)?;
+        if bound.as_deref() != Some(git_dir.as_str()) {
+            store.set_meta(META_REPO, &git_dir)?;
         }
         let locks = OpLocks::open(&config.home.join(OPS_DIR))?;
         let mut engine = Self {
@@ -402,8 +408,15 @@ impl Engine {
             expected_old: expected_old.clone(),
             expected_new: new.clone(),
         };
+        // A mutation after a settled-not-applied one on the same ref is its
+        // retry, linked through `supersedes_op_id`.
+        let supersedes = self
+            .store
+            .latest_for(&SerialKey::LocalRef(ref_name.clone()))?
+            .filter(|prior| prior.state().outcome() == Some(OwnerDecision::NotApplied))
+            .map(|prior| prior.op_id().clone());
         let journaled = self.store.journal(
-            Intent::new(op.clone(), target, None),
+            Intent::new(op.clone(), target, supersedes),
             &[IntentEvent::Dispatch(Admission::Admitted)],
             now_ms(),
         );
