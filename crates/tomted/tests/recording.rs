@@ -527,3 +527,64 @@ fn streamed_excerpts_are_redacted_across_chunk_boundaries() {
         assert!(!contains(&bytes, secret), "{secret}");
     }
 }
+
+/// A sealed capsule edited in the database so that it is still valid on
+/// its own (another target object id, a smaller gap) no longer matches the
+/// journal and gap markers it describes, and loading it fails.
+#[test]
+fn stored_capsule_must_match_the_journal_and_gaps() {
+    let fx = Fixture::new();
+    let launch = LaunchId::new("launch-a").unwrap();
+    let mut engine = fx.open();
+    let added = engine.add_task(task("first")).unwrap();
+    let intent = engine
+        .seal_capsule(&Subject::intent(added.intent.op_id()))
+        .unwrap();
+    let chunk = "z".repeat(40_000);
+    engine.record_excerpt(&launch, &chunk).unwrap();
+    engine.record_excerpt(&launch, &chunk).unwrap();
+    let gaps = engine.seal_capsule(&Subject::launch(&launch)).unwrap();
+    drop(engine);
+
+    let oid = intent.capsule.intents[0].target["expected_new"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bytes = gaps.capsule.gaps[0].dropped_bytes;
+    let edits = [
+        (
+            intent.id,
+            format!("\"{oid}\""),
+            format!("\"{}\"", "c".repeat(40)),
+        ),
+        (
+            gaps.id,
+            format!("\"dropped_bytes\":{bytes}"),
+            format!("\"dropped_bytes\":{}", bytes - 1),
+        ),
+    ];
+    let db = rusqlite::Connection::open(fx.root.join("state/tomte.db")).unwrap();
+    for (id, from, to) in &edits {
+        let body: String = db
+            .query_row(
+                "SELECT body FROM replay_capsules WHERE capsule_id = ?1",
+                [i64::try_from(*id).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let forged = body.replace(from.as_str(), to);
+        assert_ne!(forged, body);
+        Capsule::from_json(&forged).expect("still valid on its own");
+        db.execute(
+            "UPDATE replay_capsules SET body = ?1 WHERE capsule_id = ?2",
+            rusqlite::params![forged, i64::try_from(*id).unwrap()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let engine = fx.open();
+    for (id, ..) in edits {
+        let loaded = engine.capsule(id);
+        assert!(matches!(loaded, Err(Error::Capsule(_))), "{id}: {loaded:?}");
+    }
+}

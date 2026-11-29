@@ -183,6 +183,8 @@ pub enum WriteKind {
     Mutation,
     /// Sealing a replay capsule.
     CapsuleSeal,
+    /// Rebuilding the task projection from the task refs.
+    Reindex,
     /// A class 2 or class 3 recording.
     Recording,
     /// Startup reconciliation of unresolved intents.
@@ -209,7 +211,9 @@ pub fn admit_write(pressure: Pressure, kind: WriteKind) -> WriteAdmission {
         (Pressure::Normal | Pressure::WalOverTarget, _)
         | (Pressure::DiskLow, WriteKind::Recovery) => WriteAdmission::Write,
         (Pressure::DiskLow, WriteKind::Recording) => WriteAdmission::GapOnly,
-        (Pressure::DiskLow, WriteKind::Mutation | WriteKind::CapsuleSeal) => WriteAdmission::Refuse,
+        (Pressure::DiskLow, WriteKind::Mutation | WriteKind::CapsuleSeal | WriteKind::Reindex) => {
+            WriteAdmission::Refuse
+        }
     }
 }
 
@@ -319,16 +323,22 @@ impl Redacted {
     }
 }
 
-/// Line-buffered redaction of a stream (a Launch's stderr, say). It holds
-/// back an unfinished line, so a token or a `key: value` pair split across
-/// chunks is redacted whole, and it drops every line of a private key block
-/// that spans chunks. A line still unfinished past
-/// [`SANITIZER_PENDING_MAX`] bytes is flushed except its last two words.
-/// Call [`Self::finish`] at the end of the stream.
+/// Streaming redaction (a Launch's stderr, say). It keeps the
+/// [`redact`] state across chunks and holds back an unfinished line, so a
+/// token, a `key: value` pair or a quoted value split across chunks is
+/// redacted as if it had arrived whole, and it drops every line of a
+/// private key block. At most [`SANITIZER_PENDING_MAX`] bytes are held:
+/// past that, an unfinished line is redacted up to its last separator with
+/// the state carried on, and a single word longer than the bound (a blob or
+/// a key without spaces) is replaced by `[REDACTED:oversized]` up to the
+/// next separator. Call [`Self::finish`] at the end of the stream.
 #[derive(Debug, Clone, Default)]
 pub struct ExcerptSanitizer {
     pending: String,
     in_private_key: bool,
+    /// Dropping the rest of an oversized word.
+    skipping_word: bool,
+    redactor: Redactor,
 }
 
 impl ExcerptSanitizer {
@@ -337,23 +347,114 @@ impl ExcerptSanitizer {
         Self::default()
     }
 
-    /// Feeds `chunk`; returns the redacted text of every line it finished.
+    /// Bytes held back; never more than [`SANITIZER_PENDING_MAX`] between
+    /// calls.
+    pub fn held_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Feeds `chunk`; returns the redacted text it completed.
     pub fn push(&mut self, chunk: &str) -> Redacted {
+        let mut chunk = chunk;
+        if self.skipping_word {
+            match chunk.find(is_separator) {
+                Some(at) => {
+                    self.skipping_word = false;
+                    chunk = chunk.get(at..).unwrap_or_default();
+                }
+                None => return Redacted::default(),
+            }
+        }
         self.pending.push_str(chunk);
         let mut out = Redacted::default();
         while let Some(newline) = self.pending.find('\n') {
             let rest = self.pending.split_off(newline.saturating_add(1));
             let line = core::mem::replace(&mut self.pending, rest);
-            out.append(self.line(&line));
+            self.line(&line, &mut out);
         }
-        if self.pending.len() > SANITIZER_PENDING_MAX {
+        while self.pending.len() > SANITIZER_PENDING_MAX {
             if self.in_private_key {
-                self.pending.clear();
-            } else {
-                let cut = flush_point(&self.pending);
-                let rest = self.pending.split_off(cut);
-                let head = core::mem::replace(&mut self.pending, rest);
-                out.append(redact(&head));
+                // The block may end on this overlong line: keep what
+                // follows its footer, drop the rest.
+                let resume = self.pending.find("-----END ").and_then(|end| {
+                    let at = end.saturating_add(block_end(self.pending.get(end..)?)?);
+                    self.pending.get(at..).map(str::to_owned)
+                });
+                match resume {
+                    Some(rest) => {
+                        self.in_private_key = false;
+                        self.pending = rest;
+                        continue;
+                    }
+                    // Drop the body, keeping a footer that may still be
+                    // arriving (`-----END RSA PRIV`, or a cut `-----EN`).
+                    None => {
+                        let len = self.pending.len();
+                        let keep = self
+                            .pending
+                            .rfind("-----END ")
+                            .filter(|&at| len.saturating_sub(at) < FOOTER_MAX)
+                            .unwrap_or_else(|| {
+                                self.pending.floor_char_boundary(len.saturating_sub(8))
+                            });
+                        self.pending = self.pending.split_off(keep);
+                        break;
+                    }
+                }
+            }
+            let mut cut = self
+                .pending
+                .rfind(is_separator)
+                .and_then(|at| {
+                    let c = self.pending.get(at..)?.chars().next()?;
+                    Some(at.saturating_add(c.len_utf8()))
+                })
+                .unwrap_or(0);
+            // Never cut inside a `-----BEGIN` … `-----END …-----` block:
+            // back off to the start of the word an open header is glued
+            // to, again if that lands inside an earlier block.
+            loop {
+                let head = self.pending.get(..cut).unwrap_or_default();
+                let open_block = head
+                    .match_indices("-----BEGIN ")
+                    .map(|(at, _)| at)
+                    .find(|&at| block_end(head.get(at..).unwrap_or_default()).is_none());
+                let Some(begin) = open_block else { break };
+                cut = head
+                    .get(..begin)
+                    .and_then(|before| {
+                        let at = before.rfind(is_separator)?;
+                        let c = before.get(at..)?.chars().next()?;
+                        Some(at.saturating_add(c.len_utf8()))
+                    })
+                    .unwrap_or(0);
+            }
+            let tail = self.pending.split_off(cut);
+            let head = core::mem::replace(&mut self.pending, tail);
+            self.line(&head, &mut out);
+            if self.pending.len() > SANITIZER_PENDING_MAX {
+                // An oversized run holding a block header is treated as a
+                // key block: dropped to its footer, or to the next END line.
+                // Any other oversized run is one word, dropped whole.
+                let begin = self.pending.find("-----BEGIN ");
+                let block = begin.is_some();
+                let resume = begin.and_then(|b| {
+                    let at = b.saturating_add(block_end(self.pending.get(b..)?)?);
+                    self.pending.get(at..).map(str::to_owned)
+                });
+                self.pending = resume.clone().unwrap_or_default();
+                self.in_private_key = block && resume.is_none();
+                self.skipping_word = !block;
+                let mut count = out.redactions;
+                push_marker(
+                    &mut out.text,
+                    if block { "private-key" } else { "oversized" },
+                    &mut count,
+                );
+                out.redactions = count;
+                // The word is gone; what follows it is a new word.
+                self.redactor.pending = None;
+                self.redactor.prev_word = None;
             }
         }
         out
@@ -362,29 +463,26 @@ impl ExcerptSanitizer {
     /// Redacts whatever is still held.
     pub fn finish(mut self) -> Redacted {
         let rest = core::mem::take(&mut self.pending);
-        if self.in_private_key {
-            Redacted::default()
-        } else {
-            redact(&rest)
-        }
+        let mut out = Redacted::default();
+        // The last line, even unfinished, gets the same key-block handling.
+        self.line(&rest, &mut out);
+        out
     }
 
-    fn line(&mut self, line: &str) -> Redacted {
+    fn line(&mut self, line: &str, out: &mut Redacted) {
         if self.in_private_key {
-            return match line.find("-----END ") {
-                Some(end) => {
-                    self.in_private_key = false;
-                    let after = line.get(end..).unwrap_or_default();
-                    let footer = after
-                        .get(9..)
-                        .and_then(|f| f.find("-----"))
-                        .map_or(after.len(), |f| f.saturating_add(14));
-                    // The marker line already ended the block.
-                    let rest = after.get(footer..).unwrap_or_default();
-                    redact(rest.strip_prefix('\n').unwrap_or(rest))
-                }
-                None => Redacted::default(),
-            };
+            if let Some(end) = line.find("-----END ") {
+                self.in_private_key = false;
+                let after = line.get(end..).unwrap_or_default();
+                let footer = after
+                    .get(9..)
+                    .and_then(|f| f.find("-----"))
+                    .map_or(after.len(), |f| f.saturating_add(14));
+                // Like `redact`: the marker stands for BEGIN through the footer.
+                let rest = after.get(footer..).unwrap_or_default();
+                self.redactor.feed(rest, out);
+            }
+            return;
         }
         let opens_key = line.find("-----BEGIN ").filter(|&begin| {
             let after = line.get(begin..).unwrap_or_default();
@@ -393,34 +491,38 @@ impl ExcerptSanitizer {
         match opens_key {
             Some(begin) => {
                 self.in_private_key = true;
-                let mut out = redact(line.get(..begin).unwrap_or_default());
+                self.redactor
+                    .feed(line.get(..begin).unwrap_or_default(), out);
                 let mut count = out.redactions;
                 push_marker(&mut out.text, "private-key", &mut count);
-                out.text.push('\n');
                 out.redactions = count;
-                out
+                self.redactor = Redactor::default();
             }
-            None => redact(line),
+            None => {
+                let mut whole = Redacted::default();
+                let mut count = 0;
+                let unpemmed = redact_private_keys(line, &mut count);
+                whole.redactions = count;
+                self.redactor.feed(&unpemmed, &mut whole);
+                out.append(whole);
+            }
         }
     }
 }
 
-/// Where to cut an overlong unfinished line: before its last two words, so
-/// a token or a `key: value` pair is not split. Zero means "flush it all".
-fn flush_point(text: &str) -> usize {
-    let mut words = 0;
-    let mut in_word = false;
-    for (i, c) in text.char_indices().rev() {
-        let sep = is_separator(c);
-        if !sep && !in_word {
-            words += 1;
-        }
-        if sep && in_word && words == 2 {
-            return i.saturating_add(c.len_utf8());
-        }
-        in_word = !sep;
-    }
-    0
+/// The longest PEM footer kept while waiting for it to complete.
+const FOOTER_MAX: usize = 128;
+
+/// In `text` starting at `-----BEGIN `, the index just past the matching
+/// `-----END …-----` footer, if the block is complete.
+fn block_end(text: &str) -> Option<usize> {
+    let end = text.find("-----END ")?;
+    let footer = text.get(end.saturating_add(9)..)?.find("-----")?;
+    Some(
+        end.saturating_add(9)
+            .saturating_add(footer)
+            .saturating_add(5),
+    )
 }
 
 const MARKER_OPEN: &str = "[REDACTED:";
@@ -435,69 +537,87 @@ const MARKER_OPEN: &str = "[REDACTED:";
 pub fn redact(text: &str) -> Redacted {
     let mut count = 0u32;
     let unpemmed = redact_private_keys(text, &mut count);
-    let mut out = String::with_capacity(unpemmed.len());
-    let mut pending: Option<Pending> = None;
-    let mut prev_word: Option<&str> = None;
-    let mut last_sep = "";
-    // Inside a quoted secret value: skip words until the closing quote.
-    let mut quoted: Option<char> = None;
-    for segment in segments(&unpemmed) {
-        let word = match segment {
-            Segment::Separator(sep) => {
-                match quoted {
-                    // The quote closes at its match or, unterminated, at
-                    // the end of the line.
-                    Some(q) => {
-                        if let Some(close) = sep.find([q, '\n']) {
-                            quoted = None;
-                            out.push_str(sep.get(close..).unwrap_or_default());
+    let mut out = Redacted {
+        text: String::with_capacity(unpemmed.len()),
+        redactions: count,
+    };
+    Redactor::default().feed(&unpemmed, &mut out);
+    out
+}
+
+/// The word-level redaction state, kept between calls by
+/// [`ExcerptSanitizer`] so a cut between two words changes nothing: a
+/// pending `key:` still redacts the value that arrives in the next piece.
+/// Each piece fed must end on a separator or at the end of the stream.
+#[derive(Debug, Clone, Default)]
+struct Redactor {
+    pending: Option<Pending>,
+    prev_word: Option<String>,
+    /// The last character of the last separator run, if it was a quote.
+    open_quote: Option<char>,
+    /// Inside a quoted secret value: skip words until the closing quote.
+    quoted: Option<char>,
+}
+
+impl Redactor {
+    fn feed(&mut self, text: &str, out: &mut Redacted) {
+        let mut count = out.redactions;
+        let buf = &mut out.text;
+        for segment in segments(text) {
+            let word = match segment {
+                Segment::Separator(sep) => {
+                    match self.quoted {
+                        // The quote closes at its match or, unterminated,
+                        // at the end of the line.
+                        Some(q) => {
+                            if let Some(close) = sep.find([q, '\n']) {
+                                self.quoted = None;
+                                buf.push_str(sep.get(close..).unwrap_or_default());
+                            }
                         }
+                        None => buf.push_str(sep),
                     }
-                    None => out.push_str(sep),
+                    self.open_quote = sep.chars().last().filter(|c| matches!(c, '"' | '\''));
+                    continue;
                 }
-                last_sep = sep;
+                Segment::Word(word) => word,
+            };
+            if self.quoted.is_some() {
                 continue;
             }
-            Segment::Word(word) => word,
-        };
-        if quoted.is_some() {
-            continue;
-        }
-        let prev = prev_word.replace(word);
-        let opening = last_sep.chars().last().filter(|c| matches!(c, '"' | '\''));
-        if let Some(next) = pending.take() {
-            match next {
-                Pending::AfterAuthorization if is_auth_scheme(word) => {
-                    out.push_str(word);
-                    pending = Some(Pending::Value("credentials", opening));
-                    continue;
-                }
-                Pending::Bearer if !token_like(word, 8) => {}
-                Pending::AfterAuthorization | Pending::Bearer | Pending::Value(..)
-                    if is_marker(word) => {}
-                Pending::AfterAuthorization => {
-                    push_marker(&mut out, "credentials", &mut count);
-                    quoted = opening;
-                    continue;
-                }
-                Pending::Bearer => {
-                    push_marker(&mut out, "bearer", &mut count);
-                    continue;
-                }
-                Pending::Value(kind, quote) => {
-                    push_marker(&mut out, kind, &mut count);
-                    quoted = quote.or(opening);
-                    continue;
+            let prev = self.prev_word.replace(word.to_owned());
+            let opening = self.open_quote.take();
+            if let Some(next) = self.pending.take() {
+                match next {
+                    Pending::AfterAuthorization if is_auth_scheme(word) => {
+                        buf.push_str(word);
+                        self.pending = Some(Pending::Value("credentials", opening));
+                        continue;
+                    }
+                    Pending::Bearer if !token_like(word, 8) => {}
+                    Pending::AfterAuthorization | Pending::Bearer | Pending::Value(..)
+                        if is_marker(word) => {}
+                    Pending::AfterAuthorization => {
+                        push_marker(buf, "credentials", &mut count);
+                        self.quoted = opening;
+                        continue;
+                    }
+                    Pending::Bearer => {
+                        push_marker(buf, "bearer", &mut count);
+                        continue;
+                    }
+                    Pending::Value(kind, quote) => {
+                        push_marker(buf, kind, &mut count);
+                        self.quoted = quote.or(opening);
+                        continue;
+                    }
                 }
             }
+            self.pending = pending_after(word, prev.as_deref());
+            let word = redact_word(word, &mut count);
+            buf.push_str(&word);
         }
-        pending = pending_after(word, prev);
-        let word = redact_word(word, &mut count);
-        out.push_str(&word);
-    }
-    Redacted {
-        text: out,
-        redactions: count,
+        out.redactions = count;
     }
 }
 

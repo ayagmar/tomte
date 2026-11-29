@@ -55,12 +55,17 @@ lose every word. Redacting twice changes nothing (a proptest checks this).
 The rules match known shapes; an unlabelled high-entropy string is not
 redacted.
 
-`redact` sees one chunk. Streams go through `ExcerptSanitizer`, which holds
-back an unfinished line so a token or `key: value` pair split across
-chunks is redacted whole, and drops every line of a private key block that
-spans chunks. A line with no newline after 8 KiB is flushed except its last
-two words. A proptest checks that the output does not depend on how the
-stream is chunked. The store takes excerpts only as `Redacted`, which only
+`redact` sees one chunk. Streams go through `ExcerptSanitizer`, which keeps
+the redaction state between chunks and holds back an unfinished line, so a
+token, a `key: value` pair or a quoted value split across chunks is
+redacted as if it had arrived whole, and every line of a private key block
+that spans chunks is dropped. It never holds more than 8 KiB
+(`SANITIZER_PENDING_MAX`): a longer unfinished line is redacted up to its
+last separator with the state carried on (never cut inside a key block),
+a single word longer than the bound becomes `[REDACTED:oversized]`, and the
+body of an unterminated key block is dropped as it arrives. A proptest
+checks that the output does not depend on how the stream is chunked,
+including lines past the bound. The store takes excerpts only as `Redacted`, which only
 `redact` and `ExcerptSanitizer` produce.
 
 ## Caps and gap markers
@@ -143,9 +148,11 @@ encoding, and anything `Capsule::validate` refuses:
   referenced excerpt.
 
 The store also checks a capsule against what it holds, when sealing and
-loading: each intent is journaled with the capsule's events as a prefix,
-each excerpt reference is stored at its size or was pruned, and each gap
-marker is stored with at least the recorded bytes.
+loading: each intent is journaled with the same target and `supersedes`
+link, its stored events and divergences start with the capsule's, each
+excerpt reference is stored at its size or was pruned, and each gap marker
+is stored as recorded or has only grown since (more chunks, at least one
+more byte per drop, a later `through_seq`).
 
 `tomte capsule <task|#alias|op>` seals and prints the capsule of a task's
 latest intent. Capsules, excerpts, raw records and gaps live in the state
@@ -155,15 +162,15 @@ invalid one fails the restore with nothing installed or fetched.
 
 ## Storage pressure
 
-Before a task mutation, a capsule seal or a recording, the engine measures
+Before a task mutation, a capsule seal, a reindex or a recording, the engine measures
 the WAL file and the free space on the state volume (`statvfs`, blocks
 available to unprivileged users), classifies them with `record::assess`,
 and asks the one admission table, `record::admit_write`:
 
-| Pressure | Mutation | Capsule seal | Recording | Recovery |
-|---|---|---|---|---|
-| Normal, WAL over target | write | write | write | write |
-| Free space below 512 MiB | refuse (`DiskPressure`, nothing written) | refuse | gap marker only | write |
+| Pressure | Mutation | Capsule seal | Reindex | Recording | Recovery |
+|---|---|---|---|---|---|
+| Normal, WAL over target | write | write | write | write | write |
+| Free space below 512 MiB | refuse (`DiskPressure`, nothing written) | refuse | refuse | gap marker only | write |
 
 Recovery is the exception: reconciling an unresolved intent writes a few
 rows and settles intents that would otherwise block their refs. Retention

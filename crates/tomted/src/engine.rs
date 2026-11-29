@@ -340,9 +340,10 @@ impl Engine {
 
     /// Rebuilds the task spec projection from `refs/tomte/tasks/*`, keeping
     /// intents and aliases. Fails without writing anything if any ref does
-    /// not fold.
+    /// not fold, or with [`Error::DiskPressure`] under low disk.
     pub fn reindex(&mut self) -> Result<store::ReindexCounts> {
         self.require_quiescent("reindex")?;
+        self.require_admitted(WriteKind::Reindex)?;
         let refs = self.git.list_refs(TASK_PREFIX)?;
         let specs = refs
             .iter()

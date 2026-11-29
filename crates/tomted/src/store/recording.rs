@@ -419,24 +419,45 @@ impl Store {
     /// The capsule's references point at stored data: each intent is
     /// journaled with at least the capsule's events, each excerpt reference
     /// is stored at its size or was pruned, and each gap marker is stored
-    /// with at least the bytes the capsule recorded (markers only grow).
+    /// as recorded or grown since (markers only grow).
     fn check_capsule_refs(&self, capsule: &Capsule) -> Result<()> {
         let bad = |detail: String| Err(Error::Capsule(detail));
+        let decode = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok();
         for intent in &capsule.intents {
             let op = OpId::new(intent.op_id.as_str())?;
             let Some(rows) = self.journal_rows(&op)? else {
                 return bad(format!("references intent {op} that is not journaled"));
             };
+            // Target and retry link never change once journaled; events and
+            // divergences are append-only, so the capsule's are a prefix.
             let prefix = rows.events.iter().zip(&intent.events).all(|(row, event)| {
                 row.0 == event.seq
                     && row.1 == event.recorded_at
-                    && serde_json::from_str::<serde_json::Value>(&row.2)
-                        .ok()
-                        .as_ref()
-                        == Some(&event.event)
+                    && decode(&row.2).as_ref() == Some(&event.event)
             });
-            if rows.events.len() < intent.events.len() || !prefix {
+            if decode(&rows.target).as_ref() != Some(&intent.target)
+                || rows.supersedes != intent.supersedes
+                || rows.events.len() < intent.events.len()
+                || !prefix
+            {
                 return bad(format!("intent {op} journal differs from the capsule"));
+            }
+            let stored = self.divergences(&op)?;
+            let mut sealed = capsule
+                .divergences
+                .iter()
+                .filter(|d| d.op_id == intent.op_id);
+            for (d, s) in sealed.by_ref().zip(&stored) {
+                let same = (&d.ref_name, &d.expected_old, &d.expected_new, &d.observed)
+                    == (&s.ref_name, &s.expected_old, &s.expected_new, &s.observed)
+                    && d.recorded_at == s.recorded_at;
+                if !same {
+                    return bad(format!("intent {op} divergences differ from the capsule"));
+                }
+            }
+            // More sealed divergences than stored ones.
+            if sealed.next().is_some() {
+                return bad(format!("intent {op} divergences differ from the capsule"));
             }
         }
         let Subject::Launch { launch_id } = &capsule.subject else {
@@ -454,12 +475,25 @@ impl Store {
                 return bad(format!("references excerpt {} that is not stored", r.seq));
             }
         }
+        // A marker only grows: each later drop adds a chunk of at least
+        // one byte, each later prune a chunk and a higher `through_seq`.
         for g in &capsule.gaps {
             let found = gaps.iter().any(|s| {
-                gap_class_text(s.class) == g.class
+                let same_marker = gap_class_text(s.class) == g.class
                     && gap_reason_text(s.reason) == g.reason
-                    && s.after_seq == g.after_seq
+                    && s.after_seq == g.after_seq;
+                let unchanged = (s.dropped_chunks, s.dropped_bytes, s.through_seq)
+                    == (g.dropped_chunks, g.dropped_bytes, g.through_seq);
+                let grown = s.dropped_chunks > g.dropped_chunks
                     && s.dropped_bytes >= g.dropped_bytes
+                    && match (s.through_seq, g.through_seq) {
+                        (None, None) => {
+                            s.dropped_bytes - g.dropped_bytes >= s.dropped_chunks - g.dropped_chunks
+                        }
+                        (Some(now), Some(then)) => now > then,
+                        (Some(_), None) | (None, Some(_)) => false,
+                    };
+                same_marker && (unchanged || grown)
             });
             if !found {
                 return bad(format!("references gap {g:?} that is not stored"));

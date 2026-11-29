@@ -294,33 +294,68 @@ fn identifiers_are_single_short_lines_without_secrets() {
 #[test]
 fn write_admission_table() {
     use Pressure::{DiskLow, Normal, WalOverTarget};
-    use WriteKind::{CapsuleSeal, Mutation, Recording, Recovery};
-    for kind in [Mutation, CapsuleSeal, Recording, Recovery] {
+    use WriteKind::{CapsuleSeal, Mutation, Recording, Recovery, Reindex};
+    for kind in [Mutation, CapsuleSeal, Reindex, Recording, Recovery] {
         assert_eq!(admit_write(Normal, kind), WriteAdmission::Write);
         assert_eq!(admit_write(WalOverTarget, kind), WriteAdmission::Write);
     }
     assert_eq!(admit_write(DiskLow, Mutation), WriteAdmission::Refuse);
     assert_eq!(admit_write(DiskLow, CapsuleSeal), WriteAdmission::Refuse);
+    assert_eq!(admit_write(DiskLow, Reindex), WriteAdmission::Refuse);
     assert_eq!(admit_write(DiskLow, Recording), WriteAdmission::GapOnly);
     assert_eq!(admit_write(DiskLow, Recovery), WriteAdmission::Write);
     assert_eq!(retention_cutoff(EXCERPT_RETENTION_MS + 5), 5);
     assert_eq!(retention_cutoff(3), 0);
 }
 
-/// A line that never ends is flushed in bounded pieces, but the last two
-/// words stay held so a `key: value` pair is not cut apart.
-#[test]
-fn sanitizer_bounds_an_unfinished_line_without_splitting_a_pair() {
+/// Feeds `chunks`, checking the held-back bytes stay bounded after every
+/// call, and returns everything emitted.
+fn stream(chunks: &[&str]) -> String {
     let mut sanitizer = ExcerptSanitizer::new();
-    let filler = "w ".repeat(SANITIZER_PENDING_MAX / 2);
-    let flushed = sanitizer.push(&format!("{filler}password:"));
-    assert!(!flushed.text().is_empty());
-    assert!(!flushed.text().contains("password"));
-    let rest = sanitizer.push(" hunter2\n");
-    assert_eq!(rest.text(), "w password: [REDACTED:secret]\n");
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str(sanitizer.push(chunk).text());
+        assert!(sanitizer.held_bytes() <= SANITIZER_PENDING_MAX);
+    }
+    out.push_str(sanitizer.finish().text());
+    out
 }
 
-/// Fragments a log line is built from/// Fragments a log line is built from: secrets, near misses and separators.
+/// Over 8 KiB without a newline, the sanitizer flushes early but keeps the
+/// redaction state: a `password:` flushed in one piece still redacts the
+/// value in the next, a quoted value split across the flush loses every
+/// word, and an oversized token split over chunks never appears.
+#[test]
+fn oversized_lines_keep_redaction_state_across_flushes() {
+    let filler = "w ".repeat(SANITIZER_PENDING_MAX / 2 + 10);
+    let out = stream(&[&filler, "password: ", "hunter2-horse ok\n"]);
+    assert!(!out.contains("hunter2"), "{out:?}");
+    assert!(out.ends_with("password: [REDACTED:secret] ok\n"));
+
+    let out = stream(&[&format!("{filler}TOKEN=\"first"), " second\" ok\n"]);
+    assert!(!out.contains("first") && !out.contains("second"), "{out:?}");
+    assert!(out.ends_with("TOKEN=\"[REDACTED:secret]\" ok\n"));
+
+    let blob = "A".repeat(SANITIZER_PENDING_MAX);
+    let out = stream(&["key ghp_", &blob, &blob, " after\n"]);
+    assert!(!out.contains("AAAA"), "{} bytes", out.len());
+    assert_eq!(out, "key [REDACTED:oversized] after\n");
+
+    // A key block whose header lands past the bound is still dropped.
+    let out = stream(&[
+        &format!("{filler}-----BEGIN RSA PRIVATE KEY-----"),
+        "\nMIIEsecretbody\n-----END RSA PRIVATE KEY-----\ndone\n",
+    ]);
+    assert!(!out.contains("MIIEsecretbody"), "{out:?}");
+    assert!(out.ends_with("[REDACTED:private-key]\ndone\n"), "{out:?}");
+}
+
+/// About 1 KiB of ordinary words; nine of them push a line past the
+/// sanitizer bound.
+const FILLER: &str =
+    "compiling crate step ok warning unused variable at line twelve note see docs ";
+
+/// Fragments a log line is built from: secrets, near misses and separators.
 fn fragment() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec![
         GITHUB,
@@ -351,6 +386,7 @@ fn fragment() -> impl Strategy<Value = &'static str> {
         "x",
         "-----BEGIN RSA PRIVATE KEY-----",
         "-----END RSA PRIVATE KEY-----",
+        FILLER,
     ])
 }
 
@@ -407,9 +443,12 @@ proptest! {
     #[test]
     fn sanitizer_output_does_not_depend_on_chunking(
         parts in prop::collection::vec(fragment(), 0..24),
-        cuts in prop::collection::vec(0usize..400, 0..6),
+        pad in 0usize..140,
+        cuts in prop::collection::vec(0usize..16_000, 0..6),
     ) {
-        let text: String = parts.concat();
+        // `pad` fillers (about 80 bytes each) put the line past the bound
+        // often enough that flushes land between and inside the fragments.
+        let text = format!("{}{}", FILLER.repeat(pad), parts.concat());
         let whole = {
             let mut s = ExcerptSanitizer::new();
             let mut out = s.push(&text).text().to_owned();
