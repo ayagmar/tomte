@@ -28,9 +28,10 @@ Nothing is published, even when the run is started on a tag: the publish jobs
 require a tag `push` event.
 
 These verify jobs run on every trigger with `contents: read` and no secrets. The
-publish jobs (`publish-github`, `publish-crates`, `publish-npm`) start only after
-all of them pass and authenticate via GitHub OIDC Trusted Publishing with no
-long-lived registry tokens.
+publish jobs start only after all of them pass: `publish-github` uses
+`github.token` (`contents: write`), while `publish-crates` and `publish-npm`
+run in the tag-restricted `release` GitHub Environment and authenticate via
+GitHub OIDC Trusted Publishing with no long-lived registry tokens.
 
 ## Trusted Publishing setup (one-time bootstrap)
 
@@ -40,13 +41,18 @@ Trusted Publisher can be bound to it:
 1. Publish the initial `0.0.1` version manually once (for crates.io:
    `tomte-core`, `tomted`, `tomte`; for npm: `tomte`).
 2. Configure Trusted Publishing on both registries pointing to owner `ayagmar`,
-   repository `tomte`, workflow `release.yml`, with no environment restriction:
+   repository `tomte`, workflow `release.yml`, environment `release`:
    - crates.io: crate Settings -> Trusted Publishing -> GitHub (for each of
      `tomte-core`, `tomted`, `tomte`).
    - npmjs.com: package Settings -> Trusted Publisher -> GitHub Actions (for
      `tomte`). Note that npm requires a first OIDC publish within 2 days of
      configuring a trusted publisher, or the link must be re-saved.
-3. Revoke any temporary bootstrap token used for step 1.
+3. Revoke any temporary bootstrap token and any pre-existing
+   `CARGO_REGISTRY_TOKEN` or `NPM_TOKEN` at crates.io and npmjs.com, and delete
+   those secrets from the GitHub repository if present.
+4. Use the next version (e.g. `0.0.2`) for the first automated tag-triggered
+   OIDC release so the workflow does not attempt to overwrite the bootstrapped
+   `0.0.1` version.
 
 ## Cutting a release
 
@@ -55,14 +61,16 @@ Trusted Publisher can be bound to it:
    `npm/tomte/package.json`, run `cargo update --workspace` to refresh
    `Cargo.lock`, check that `scripts/check-release-versions.sh` passes, and
    merge to `main`.
-2. Tag `main` and push the tag: `git tag v0.0.1 && git push origin v0.0.1`.
+2. Tag `main` and push the tag: `git tag v0.0.2 && git push origin v0.0.2`.
 3. The workflow creates the GitHub Release, then publishes to crates.io via
    `rust-lang/crates-io-auth-action` OIDC (`cargo publish --workspace --locked`,
    short-lived token auto-revoked on job end) and to npm via native OIDC
-   (`npm publish --access public --provenance`).
+   (enforcing `npm >= 11.5.1`, `npm publish --access public --provenance`).
 
-crates.io and npm refuse to overwrite a published version. If a publish job
-fails after another one succeeded, fix the cause and re-run only the failed job.
+crates.io and npm refuse to overwrite a published version. Before retrying a
+failed publish job (especially a multi-crate workspace publish), check the
+authoritative state on crates.io and npmjs.com to see which packages already
+landed, and only retry or publish the remaining ones.
 
 ## Local checks
 
