@@ -203,9 +203,15 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     if let Command::Stop { launch, json, .. } = &cli.command {
         return Ok(stop::run(&home, launch.as_deref(), *json));
     }
-    let repo = match cli.repo {
-        Some(repo) => repo,
-        None => Settings::load(&home)?.map_or_else(|| PathBuf::from("."), |s| s.repo),
+    let settings = Settings::load(&home)?;
+    let repo = match (&cli.command, settings) {
+        // init records the repository; replacing it needs `--force`.
+        (Command::Init(_), settings) => cli
+            .repo
+            .or_else(|| settings.map(|s| s.repo))
+            .unwrap_or_else(|| PathBuf::from(".")),
+        (_, Some(settings)) => run::managed_repo(cli.repo.as_deref(), &home, &settings)?,
+        (_, None) => cli.repo.unwrap_or_else(|| PathBuf::from(".")),
     };
     match cli.command {
         Command::Init(args) => return init::run(&home, &repo, args),

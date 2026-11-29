@@ -12,12 +12,42 @@ use tomted::control::{self, TryMessage, TryOutcome, TryRequest};
 use tomted::daemon::{self, Daemon};
 use tomted::engine::DB_FILE;
 use tomted::forge::{ForgeConfig, ForgeToken, GitHub};
-use tomted::status::{self, TaskReport};
+use tomted::status::{self, AttemptReport};
 use tomted::store::Store;
 use tomted::{Config, Engine, Error};
 
 fn helper() -> Result<PathBuf, Error> {
     env::current_exe().map_err(|e| Error::Invalid(format!("cannot locate tomte: {e}")))
+}
+
+/// The repository a home manages: the one in its `tomte.toml`. An explicit
+/// `--repo` must name that same repository; anything else is refused rather
+/// than silently ignored or silently obeyed.
+pub fn managed_repo(
+    flag: Option<&Path>,
+    home: &Path,
+    settings: &Settings,
+) -> Result<PathBuf, Error> {
+    let Some(flag) = flag else {
+        return Ok(settings.repo.clone());
+    };
+    let canonical = |p: &Path| {
+        std::fs::canonicalize(p).map_err(|e| Error::Invalid(format!("--repo {}: {e}", p.display())))
+    };
+    let given = canonical(flag)?;
+    let managed = std::fs::canonicalize(&settings.repo).unwrap_or_else(|_| settings.repo.clone());
+    if given == managed {
+        Ok(settings.repo.clone())
+    } else {
+        Err(Error::Invalid(format!(
+            "--repo {} is not the repository {} manages ({}, from {}); \
+             omit --repo, or use another --home",
+            given.display(),
+            home.display(),
+            managed.display(),
+            Settings::path(home).display()
+        )))
+    }
 }
 
 /// `tomte serve`: the daemon in the foreground, configured by tomte.toml.
@@ -101,10 +131,9 @@ pub fn try_task(home: &Path, task: &str, json: bool) -> Result<ExitCode, Error> 
             daemon.try_task(task, &mut print)?
         }
     };
-    let report = status::task_report(
-        &Store::open_read_only(&home.join(DB_FILE))?,
-        &outcome.task_id,
-    )?;
+    // This Launch's own Attempt, not whichever is latest for the task.
+    let attempt = tomte_core::ids::AttemptId::new(outcome.attempt.clone())?;
+    let report = status::attempt_report(&Store::open_read_only(&home.join(DB_FILE))?, attempt)?;
     Ok(finish(&outcome, &report, json))
 }
 
@@ -126,21 +155,19 @@ fn print_message(message: &TryMessage, json: bool) {
     }
 }
 
-/// Prints the outcome; exits 0 only when a candidate PR is prepared for a
-/// human or already landed.
-fn finish(outcome: &TryOutcome, report: &TaskReport, json: bool) -> ExitCode {
-    let prepared = report.attempt.as_ref().is_some_and(|a| {
-        matches!(
-            a.attempt.state(),
-            AttemptState::PreparedForHuman(_) | AttemptState::Succeeded
-        )
-    });
+/// Prints the outcome; exits 0 only when this Attempt's candidate PR is
+/// prepared for a human or already landed.
+fn finish(outcome: &TryOutcome, report: &AttemptReport, json: bool) -> ExitCode {
+    let prepared = matches!(
+        report.attempt.state(),
+        AttemptState::PreparedForHuman(_) | AttemptState::Succeeded
+    );
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "outcome": serde_json::to_value(outcome).unwrap_or_default(),
-                "task": report.to_json(),
+                "attempt": report.to_json(),
             })
         );
     } else {
@@ -154,6 +181,7 @@ fn finish(outcome: &TryOutcome, report: &TaskReport, json: bool) -> ExitCode {
         );
         let capsules: Vec<String> = outcome.capsules.iter().map(u64::to_string).collect();
         println!("replay capsules sealed: {}", capsules.join(", "));
+        println!("task {}", outcome.task_id);
         print!("{}", report.render());
         if !prepared {
             print!("{}", report.explain());

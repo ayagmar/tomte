@@ -32,10 +32,11 @@ fn unknown_argument_fails_with_usage() {
 }
 
 /// Catches `tomte init` writing settings without an accepted Confidentiality
-/// Disclosure, the disclosure not naming the provider, or `try` running
-/// without init. Host-independent (`--skip-probe`), so CI runs it.
+/// Disclosure, the disclosure not naming the provider, `try` running
+/// without init, or a `--repo` other than the managed one being ignored.
+/// Host-independent (`--skip-probe`), so CI runs it.
 #[test]
-fn init_requires_the_disclosure_and_try_requires_init() {
+fn init_requires_the_disclosure_and_commands_require_its_repo() {
     let dir = tempfile::tempdir().unwrap();
     let (home, repo) = (dir.path().join("home"), dir.path().join("repo"));
     std::fs::create_dir_all(&repo).unwrap();
@@ -93,4 +94,27 @@ fn init_requires_the_disclosure_and_try_requires_init() {
         text.contains("tomted: not running") && text.contains("no tasks"),
         "{text}"
     );
+
+    // Another repository than the one this home manages is refused, not
+    // silently ignored: by the read commands and by `try`.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for args in [&["status", "--offline"][..], &["try", "#1"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tomte"))
+            .arg("--home")
+            .arg(&home)
+            .arg("--repo")
+            .arg(&other)
+            .args(args)
+            .env_remove("TOMTE_HOME")
+            .env("HOME", dir.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is not the repository"),
+            "{args:?}: {out:?}"
+        );
+    }
 }
