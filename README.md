@@ -27,6 +27,20 @@ release) and `TOMTE_INSTALL_DIR`. `cargo install` builds `tomte` and `tomted`
 from the crates.io sources instead; it does not download or check the release
 tarball, and it does not create the `tm` alias.
 
+## Host requirements
+
+`tomted` runs each agent Launch in its own sandbox and refuses to start one
+unless the host has all of:
+
+- Linux with Landlock ABI 6 or later (Linux 6.12+), which scopes abstract
+  unix sockets and signals to the Launch
+- unprivileged user namespaces and `bwrap` (bubblewrap)
+- a systemd user manager (`systemd-run --user --scope`)
+- util-linux `setsid` and `git`
+
+Attach to a running Launch's terminal with `tomte attach <launch-id>`;
+`Ctrl-]` detaches without stopping it.
+
 ## License
 
 Licensed under either of MIT or Apache-2.0, at your option.

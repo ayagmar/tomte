@@ -11,8 +11,19 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tomted"
+path = "src/main.rs"
+
 [dependencies]
 tomte-core.workspace = true
+# Landlock ABI >= 6 enforcement inside the sandbox (safe API; unsafe stays in the crate).
+landlock = "0.4.8"
+# PTY allocation without unsafe in first-party code.
+rustix = { version = "1.1.6", features = ["pty", "termios", "fs"] }
 
 [lints]
 workspace = true

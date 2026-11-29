@@ -39,6 +39,11 @@ jobs:
       - name: cargo deny (pure-core bans)
         run: cargo deny --locked --manifest-path crates/tomte-core/Cargo.toml --config crates/tomte-core/deny.toml check bans
       - name: cargo nextest
+        # GitHub runners lack Landlock ABI 6 and a user systemd manager, so the
+        # Tier-1 isolation tests report the missing capability and return.
+        # Scenario 5 is proven on the target host (docs/spec/probes/isolation.md).
+        env:
+          TOMTE_TIER1_UNAVAILABLE_OK: "1"
         run: cargo nextest run --workspace --locked
       - name: Binaries are linked by mold
         env:
