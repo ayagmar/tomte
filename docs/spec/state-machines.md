@@ -109,6 +109,8 @@ The `generation` is fixed at registration (`Launch::registered`); no event chang
 
 A **heartbeat timeout never changes the lifecycle**: `Running` stalls end through `ProgressTimeout`, and `Unreachable` ends only on a deterministic scope probe result or its deadline.
 
+**Persistence and restart (S1-08):** `tomted` registers a Launch in SQLite (`Preparing`) before spawning it and journals every accepted event; at startup each non-terminal Launch receives `DaemonRestarted` and is probed by its scope unit. A live scope gets `ScopeConfirmedLive`, a missing one `ScopeConfirmedGone`; any other probe answer applies no event, and only `ProbeDeadlineExpired` ends it. Owner reauthorization (`OwnerReauthorized`) has no command in S1-08, so `AwaitingReauthorization` ends by stop, scope exit or `ReauthorizationDeadlineExpired`. Details: [fencing-and-stop.md](fencing-and-stop.md).
+
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Preparing` | No | Launch Supervisor | Host capability probe & private workspace setup (timeout 30 s) |
@@ -162,7 +164,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 
 ### Generation fencing decision rule (`FenceTable`)
 
-The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4); S1-08 wraps it in the daemon's synchronization.
+The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4). `tomted::fence::FenceTable` holds it behind one mutex together with the per-Launch broker tokens and the in-flight dispatch set; the broker's ordering point (`cross`) and the stop's fence are single critical sections on it ([fencing-and-stop.md](fencing-and-stop.md)).
 
 | Operation | Rule |
 |---|---|
