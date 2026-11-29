@@ -63,4 +63,4 @@ Attach to a running Launch's terminal with `tomte attach <launch-id>`;
 
 ## License
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under the MIT License. See [LICENSE](LICENSE).
