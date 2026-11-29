@@ -44,6 +44,8 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add "${{ matrix.target }}"
+      - name: Install musl C toolchain (for bundled SQLite and ring)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Versions agree (crates, npm, tag)
         run: |
           if [ "$IS_RELEASE" = "true" ]; then
@@ -52,6 +54,8 @@ jobs:
             scripts/check-release-versions.sh
           fi
       - name: Build static release binaries
+        env:
+          TARGET_CC: musl-gcc
         run: cargo build --release --locked --target "${{ matrix.target }}" --bin tomte --bin tomted
       - name: Package tarball
         env:
