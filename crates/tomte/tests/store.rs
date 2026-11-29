@@ -1,0 +1,654 @@
+//! S1 acceptance scenarios 1, 2, 3, 4, 12a and 12b against the `tomte`
+//! binary on disposable Git fixtures.
+//!
+//! Crash points are reached without failpoints in the product: a `git`
+//! wrapper on `PATH` pauses the task-ref `update-ref` child either before it
+//! runs the real CAS or after the CAS but before it exits, and records its
+//! pid. The test then SIGKILLs `tomte` (and, for a dead child, the wrapper).
+
+// Fixture helpers sit outside #[test] fns.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const WRAPPER: &str = r#"#!/bin/sh
+ctl="$TOMTE_TEST_GIT_CTL"
+case " $* " in
+  *" update-ref "*" refs/tomte/tasks/"*)
+    if [ -n "$ctl" ] && [ -f "$ctl/mode" ]; then
+      mode=$(cat "$ctl/mode")
+      printf '%s\n' "$*" > "$ctl/args"
+      case "$mode" in
+        before-cas)
+          echo $$ > "$ctl/pid.tmp" && mv "$ctl/pid.tmp" "$ctl/pid"
+          while [ ! -e "$ctl/go" ]; do sleep 0.02; done
+          exec "$TOMTE_TEST_REAL_GIT" "$@" ;;
+        after-cas)
+          "$TOMTE_TEST_REAL_GIT" "$@"; rc=$?
+          echo $$ > "$ctl/pid.tmp" && mv "$ctl/pid.tmp" "$ctl/pid"
+          while [ ! -e "$ctl/go" ]; do sleep 0.02; done
+          exit $rc ;;
+      esac
+    fi ;;
+esac
+exec "$TOMTE_TEST_REAL_GIT" "$@"
+"#;
+
+struct Fixture {
+    _dir: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    repo: PathBuf,
+    ctl: PathBuf,
+    real_git: PathBuf,
+}
+
+/// The CAS child paused by the wrapper.
+struct Paused {
+    pid: String,
+    task_id: String,
+    new_oid: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::in_dir(tempfile::tempdir().unwrap(), find_on_path("git"))
+    }
+
+    /// A second, empty fixture (own repo and state home).
+    fn sibling(&self) -> Self {
+        Self::in_dir(
+            tempfile::tempdir_in(&self.root).unwrap(),
+            self.real_git.clone(),
+        )
+    }
+
+    fn in_dir(dir: TempDir, real_git: PathBuf) -> Self {
+        let root = dir.path().to_path_buf();
+        let fixture = Self {
+            home: root.join("state"),
+            repo: root.join("repo"),
+            ctl: root.join("ctl"),
+            real_git,
+            root,
+            _dir: dir,
+        };
+        for d in ["bin", "user-home", "ctl"] {
+            fs::create_dir_all(fixture.root.join(d)).unwrap();
+        }
+        let wrapper = fixture.root.join("bin/git");
+        fs::write(&wrapper, WRAPPER).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = fixture
+            .real_git_cmd()
+            .args(["init", "-q"])
+            .arg(&fixture.repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fixture
+    }
+
+    fn path_env(&self) -> String {
+        format!(
+            "{}:{}",
+            self.root.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        )
+    }
+
+    fn tomte(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tomte"));
+        cmd.env_clear()
+            .env("PATH", self.path_env())
+            .env("HOME", self.root.join("user-home"))
+            .env("TOMTE_TEST_REAL_GIT", &self.real_git)
+            .env("TOMTE_TEST_GIT_CTL", &self.ctl)
+            .arg("--home")
+            .arg(&self.home)
+            .arg("--repo")
+            .arg(&self.repo);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.tomte().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "tomte {args:?} failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(!out.status.success(), "tomte {args:?} succeeded: {out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    fn show_json(&self, task: &str) -> Value {
+        serde_json::from_str(&self.ok(&["task", "show", task, "--json"])).unwrap()
+    }
+
+    fn real_git_cmd(&self) -> Command {
+        let mut cmd = Command::new(&self.real_git);
+        cmd.env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("HOME", self.root.join("user-home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@example.invalid")
+            .env("GIT_COMMITTER_NAME", "owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@example.invalid");
+        cmd
+    }
+
+    fn git(&self, args: &[&str], stdin: Option<&str>) -> String {
+        let mut cmd = self.real_git_cmd();
+        cmd.arg("-C").arg(&self.repo).args(args);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(input) = stdin {
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn read_ref(&self, name: &str) -> Option<String> {
+        let line = self.git(
+            &["for-each-ref", "--format=%(objectname) %(refname)", name],
+            None,
+        );
+        line.lines().find_map(|l| {
+            l.split_once(' ')
+                .filter(|(_, r)| *r == name)
+                .map(|(o, _)| o.to_owned())
+        })
+    }
+
+    fn tomte_refs(&self) -> String {
+        self.git(&["for-each-ref", "refs/tomte/"], None)
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.home.join("tomte.db")).unwrap()
+    }
+
+    /// `(op_id, state)` of every journaled intent, oldest first.
+    fn intents(&self) -> Vec<(String, String)> {
+        let db = self.db();
+        let mut stmt = db
+            .prepare("SELECT op_id, state FROM intents ORDER BY created_at, rowid")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The `kind` of each journaled event of `op`, in order.
+    fn event_kinds(&self, op: &str) -> Vec<String> {
+        let db = self.db();
+        let mut stmt = db
+            .prepare("SELECT event FROM intent_events WHERE op_id = ?1 ORDER BY seq")
+            .unwrap();
+        stmt.query_map([op], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|e| {
+                let v: Value = serde_json::from_str(&e.unwrap()).unwrap();
+                v["kind"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    fn set_mode(&self, mode: &str) {
+        fs::write(self.ctl.join("mode"), mode).unwrap();
+    }
+
+    fn clear_mode(&self) {
+        let _ = fs::remove_file(self.ctl.join("mode"));
+    }
+
+    fn release_child(&self) {
+        fs::write(self.ctl.join("go"), "").unwrap();
+    }
+
+    /// Starts `tomte task add` and waits until the wrapper paused its CAS.
+    fn add_until_paused(&self, mode: &str, title: &str) -> (Child, Paused) {
+        self.set_mode(mode);
+        let child = self
+            .tomte()
+            .args([
+                "task",
+                "add",
+                "--title",
+                title,
+                "--accept",
+                "survives the crash",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid_file = self.ctl.join("pid");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pid_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "CAS child never reached the pause"
+            );
+            sleep(Duration::from_millis(10));
+        }
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let args = fs::read_to_string(self.ctl.join("args")).unwrap();
+        let mut words = args.split_whitespace();
+        let ref_name = words.find(|w| w.starts_with("refs/tomte/tasks/")).unwrap();
+        let new_oid = words.next().unwrap().to_owned();
+        let task_id = ref_name.trim_start_matches("refs/tomte/tasks/").to_owned();
+        (
+            child,
+            Paused {
+                pid,
+                task_id,
+                new_oid,
+            },
+        )
+    }
+}
+
+fn find_on_path(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .unwrap()
+}
+
+fn sigkill(child: &mut Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+fn kill_pid(pid: &str) {
+    let _ = Command::new("kill").args(["-9", pid]).status();
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn task_ref(task_id: &str) -> String {
+    format!("refs/tomte/tasks/{task_id}")
+}
+
+fn first_word(stdout: &str) -> String {
+    stdout.split_whitespace().next().unwrap().to_owned()
+}
+
+fn wait_gone(pid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} did not exit");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// Scenario 1. Catches a task written without a journaled CAS, or a
+/// projection that does not return the exact spec.
+#[test]
+fn scenario_1_add_writes_journaled_task_ref_and_show_returns_exact_spec() {
+    let f = Fixture::new();
+    let out = f.ok(&[
+        "task",
+        "add",
+        "--title",
+        "Write the store",
+        "--body",
+        "Line one\nLine two",
+        "--accept",
+        "WAL is on",
+        "--accept",
+        "refs are CAS-updated",
+    ]);
+    let task_id = first_word(&out);
+    assert!(out.contains("(#1)"), "{out}");
+
+    let spec = f.show_json(&task_id);
+    assert_eq!(spec["task_id"], task_id.as_str());
+    assert_eq!(spec["alias"], 1);
+    assert_eq!(spec["title"], "Write the store");
+    assert_eq!(spec["body"], "Line one\nLine two");
+    assert_eq!(
+        spec["acceptance"],
+        serde_json::json!(["WAL is on", "refs are CAS-updated"])
+    );
+    assert_eq!(spec["deps"], serde_json::json!([]));
+    assert_eq!(spec["tombstone"], Value::Null);
+    let head = f.read_ref(&task_ref(&task_id)).unwrap();
+    assert_eq!(spec["head_oid"], head.as_str());
+    assert_eq!(f.show_json("#1"), spec);
+
+    // The ref holds one versioned operation commit.
+    let op: Value =
+        serde_json::from_str(&f.git(&["cat-file", "blob", &format!("{head}:op.json")], None))
+            .unwrap();
+    assert_eq!(op["schema"], 1);
+    assert_eq!(op["op"]["kind"], "create");
+    assert_eq!(op["op"]["task_id"], task_id.as_str());
+    assert_eq!(f.git(&["rev-list", "--count", &head], None), "1");
+
+    // One intent, dispatched then settled by the CAS exit; nothing left pinned.
+    let intents = f.intents();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].1, "ObservedApplied");
+    assert_eq!(
+        f.event_kinds(&intents[0].0),
+        ["dispatch", "authoritative_success"]
+    );
+    assert_eq!(f.tomte_refs().lines().count(), 1, "{}", f.tomte_refs());
+    assert_eq!(fs::read_dir(f.home.join("ops")).unwrap().count(), 0);
+}
+
+/// Scenario 2, dead child. Catches settling without quiescence, or
+/// mistaking a dead CAS for an applied one.
+#[test]
+fn scenario_2_crash_before_cas_with_dead_child_settles_not_applied() {
+    let f = Fixture::new();
+    let (mut tomte, paused) = f.add_until_paused("before-cas", "Crash before CAS");
+    let ref_name = task_ref(&paused.task_id);
+
+    // Journal before CAS: `Executing` is durable while the ref is untouched.
+    let intents = f.intents();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].1, "Executing");
+    assert_eq!(f.read_ref(&ref_name), None);
+
+    sigkill(&mut tomte);
+    kill_pid(&paused.pid);
+    f.clear_mode();
+
+    let why = f.ok(&["why", &intents[0].0]);
+    assert!(why.contains("is ObservedNotApplied"), "{why}");
+    assert_eq!(f.read_ref(&ref_name), None);
+    assert_eq!(
+        f.event_kinds(&intents[0].0),
+        [
+            "dispatch",
+            "daemon_restarted",
+            "observation_taken",
+            "observation_committed"
+        ]
+    );
+    let stderr = f.fails(&["task", "show", &paused.task_id]);
+    assert!(stderr.contains("not found"), "{stderr}");
+
+    // The settled intent no longer blocks the ref's lifecycle or other tasks.
+    let other = first_word(&f.ok(&["task", "add", "--title", "After recovery"]));
+    assert_eq!(f.show_json(&other)["title"], "After recovery");
+    assert!(
+        f.tomte_refs()
+            .lines()
+            .all(|l| !l.contains("refs/tomte/staging/"))
+    );
+}
+
+/// Scenario 2, surviving child. Catches settling `ObservedNotApplied` from a
+/// ref read while the CAS child that may still apply it is alive.
+#[test]
+fn scenario_2_crash_before_cas_with_surviving_child_waits_for_quiescence() {
+    let f = Fixture::new();
+    let (mut tomte, paused) = f.add_until_paused("before-cas", "Surviving child");
+    let ref_name = task_ref(&paused.task_id);
+
+    // Single writer: a second engine cannot start while the first runs.
+    let stderr = f.fails(&["why", &paused.task_id]);
+    assert!(stderr.contains("writer lock"), "{stderr}");
+
+    sigkill(&mut tomte);
+    assert!(alive(&paused.pid), "the CAS child must outlive tomted");
+
+    // The ref still reads `expected_old`, but the child is alive: no settlement.
+    let out = f
+        .tomte()
+        .args(["--quiescence-wait-ms", "200", "why", &paused.task_id])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let why = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(why.contains("is OutcomeUnknown"), "{why}");
+    assert!(why.contains("wakes on:"), "{why}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("still running"),
+        "{out:?}"
+    );
+    let op = f.intents()[0].0.clone();
+    assert_eq!(f.event_kinds(&op), ["dispatch", "daemon_restarted"]);
+    assert_eq!(f.read_ref(&ref_name), None);
+
+    // Recovery waits; the child then applies the CAS and exits.
+    let waiting = f
+        .tomte()
+        .args(["why", &paused.task_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(300));
+    f.release_child();
+    let out = waiting.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let why = String::from_utf8(out.stdout).unwrap();
+    assert!(why.contains("is ObservedApplied"), "{why}");
+    wait_gone(&paused.pid);
+    assert_eq!(f.read_ref(&ref_name), Some(paused.new_oid.clone()));
+    assert_eq!(f.show_json(&paused.task_id)["title"], "Surviving child");
+}
+
+/// Scenario 3. Catches a lost settlement after the CAS, or a replayed CAS
+/// that writes a duplicate operation.
+#[test]
+fn scenario_3_crash_after_cas_before_settle_reconciles_applied_once() {
+    let f = Fixture::new();
+    let (mut tomte, paused) = f.add_until_paused("after-cas", "Crash after CAS");
+    let ref_name = task_ref(&paused.task_id);
+    assert_eq!(f.read_ref(&ref_name), Some(paused.new_oid.clone()));
+    assert_eq!(f.intents()[0].1, "Executing");
+
+    sigkill(&mut tomte);
+    kill_pid(&paused.pid);
+    f.clear_mode();
+
+    let spec = f.show_json(&paused.task_id);
+    assert_eq!(spec["title"], "Crash after CAS");
+    assert_eq!(spec["head_oid"], paused.new_oid.as_str());
+    let intents = f.intents();
+    assert_eq!(intents.len(), 1, "no duplicate intent");
+    assert_eq!(intents[0].1, "ObservedApplied");
+    assert_eq!(
+        f.event_kinds(&intents[0].0),
+        [
+            "dispatch",
+            "daemon_restarted",
+            "observation_taken",
+            "observation_committed"
+        ]
+    );
+    assert_eq!(
+        f.git(&["rev-list", "--count", &ref_name], None),
+        "1",
+        "no duplicate op"
+    );
+    assert_eq!(f.read_ref(&ref_name), Some(paused.new_oid));
+    let why = f.ok(&["why", &paused.task_id]);
+    assert!(why.contains("is ObservedApplied"), "{why}");
+}
+
+/// Scenario 4. Catches recovery "repairing" an owner's ref edit or settling
+/// on a value that is neither the expected old nor new one.
+#[test]
+fn scenario_4_unexpected_ref_edit_is_recorded_and_never_overwritten() {
+    let f = Fixture::new();
+    let (mut tomte, paused) = f.add_until_paused("before-cas", "Owner edits the ref");
+    let ref_name = task_ref(&paused.task_id);
+    sigkill(&mut tomte);
+    kill_pid(&paused.pid);
+    f.clear_mode();
+    let op = f.intents()[0].0.clone();
+    assert_eq!(f.intents()[0].1, "Executing");
+
+    // The owner points the ref at OidExt while the intent is unresolved.
+    let tree = f.git(&["mktree"], Some(""));
+    let oid_ext = f.git(&["commit-tree", &tree, "-m", "owner edit"], None);
+    f.git(&["update-ref", &ref_name, &oid_ext], None);
+
+    let why = f.ok(&["why", &paused.task_id]);
+    assert!(why.contains("is OutcomeUnknown"), "{why}");
+    assert!(why.contains(&oid_ext), "{why}");
+    assert!(why.contains("divergence recorded"), "{why}");
+    assert!(why.contains("owner"), "{why}");
+    assert_eq!(f.read_ref(&ref_name), Some(oid_ext.clone()));
+    let events = f.event_kinds(&op);
+
+    // Another restart neither re-probes nor touches the owner's value.
+    let again = f.ok(&["why", &op]);
+    assert_eq!(again, why);
+    assert_eq!(f.event_kinds(&op), events);
+    let count: i64 = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM divergences WHERE op_id = ?1",
+            [&op],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // The ref stays serialized behind the parked intent; other tasks do not.
+    let stderr = f.fails(&["task", "rm", &paused.task_id, "--reason", "retry"]);
+    assert!(stderr.contains("unresolved intent"), "{stderr}");
+    assert_eq!(f.read_ref(&ref_name), Some(oid_ext));
+    f.ok(&["task", "add", "--title", "Unrelated task"]);
+}
+
+/// Scenario 12a. Catches a reindex that loses specs, or that rewrites the
+/// SQLite-owned journal or aliases.
+#[test]
+fn scenario_12a_reindex_rebuilds_specs_and_keeps_intents_and_aliases() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A", "--accept", "a-1"]));
+    let b = first_word(&f.ok(&["task", "add", "--title", "B", "--dep", "#1"]));
+    f.ok(&["task", "rm", "#1", "--reason", "superseded by B"]);
+    let before = (f.show_json(&a), f.show_json(&b));
+    assert_eq!(before.0["tombstone"], "superseded by B");
+    assert_eq!(before.1["deps"], serde_json::json!([a.as_str()]));
+    let snapshot = |f: &Fixture| {
+        let db = f.db();
+        let dump = |sql: &str| -> Vec<String> {
+            let mut stmt = db.prepare(sql).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        (
+            dump("SELECT op_id || ' ' || state FROM intents ORDER BY op_id"),
+            dump("SELECT op_id || seq || event FROM intent_events ORDER BY op_id, seq"),
+            dump("SELECT alias || ' ' || task_id FROM task_aliases ORDER BY alias"),
+        )
+    };
+    let owned = snapshot(&f);
+
+    f.db().execute("DELETE FROM task_specs", []).unwrap();
+    f.fails(&["task", "show", &a]);
+
+    let out = f.ok(&["tasks", "reindex"]);
+    assert!(out.contains("reindexed 2 tasks"), "{out}");
+    assert_eq!((f.show_json(&a), f.show_json(&b)), before);
+    assert_eq!(snapshot(&f), owned);
+}
+
+/// Catches a reindex that skips or half-applies an operation log it cannot
+/// read, instead of failing loudly with the projection intact.
+#[test]
+fn reindex_fails_loudly_on_unknown_schema_and_keeps_the_projection() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A"]));
+    let blob = f.git(
+        &["hash-object", "-w", "--stdin"],
+        Some(r#"{"schema":99,"op":{"kind":"create"}}"#),
+    );
+    let tree = f.git(&["mktree"], Some(&format!("100644 blob {blob}\top.json\n")));
+    let commit = f.git(&["commit-tree", &tree, "-m", "future"], None);
+    f.git(
+        &[
+            "update-ref",
+            "refs/tomte/tasks/tm-zzzzzzzzzzzzzzzz",
+            &commit,
+        ],
+        None,
+    );
+
+    let stderr = f.fails(&["tasks", "reindex"]);
+    assert!(
+        stderr.contains("unsupported operation schema 99"),
+        "{stderr}"
+    );
+    assert_eq!(f.show_json(&a)["title"], "A");
+}
+
+/// Scenario 12b. Catches a backup whose database and refs disagree, or a
+/// restore that loses specs, aliases or journal history.
+#[test]
+fn scenario_12b_backup_restores_into_an_empty_fixture() {
+    let f = Fixture::new();
+    let a = first_word(&f.ok(&["task", "add", "--title", "A", "--accept", "x"]));
+    let b = first_word(&f.ok(&["task", "add", "--title", "B", "--dep", &a]));
+    f.ok(&["task", "rm", &b, "--reason", "not needed"]);
+    let specs = (f.show_json(&a), f.show_json(&b));
+    let refs = f.tomte_refs();
+    let intents = f.intents();
+
+    let dest = f.root.join("backup");
+    f.ok(&["backup", dest.to_str().unwrap()]);
+    let stderr = f.fails(&["backup", dest.to_str().unwrap()]);
+    assert!(stderr.contains("already exists"), "{stderr}");
+
+    let g = f.sibling();
+    let out = g.ok(&["restore", dest.to_str().unwrap()]);
+    assert!(out.contains("projection matches refs"), "{out}");
+    assert_eq!((g.show_json(&a), g.show_json(&b)), specs);
+    assert_eq!(g.tomte_refs(), refs);
+    assert_eq!(g.intents(), intents);
+    let why = g.ok(&["why", "#2"]);
+    assert!(why.contains("is ObservedApplied"), "{why}");
+    let c = g.ok(&["task", "add", "--title", "C"]);
+    assert!(c.contains("(#3)"), "{c}");
+
+    // A restore never overwrites existing state.
+    let stderr = g.fails(&["restore", dest.to_str().unwrap()]);
+    assert!(stderr.contains("already has a database"), "{stderr}");
+}
