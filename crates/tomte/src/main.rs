@@ -2,13 +2,22 @@
 //!
 //! The task commands run the `tomted` engine in-process: each takes the state
 //! home's single-writer lock, which is a daemon start, so it reconciles
-//! unresolved intents before doing anything else. `stop` and `attach` talk
-//! to a running `tomted serve` over its owner sockets and open no store.
+//! unresolved intents before doing anything else. While a daemon serves the
+//! home, `status`, `why` and `task show` read the database read-only
+//! instead. `stop` and `attach` talk to a running daemon over its owner
+//! sockets and open no store. `try` uses the serving daemon, or starts one
+//! in-process for its single Launch.
+//!
+//! The binary is also the sandbox helper mounted into each Launch, so it
+//! answers `sandbox-exec`, `landlock-check` and `submit` before parsing its
+//! own arguments (`tomted::helper`).
 
 // The CLI is the one binary that talks to a human on stdout and stderr.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod attach;
+mod init;
+mod run;
 mod stop;
 
 use std::env;
@@ -20,6 +29,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use tomte_core::intent::IntentTarget;
 use tomted::capsule::Subject;
+use tomted::config::Settings;
 use tomted::{Config, Engine, Mutation, NewTask, TaskView};
 
 #[derive(Parser)]
@@ -32,9 +42,9 @@ struct Cli {
     /// State home (database and locks). Default: $XDG_STATE_HOME/tomte or ~/.local/state/tomte.
     #[arg(long, env = "TOMTE_HOME", global = true)]
     home: Option<PathBuf>,
-    /// The managed Git repository.
-    #[arg(long, env = "TOMTE_REPO", global = true, default_value = ".")]
-    repo: PathBuf,
+    /// The managed Git repository. Default: the one in tomte.toml, else `.`.
+    #[arg(long, env = "TOMTE_REPO", global = true)]
+    repo: Option<PathBuf>,
     /// How long startup recovery waits for a surviving Git child to exit, in milliseconds.
     #[arg(long, global = true, default_value_t = 10_000)]
     quiescence_wait_ms: u64,
@@ -44,6 +54,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Probe the host, accept the Confidentiality Disclosure and write tomte.toml.
+    Init(init::InitArgs),
+    /// Run the daemon in the foreground with the settings in tomte.toml.
+    Serve,
+    /// Run one Claude builder Launch for a task, end to end.
+    Try {
+        /// Task id or #alias.
+        task: String,
+        /// Print JSON lines instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tasks, Attempts, Launches, submissions and PRs, unresolved intents,
+    /// divergences and whether tomted is serving.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// Do not poll the forge for merged PRs.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Native task operations.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -138,7 +170,11 @@ enum TasksCommand {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let args: Vec<OsString> = env::args_os().collect();
+    if let Some(code) = tomted::helper::dispatch(&args) {
+        return code;
+    }
+    let cli = Cli::parse_from(args);
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -167,8 +203,36 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     if let Command::Stop { launch, json, .. } = &cli.command {
         return Ok(stop::run(&home, launch.as_deref(), *json));
     }
-    let mut config = Config::new(home, cli.repo);
+    let repo = match cli.repo {
+        Some(repo) => repo,
+        None => Settings::load(&home)?.map_or_else(|| PathBuf::from("."), |s| s.repo),
+    };
+    match cli.command {
+        Command::Init(args) => return init::run(&home, &repo, args),
+        Command::Serve => return run::serve(&home),
+        Command::Try { task, json } => return run::try_task(&home, &task, json),
+        _ => {}
+    }
+    let mut config = Config::new(home, repo);
     config.quiescence_wait = Duration::from_millis(cli.quiescence_wait_ms);
+    match cli.command {
+        Command::Status { json, offline } => return run::status(config, json, offline),
+        Command::Why { target } => return why(config, &target),
+        Command::Task(TaskCommand::Show { task, json }) => {
+            let access = run::Access::open(config)?;
+            if let run::Access::Engine(engine) = &access {
+                report_recovery(engine);
+            }
+            let view = access.store().task_view(&task)?;
+            if json {
+                println!("{}", task_json(&view));
+            } else {
+                print!("{}", task_text(&view));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
     if let Command::Restore { src } = &cli.command {
         let (engine, summary) = Engine::restore(config, src)?;
         report_recovery(&engine);
@@ -195,43 +259,12 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
             let mutation = engine.tombstone_task(&task, &reason)?;
             Ok(report_mutation(&engine, &mutation))
         }
-        Command::Task(TaskCommand::Show { task, json }) => {
-            let view = engine.show(&task)?;
-            if json {
-                println!("{}", task_json(&view));
-            } else {
-                print!("{}", task_text(&view));
-            }
-            Ok(ExitCode::SUCCESS)
-        }
         Command::Tasks(TasksCommand::Reindex) => {
             let counts = engine.reindex()?;
             println!(
                 "reindexed {} tasks from refs; kept {} intents and {} aliases",
                 counts.tasks, counts.intents, counts.aliases
             );
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Why { target } => {
-            let intent = engine.intent_for(&target)?;
-            if let IntentTarget::GitRef {
-                ref_name,
-                expected_old,
-                expected_new,
-            } = intent.target()
-            {
-                println!("{ref_name}: {expected_old} -> {expected_new}");
-            }
-            print!("{}", intent.why().render());
-            for record in engine.divergences(intent.op_id())? {
-                println!(
-                    "divergence recorded: {} observed at {}, expected {} or {}",
-                    record.ref_name,
-                    record.observed.as_deref().unwrap_or("absent"),
-                    record.expected_old.as_deref().unwrap_or("absent"),
-                    record.expected_new
-                );
-            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Capsule { target } => {
@@ -249,12 +282,59 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        // Handled above: restore runs before an engine is opened, attach
-        // without one.
-        Command::Restore { .. } | Command::Attach { .. } | Command::Stop { .. } => {
-            Ok(ExitCode::SUCCESS)
+        // Handled above, without this engine.
+        Command::Restore { .. }
+        | Command::Attach { .. }
+        | Command::Stop { .. }
+        | Command::Init(_)
+        | Command::Serve
+        | Command::Try { .. }
+        | Command::Status { .. }
+        | Command::Why { .. }
+        | Command::Task(TaskCommand::Show { .. }) => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// `tomte why`: the intent tree (an op, or the task's latest ref intent),
+/// its divergences, and for a task its latest Attempt with its Launches,
+/// submission intents and Change.
+fn why(config: Config, target: &str) -> Result<ExitCode, tomted::Error> {
+    let access = run::Access::open(config)?;
+    if let run::Access::Engine(engine) = &access {
+        report_recovery(engine);
+    }
+    let store = access.store();
+    let intent = store.intent_for(target)?;
+    if let IntentTarget::GitRef {
+        ref_name,
+        expected_old,
+        expected_new,
+    } = intent.target()
+    {
+        println!("{ref_name}: {expected_old} -> {expected_new}");
+    }
+    print!("{}", intent.why().render());
+    for record in store.divergences(intent.op_id())? {
+        println!(
+            "divergence recorded: {} observed at {}, expected {} or {}",
+            record.ref_name,
+            record.observed.as_deref().unwrap_or("absent"),
+            record.expected_old.as_deref().unwrap_or("absent"),
+            record.expected_new
+        );
+    }
+    // A task whose create never applied has no projection to report on.
+    let projected =
+        !tomted::ids::is_op_id(target) && store.task(&store.resolve_task(target)?)?.is_some();
+    if projected {
+        let report = tomted::status::task_report(store, target)?;
+        if report.attempt.is_some() {
+            println!();
+            print!("{}", report.render());
+            print!("{}", report.explain());
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn default_home() -> Result<PathBuf, tomted::Error> {
