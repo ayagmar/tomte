@@ -13,6 +13,7 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 **TLA+ Obligation (Required before S1 persistence code):** [docs/spec/tla/IntentJournal.tla](tla/IntentJournal.tla) + [IntentJournal.cfg](tla/IntentJournal.cfg)
 **Check:** [`docs/spec/tla/check-tlc.sh`](tla/check-tlc.sh) (positive TLC run + mutation checks; results in [tla/README.md](tla/README.md))
 **Rust check:** `crates/tomte-core/tests/intent.rs` drives the Rust machine from a simulated world running every TLA action in any order and asserts the TLA safety invariants after each step.
+**Persistence:** `tomted` journals events, not states, and rebuilds each intent by replaying them through `Intent::apply` ([store.md](store.md)). At startup a durable `Pending` intent receives `Dispatch(Refused(NotAuthorized))` (a restarted fence admits nothing), and `Executing`/`OutcomeUnknown` intents receive `DaemonRestarted`.
 
 **Targets:** `GitRef` (local CAS: `ref_name`, `expected_old`, `expected_new`), `RemotePush` (`remote`, `repo`, `branch`, `expected_remote_old`, `candidate`; `repo` is the forge repository behind `remote`, resolved by `tomted` from trusted configuration, never from agent output), `PrCreate` (`repo`, `head_branch`, `base_branch`, `candidate`; discovered by the `<!-- tomte:intent=<op_id> -->` marker).
 
