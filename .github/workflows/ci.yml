@@ -45,7 +45,8 @@ jobs:
         # Tier-1 host. Scenario 12c (`fail_closed`) runs here.
         run: cargo nextest run --workspace --locked -E 'not binary(tier1)'
       - name: Tier-1 isolation tests not run on this runner
-        run: echo "::notice::tier1 isolation tests (Scenario 5) excluded: runner lacks Landlock ABI 6 and a user systemd manager"
+        run: |
+          echo "::notice::tier1 isolation tests (Scenario 5) excluded: runner lacks Landlock ABI 6 and a user systemd manager"
       - name: Binaries are linked by mold
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/mold-check
