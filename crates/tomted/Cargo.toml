@@ -11,8 +11,22 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tomted"
+path = "src/main.rs"
+
 [dependencies]
 tomte-core.workspace = true
+# Landlock ABI >= 6 enforcement inside the sandbox (safe API; unsafe stays in the crate).
+landlock = "0.4.8"
+# PTY allocation without unsafe in first-party code.
+rustix = { version = "1.1.6", features = ["pty", "termios", "fs", "pipe"] }
+# Marks every inherited descriptor close-on-exec inside the sandbox before the
+# Launch command runs (safe API; rustix has no safe call on unowned fds).
+close_fds = "0.3.2"
 
 [lints]
 workspace = true
