@@ -159,12 +159,14 @@ retargeted to another base) and the Attempt reacts (`Succeeded` /
 
 ## Limits
 
-- `Attempt` and `Change` are not persisted yet, and the observer is not
-  polled on a schedule ([parking.md](../parking.md), S1-10).
+- S1-10 persists the Change per submission and polls the observer on a
+  schedule; the Attempt's state is derived from durable facts
+  ([runtime.md](runtime.md)).
 - One candidate per Launch; reworking a candidate is S2+.
 - A push whose PR step was refused by a stop stays pushed without a PR: its
-  Launch is fenced and cannot resubmit. The submission row keeps what an
-  owner command needs ([parking.md](../parking.md), S1-10).
+  Launch is fenced and cannot resubmit. `tomte status` shows the pushed
+  submission with its refused PR intent; an owner command to finish it is
+  parked ([parking.md](../parking.md)).
 - A push that fails to start is recorded `AmbiguousError` and stays
   `OutcomeUnknown` (an unchanged remote never settles), for the owner.
 - Candidate objects stay in the trusted repository after their pins are

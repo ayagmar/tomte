@@ -1,8 +1,9 @@
 # Tomte
 
 Tomte (`tomte`, alias `tm`) is an evidence-driven change authorization engine
-that employs coding agents. It is pre-release: `0.0.1` ships the CLI and daemon
-skeletons while the Slice 1 core lands. See [docs/plan/s1.md](docs/plan/s1.md);
+that employs coding agents. It is pre-release: `0.0.1` is Slice 1, a durable,
+sandboxed, crash-recoverable single-task flow that ends in a PR a human
+lands. See [docs/plan/s1.md](docs/plan/s1.md);
 releases are described in [docs/release.md](docs/release.md).
 
 ## Install
@@ -27,32 +28,68 @@ release) and `TOMTE_INSTALL_DIR`. `cargo install` builds `tomte` and `tomted`
 from the crates.io sources instead; it does not download or check the release
 tarball, and it does not create the `tm` alias.
 
-## Native tasks
-
-Tasks live in the managed Git repository under `refs/tomte/tasks/<id>`;
-execution state lives in a SQLite database in the state home
-(`--home`, `TOMTE_HOME`, default `$XDG_STATE_HOME/tomte`). Run the commands
-from the repository or pass `--repo`.
+## Quickstart
 
 ```sh
-tomte task add --title "Write the store" --accept "WAL is on" --dep '#1'
-tomte task show '#2'            # or the task id; --json for the exact spec
-tomte task rm '#2' --reason "superseded"   # tombstone; refs are never deleted
-tomte why '#2'                  # why the task's latest intent is in its state
-tomte capsule '#2'              # the intent's replay capsule, as JSON
-tomte tasks reindex             # rebuild task specs from the refs
-tomte backup ./tomte-backup     # database + bundle of refs/tomte/*
-tomte restore ./tomte-backup    # into an empty state home and repository
+cd my-repo
+tomte init --remote git@github.com:me/my-repo.git --forge-repo me/my-repo \
+  --forge-token-file ~/.config/tomte/gh-token --api-key-file ~/.config/tomte/anthropic-key
+tomte task add --title "Add a --verbose flag" --accept "--verbose prints each step"
+tomte try '#1'        # one Claude Code builder Launch, sandboxed, ending in a PR
+tomte status          # tasks, Launches, PRs, unresolved intents, divergences
+tomte why '#1'        # why the task and its latest Attempt are where they are
 ```
 
-The storage layout and crash recovery are described in
-[docs/spec/store.md](docs/spec/store.md); what is recorded, redacted and
-capped is in [docs/spec/recording.md](docs/spec/recording.md). Raw prompts
-and terminal output are not recorded.
+`tomte init` probes the host, shows the Confidentiality Disclosure and
+writes `tomte.toml` into the state home only after you accept it
+(interactively or with `--accept-disclosure`). The disclosure: Tomte runs
+Claude Code, backed by a hosted LLM operated by Anthropic, which receives
+source code from the Launch's clone, the task prompt and the output of the
+agent's tools. Tomte isolates the agent from your home directory,
+credentials and other Launches; it does not inspect what the agent sends to
+its provider.
+
+A human lands the PR. Tomte notices the merge (`tomte serve` polls open PRs;
+without it, `tomte status` checks once) and credits the task only if the
+merged head is the exact candidate it prepared.
+
+## Commands
+
+State lives in the state home (`--home`, `TOMTE_HOME`, default
+`$XDG_STATE_HOME/tomte`); the managed repository is `--repo`, else the one in
+`tomte.toml`, else the current directory.
+
+| Command | What it does |
+|---|---|
+| `tomte init` | Host probe (`--skip-probe` to defer it to each Launch), Confidentiality Disclosure, then `tomte.toml`. Flags: `--accept-disclosure`, `--claude-bin` (default `claude` on `PATH`; a single-file build), `--model`, `--api-key-file`, `--remote`, `--forge-repo`, `--base-branch`, `--forge-api`, `--forge-token-file`, `--observe-interval-secs`, `--raw-recording`, `--force`. Exits 3 when the disclosure is not accepted. |
+| `tomte serve` | The daemon in the foreground, from `tomte.toml`: Launch supervisor, broker, owner sockets, restart reconciliation, PR observer. |
+| `tomte try <task>` | One builder Launch for the task. Uses the serving daemon, or runs one in-process. Streams redacted terminal output, then prints the Launch, the push and PR intents and the Change. Exits 0 when a PR is prepared for a human. `--json` for JSON lines. |
+| `tomte status` | Daemon reachability and live Launches, every task with its latest Attempt (derived state), Launches, submissions, PRs and Changes, unresolved intents, divergences. Polls open PRs when no daemon serves (`--offline` skips). `--json`. |
+| `tomte why <task\|op>` | The `why` tree of an intent, or of a task's latest ref intent plus its Attempt, Launches, push and PR intents and Change. |
+| `tomte stop <launch>` / `--all` | Fences the Launch's broker token and stops its scope through the daemon's stop socket, without touching the database; reports what was fenced, stopped, and still unknown. If the daemon is dead it prints the `systemctl --user stop` command. |
+| `tomte attach <launch>` | Attaches this terminal to a running Launch; `Ctrl-]` detaches without stopping it. |
+| `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--dep` (repeatable). Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
+| `tomte task show <task>` | The task spec; `--json` for the exact spec. |
+| `tomte task rm <task> --reason R` | Tombstones the task; refs are never deleted. |
+| `tomte tasks reindex` | Rebuilds task specs from the refs, keeping intents and aliases. |
+| `tomte capsule <task\|op>` | Seals and prints the replay capsule of an intent. |
+| `tomte backup <dir>` / `tomte restore <dir>` | Database plus a bundle of `refs/tomte/*`; restore into an empty state home and repository. |
+
+While a daemon serves the home, `status`, `why` and `task show` read the
+database read-only; commands that write (`task add`, `task rm`, `tasks
+reindex`, `capsule`, `backup`, `restore`) need it stopped. `tomted serve
+--home H --repo R [--remote URL --forge-repo O/N ...]` remains the flag-driven
+daemon entry point.
+
+Specs: storage and crash recovery in [docs/spec/store.md](docs/spec/store.md),
+recording and redaction in [docs/spec/recording.md](docs/spec/recording.md),
+the broker in [docs/spec/broker.md](docs/spec/broker.md), stop and fencing in
+[docs/spec/fencing-and-stop.md](docs/spec/fencing-and-stop.md), and the
+runtime adapter, `try` and the CLI in [docs/spec/runtime.md](docs/spec/runtime.md).
 
 ## Host requirements
 
-`tomted` runs each agent Launch in its own sandbox and refuses to start one
+Each agent Launch runs in its own sandbox, and Tomte refuses to start one
 unless the host has all of:
 
 - Linux with Landlock ABI 6 or later (Linux 6.12+), which scopes abstract
@@ -61,23 +98,14 @@ unless the host has all of:
 - a systemd user manager (`systemd-run --user --scope`)
 - util-linux `setsid` and `git`
 
-`tomted serve --home <home> --repo <repo>` runs the daemon. Attach to a
-running Launch's terminal with `tomte attach <launch-id> --state-dir <home>`;
-`Ctrl-]` detaches without stopping it. `tomte stop <launch-id>` (or `--all`)
-fences the Launch's broker token and stops its scope without touching the
-state database, and reports what was fenced, what stopped, and which
-external outcomes are still unknown. If `tomted` itself is dead, `tomte stop`
-prints the exact `systemctl --user stop` command for the Launch's scope.
-
-With `--remote <url> --forge-repo <owner/name>` (and optionally
-`--base-branch`, `--forge-api`, `--forge-token-file`, and the candidate rules
-`--forbid-path`, `--max-changed-files`, `--max-diff-bytes`), `tomted serve`
-also runs the trusted Git broker: a Launch submits a commit id over its
-broker socket, and the daemon imports exactly that object into its own bare
-repository, checks it against the rules, pushes it to the new branch
-`tomte/<launch-id>` and opens a PR against the base branch. A token is only
-sent over HTTPS. The Launch never holds forge or SSH credentials, and none of its Git
-config, hooks or filters ever runs. See [docs/spec/broker.md](docs/spec/broker.md).
+A Launch sees only `/usr`, a few `/etc` files, its private clone at `/work`,
+its socket directory at `/run/tomte`, the Tomte helper and the Claude Code
+binary. It never
+holds forge or SSH credentials: it submits a commit id over its broker
+socket, and the daemon imports exactly that object into its own bare
+repository, checks it, pushes it to `tomte/<launch-id>` and opens the PR.
+None of the Launch's Git config, hooks or filters ever runs. A forge token is
+only sent over HTTPS.
 
 ## License
 

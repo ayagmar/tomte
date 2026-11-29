@@ -13,8 +13,10 @@ so there is one writer at a time, and a second process fails with "another
 tomted process holds the writer lock". Taking the lock is a daemon start: the
 engine reconciles every unresolved intent before running the command.
 `tomted serve` (S1-08) is the long-running daemon: it holds the same lock for
-its lifetime, so task commands fail while it runs, and serves the owner
-control sockets ([fencing-and-stop.md](fencing-and-stop.md)).
+its lifetime, so task commands that write fail while it runs, and serves the
+owner control sockets ([fencing-and-stop.md](fencing-and-stop.md)). While
+it answers on its stop socket, `status`, `why` and `task show` read the
+database read-only instead ([runtime.md](runtime.md)).
 
 A repository belongs to one state home. The engine also locks
 `<git-common-dir>/tomte.lock` and records its home in
@@ -41,6 +43,7 @@ refused, for open and for restore alike, after waiting up to
 | `launches/<id>/` | A Launch's private workspace (`work/`) and socket directory (`sock/`: broker socket, token) |
 | `attach/<id>.sock` | Owner attach socket of a running Launch |
 | `control/stop.sock`, `control/owner.sock` | `tomted serve` owner sockets |
+| `tomte.toml` | Owner settings written by `tomte init` ([runtime.md](runtime.md)) |
 
 The home is created with mode `0700`. The database records the repository's
 common Git directory and refuses to open against another repository. That
@@ -72,6 +75,8 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `launch_events` | SQLite | Every accepted Launch event, in order |
 | `excerpts`, `raw_records`, `recording_gaps`, `replay_capsules` | SQLite | Recording classes 2 and 3, gap markers and sealed capsules (schema version 3, [recording.md](recording.md)) |
 | `submissions` | SQLite | One row per broker submission, written with its push intent in one transaction: Launch, candidate, tree, target ref and target base, forge API origin, and the PR intent once journaled (linked compare-and-set) (schema version 4, [broker.md](broker.md)) |
+| `attempts` | SQLite | The task each Attempt works on; the Attempt's state is derived on read (schema version 5, [runtime.md](runtime.md)) |
+| `changes`, `change_events` | SQLite | The Change of each submission, event-sourced, with derived `state`/`terminal` labels (schema version 5) |
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
