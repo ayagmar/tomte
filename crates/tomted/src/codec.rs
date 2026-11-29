@@ -315,7 +315,7 @@ pub fn decode_event(json: &str) -> Result<IntentEvent, DecodeError> {
                 DecisionDto::Applied => OwnerDecision::Applied,
                 DecisionDto::NotApplied => OwnerDecision::NotApplied,
             },
-            rationale: Rationale::new(rationale).map_err(|_| "blank rationale".to_owned())?,
+            rationale: Rationale::new(rationale).map_err(|e| format!("rationale: {e:?}"))?,
             local_child: quiescent_in(local_child_quiescent),
             evidence: pr.map_or(OwnerEvidence::None, |n| OwnerEvidence::Pr(PrNumber(n))),
         },

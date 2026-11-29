@@ -6,8 +6,8 @@
 //!
 //! The S1 lifecycles live here as explicit enums with exhaustive transition
 //! tables (`docs/spec/state-machines.md`): [`intent`], [`launch`],
-//! [`attempt`] and [`change`], plus the [`fence`] decision rule and the
-//! [`why`] explanation tree. Every transition match lists its events; a `_`
+//! [`attempt`] and [`change`], plus the [`fence`] decision rule, the
+//! [`why`] explanation tree, and the data minimization rules in [`record`]. Every transition match lists its events; a `_`
 //! arm would let a new event slip through unhandled, so the lint below
 //! rejects it.
 #![deny(
@@ -21,6 +21,7 @@ pub mod fence;
 pub mod ids;
 pub mod intent;
 pub mod launch;
+pub mod record;
 pub mod why;
 
 /// Tomte release version, shared by every binary.

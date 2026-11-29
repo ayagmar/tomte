@@ -244,8 +244,21 @@ fn redelivered_probe_does_not_spend_budget() {
 }
 
 #[test]
-fn blank_rationale_is_unrepresentable() {
-    assert!(Rationale::new("  \n").is_err());
+fn blank_or_raw_rationale_is_unrepresentable() {
+    use tomte_core::ids::InvalidRationale;
+    use tomte_core::record::RawContent;
+    assert_eq!(Rationale::new("  \n"), Err(InvalidRationale::Blank));
+    // The rationale is journaled: an owner pasting a token or a diff into it
+    // must not put that into the structured record.
+    assert_eq!(
+        Rationale::new("used ghp_0123456789abcdefghij0123456789 to check"),
+        Err(InvalidRationale::Raw(RawContent::Secret))
+    );
+    assert_eq!(
+        Rationale::new("diff --git a/x b/x\n@@ -1 +1 @@"),
+        Err(InvalidRationale::Raw(RawContent::Diff))
+    );
+    assert!(Rationale::new("checked the ref by hand\nit was moved back").is_ok());
 }
 
 // ADR-0001 §2: deletion is a Tombstone, never the all-zero sentinel.

@@ -153,23 +153,30 @@ impl fmt::Display for PrNumber {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObservedAt(pub u64);
 
-/// A non-blank owner rationale, required for every manual settlement.
+/// A non-blank owner rationale, required for every manual settlement. It is
+/// journaled, so it is structured text (`record::check_structured_text`):
+/// short, and free of terminal escapes, diffs and secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rationale(String);
 
-/// The rationale passed to [`Rationale::new`] is empty or only whitespace.
+/// Why [`Rationale::new`] refused its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlankRationale;
+pub enum InvalidRationale {
+    /// Empty or only whitespace.
+    Blank,
+    /// Raw content that may not enter a structured record.
+    Raw(crate::record::RawContent),
+}
 
 impl Rationale {
-    /// Accepts owner text that is not blank.
-    pub fn new(text: impl Into<String>) -> Result<Self, BlankRationale> {
+    /// Accepts owner text that is not blank and is structured text.
+    pub fn new(text: impl Into<String>) -> Result<Self, InvalidRationale> {
         let text = text.into();
         if text.trim().is_empty() {
-            Err(BlankRationale)
-        } else {
-            Ok(Self(text))
+            return Err(InvalidRationale::Blank);
         }
+        crate::record::check_structured_text(&text).map_err(InvalidRationale::Raw)?;
+        Ok(Self(text))
     }
 
     /// The rationale text.
