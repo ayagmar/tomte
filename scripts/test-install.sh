@@ -55,7 +55,7 @@ run() {
 # 1. Happy path: both binaries and the tm alias land in ~/.local/bin and run.
 run ok "$release" || fail "install failed: $(cat "$scratch/ok.err")"
 bin="$scratch/home-ok/.local/bin"
-[ -x "$bin/tomte" ] && [ -x "$bin/tomted" ] || fail "binaries missing in $bin"
+if ! [ -x "$bin/tomte" ] || ! [ -x "$bin/tomted" ]; then fail "binaries missing in $bin"; fi
 [ "$(readlink "$bin/tm")" = "tomte" ] || fail "tm is not a symlink to tomte"
 [ "$("$bin/tm" --version)" = "$expected_version" ] || fail "tm --version: $("$bin/tm" --version)"
 grep -q "checksum ok" "$scratch/ok.err" || fail "no checksum confirmation"
@@ -69,7 +69,7 @@ pass "reinstall over an existing install"
 # 3. TOMTE_INSTALL_DIR is honored.
 custom="$scratch/custom/bin"
 run custom "$release" TOMTE_INSTALL_DIR="$custom" || fail "custom dir: $(cat "$scratch/custom.err")"
-[ -x "$custom/tomte" ] && [ -L "$custom/tm" ] || fail "nothing installed in TOMTE_INSTALL_DIR"
+if ! [ -x "$custom/tomte" ] || ! [ -L "$custom/tm" ]; then fail "nothing installed in TOMTE_INSTALL_DIR"; fi
 [ ! -e "$scratch/home-custom/.local/bin" ] || fail "installed into ~/.local/bin despite TOMTE_INSTALL_DIR"
 pass "TOMTE_INSTALL_DIR"
 
