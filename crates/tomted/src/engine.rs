@@ -24,11 +24,12 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tomte_core::fence::{Admission, FenceRefusal};
-use tomte_core::ids::{Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
+use tomte_core::ids::{LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue};
 use tomte_core::intent::{
     Divergence, Intent, IntentEvent, IntentState, IntentTarget, Observation, OwnerDecision,
     Reconcile, SerialKey, SuccessEvidence, Unknown, UnknownPhase,
 };
+use tomte_core::launch::{Launch, LaunchEvent};
 
 use crate::codec::ref_value_out;
 use crate::error::{Error, Result, io_at};
@@ -600,6 +601,44 @@ impl Engine {
     /// The state home.
     pub fn home(&self) -> &Path {
         &self.config.home
+    }
+
+    /// Registers a Launch in `Preparing` before its scope is spawned.
+    pub fn register_launch(
+        &mut self,
+        launch: &Launch,
+        scope_unit: &str,
+        manifest: &[String],
+    ) -> Result<()> {
+        let manifest =
+            serde_json::to_string(manifest).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.store
+            .register_launch(launch, scope_unit, &manifest, now_ms())
+    }
+
+    /// Appends an event the in-memory Launch accepted.
+    pub fn record_launch_event(&mut self, launch: &LaunchId, event: LaunchEvent) -> Result<Launch> {
+        self.store.record_launch_event(launch, event, now_ms())
+    }
+
+    /// One registered Launch, replayed from SQLite.
+    pub fn launch(&self, launch: &LaunchId) -> Result<Option<Launch>> {
+        self.store.launch(launch)
+    }
+
+    /// The restart step for Launches: every non-terminal Launch receives
+    /// `DaemonRestarted`, durably, and is returned for the supervisor to
+    /// adopt and probe.
+    pub fn restart_launches(&mut self) -> Result<Vec<Launch>> {
+        let open = self.store.open_launches()?;
+        let mut restarted = Vec::with_capacity(open.len());
+        for launch in open {
+            let after = self.record_launch_event(launch.id(), LaunchEvent::DaemonRestarted)?;
+            if !after.state().is_terminal() {
+                restarted.push(after);
+            }
+        }
+        Ok(restarted)
     }
 }
 

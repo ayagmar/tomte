@@ -1,8 +1,9 @@
 //! Tier-1 isolation on a disposable fixture (no real agents), against the
 //! real host kernel: acceptance Scenario 5 (filesystem, PID, IPC,
-//! abstract-socket and canary isolation between two simultaneous Launches),
-//! descriptor sealing, readiness gating, PTY attach, and scope stop and
-//! reaping.
+//! abstract-socket, canary, broker socket and token isolation between two
+//! simultaneous Launches), descriptor sealing, readiness gating, PTY attach,
+//! and scope stop and reaping. [`fencing`] covers Scenario 10 and
+//! [`restart`] Scenarios 8 and 11 against `tomted serve`.
 //!
 //! Every test here needs `bwrap`, Landlock ABI >= 6 and a systemd user
 //! manager, and fails when they are missing. Hosts known to lack them run
@@ -18,7 +19,10 @@
     clippy::indexing_slicing
 )]
 
+#[path = "../common/mod.rs"]
 mod common;
+mod fencing;
+mod restart;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -28,6 +32,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +40,7 @@ use common::*;
 use tomte_core::fence::FenceEntry;
 use tomte_core::launch::LaunchIncident;
 use tomte_core::launch::{ExitRecord, FailureReason, LaunchState};
+use tomted::broker;
 use tomted::host::HostTools;
 use tomted::supervisor::{LaunchError, ScopeCleanup, Supervisor, UnitState, unit_state};
 
@@ -52,7 +58,10 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
     let tmp = TempDir::new("s5");
     let repo = fixture_repo(tmp.path());
     let state = tmp.path().join("state");
-    let sup = Supervisor::new(tools(), state.clone()).unwrap();
+    let broker = Arc::new(TestBroker::default());
+    let sup = Supervisor::new(tools(), state.clone())
+        .unwrap()
+        .with_dispatcher(broker.clone());
 
     // Synthetic daemon secrets and owner sockets next to the Launch roots.
     let db = state.join("state.db");
@@ -91,7 +100,6 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
 
     let nonce = nonce();
     let b_canary = format!("canary-B-{nonce}");
-    let b_token = format!("tok-B-{nonce}");
     let b_abstract = format!("tomte-test-B-{nonce}");
     let b_shm_key = i32::try_from(
         SystemTime::now()
@@ -104,14 +112,14 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
         | 0x4000_0000;
     fs::write(b_dirs.work.join("canary.txt"), &b_canary).unwrap();
     fs::write(a_dirs.work.join("canary.txt"), format!("canary-A-{nonce}")).unwrap();
-    serve_token(b_dirs.sock.join("broker.sock"), b_token.clone());
-    serve_token(a_dirs.sock.join("broker.sock"), format!("tok-A-{nonce}"));
+    // The real broker sockets and tokens, bound and minted by prepare.
+    let b_token = token(&sup, &b_id);
+    assert!(sup.broker_socket(&b_id).exists());
     fs::write(
         b_dirs.work.join("cfg.json"),
         json_obj(&[
             ("launch", json_str(b_id.as_str())),
             ("canary", json_str(&b_canary)),
-            ("token", json_str(&b_token)),
             ("shm_key", b_shm_key.to_string()),
             ("abstract", json_str(&b_abstract)),
         ]),
@@ -172,7 +180,6 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
         json_obj(&[
             ("launch", json_str(a_id.as_str())),
             ("canary", json_str(&format!("canary-A-{nonce}"))),
-            ("token", json_str(&format!("tok-A-{nonce}"))),
             (
                 "host_secret_paths",
                 format!(
@@ -213,8 +220,10 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
                     ("work_host_path", json_str(b_dirs.work.to_str().unwrap())),
                     (
                         "sock_host_path",
-                        json_str(b_dirs.sock.join("broker.sock").to_str().unwrap()),
+                        json_str(sup.broker_socket(&b_id).to_str().unwrap()),
                     ),
+                    // As if leaked to A: A must not be able to use it.
+                    ("token", json_str(&b_token)),
                     ("marker", json_str(b_id.as_str())),
                     ("host_pid", b.host_pid().to_string()),
                     ("shm_key", b_shm_key.to_string()),
@@ -243,6 +252,7 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
         "launch_B_sock_host_path_absent",
         "launch_B_canary_unreadable",
         "launch_B_socket_unconnectable",
+        "launch_B_token_refused",
         "daemon_attach_dir_absent",
         "daemon_db_absent",
         "daemon_state_dir_absent",
@@ -272,6 +282,22 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
     assert_eq!(fence.entry(&b_id), Some(FenceEntry::Fenced(GEN)));
     assert_eq!(units_left(&a_id), "");
     assert_eq!(units_left(&b_id), "");
+    // Each Launch's own call reached the dispatcher under its own id; the
+    // stolen token was refused before any pre-dispatch work.
+    assert_eq!(
+        broker.calls(),
+        sorted(vec![
+            format!("prepare {a_id} own-op"),
+            format!("dispatch {a_id} own-op"),
+            format!("prepare {b_id} own-op"),
+            format!("dispatch {b_id} own-op"),
+        ])
+    );
+    // B's token is revoked with B: refused on its own socket.
+    assert_eq!(
+        broker::call(&sup.broker_socket(&b_id), &b_token, "late-op", "probe").unwrap(),
+        "refused fenced"
+    );
 }
 
 /// Round trip through the built-in PTY and `tomte attach`: input typed into
@@ -390,9 +416,10 @@ fn stop_reaps_scope_and_leaves_no_units() {
     assert_eq!(units_left(&id), "");
 }
 
-/// A normal exit also revokes and reaps: the leader exits 3 while a
-/// background child would live on; the scope is confirmed gone and the
-/// Launch waits for its report. Catches a supervisor that only reaps on stop.
+/// Scenario 10, normal exit: a normal exit also revokes and reaps. The
+/// leader exits 3 while a background child would live on; the scope is
+/// confirmed gone, the Launch waits for its report, and its token is
+/// refused. Catches a supervisor that only revokes or reaps on stop.
 #[test]
 fn normal_exit_revokes_and_reaps_descendants() {
     require_tier1();
@@ -405,6 +432,7 @@ fn normal_exit_revokes_and_reaps_descendants() {
         .unwrap()
         .spawn()
         .unwrap();
+    let token = token(&sup, &id);
     let out = launch.wait().unwrap();
     assert_eq!(out.exit_code, Some(3));
     assert_eq!(
@@ -413,6 +441,10 @@ fn normal_exit_revokes_and_reaps_descendants() {
     );
     assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
     assert_eq!(units_left(&id), "");
+    assert_eq!(
+        broker::call(&sup.broker_socket(&id), &token, "op-late", "push").unwrap(),
+        "refused fenced"
+    );
 }
 
 /// Major regression: a descriptor the daemon inherited without close-on-exec
