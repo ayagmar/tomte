@@ -321,3 +321,34 @@ proptest! {
         }
     }
 }
+
+/// Catches Launch ids that would break the scope unit name or hostname,
+/// traverse out of the attach directory, or be read as a `bwrap` or
+/// `systemd-run` flag.
+#[test]
+fn launch_ids_must_be_unit_safe() {
+    let longest = "x".repeat(tomte_core::launch::MAX_LAUNCH_ID_LEN);
+    for good in ["a", "L-1_b", longest.as_str()] {
+        assert!(
+            tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(good)),
+            "{good:?}"
+        );
+    }
+    let too_long = format!("{longest}x");
+    for bad in [
+        "",
+        "-a",
+        "a b",
+        "a/b",
+        "..",
+        "a.scope",
+        "--unit",
+        "é",
+        too_long.as_str(),
+    ] {
+        assert!(
+            !tomte_core::launch::launch_id_is_unit_safe(&LaunchId::new(bad)),
+            "{bad:?}"
+        );
+    }
+}

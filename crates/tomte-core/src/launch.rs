@@ -489,3 +489,33 @@ fn forced(generation: Generation, cause: StopCause) -> (LaunchState, Vec<LaunchE
         vec![LaunchEffect::Revoke(generation), LaunchEffect::SignalScope],
     )
 }
+
+/// The deterministic systemd scope unit of a Launch (ADR-0002 §1). Restart
+/// probes find a Launch only by this name, never by PID.
+pub fn scope_unit(id: &LaunchId) -> String {
+    format!("tomte-launch-{id}.scope")
+}
+
+/// Subdirectory of the daemon state directory holding owner attach sockets.
+pub const ATTACH_DIR: &str = "attach";
+
+/// File name of a Launch's owner attach socket inside [`ATTACH_DIR`].
+pub fn attach_socket_file(id: &LaunchId) -> String {
+    format!("{id}.sock")
+}
+
+/// Longest Launch id: keeps `tomte-<id>` within the 64-byte hostname limit
+/// and the attach socket path short.
+pub const MAX_LAUNCH_ID_LEN: usize = 48;
+
+/// Whether `id` is safe as a systemd unit name, hostname and file name:
+/// `[A-Za-z0-9][A-Za-z0-9_-]*`, at most [`MAX_LAUNCH_ID_LEN`] bytes. Rejects
+/// path separators, dots and leading dashes, so an id can never traverse a
+/// directory or be read as a command-line flag.
+pub fn launch_id_is_unit_safe(id: &LaunchId) -> bool {
+    let s = id.as_str();
+    let mut chars = s.chars();
+    s.len() <= MAX_LAUNCH_ID_LEN
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
