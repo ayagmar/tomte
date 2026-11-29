@@ -64,7 +64,7 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `divergences` | SQLite | Durable `UnexpectedRefDivergence` records |
 | `task_aliases` | SQLite | Display aliases `#N`, never reused, never rebuilt from Git |
 | `task_specs` | Git (projection) | Folded task specs; rebuilt by `tomte tasks reindex` |
-| `launches` | SQLite | One row per registered Launch: attempt, generation, scope unit, manifest, derived `state`/`terminal` (schema version 2) |
+| `launches` | SQLite | One row per registered Launch: attempt, generation (at most `i64::MAX`; larger is refused, never clamped), scope unit (`tomte-launch-<id>-<home-hash>.scope`, used as recorded after a restart), manifest, derived `state`/`terminal` (schema version 2) |
 | `launch_events` | SQLite | Every accepted Launch event, in order |
 
 The journal is event-sourced. Loading an intent replays its events through

@@ -13,14 +13,17 @@ for S1-08. Code: `crates/tomted/src/` (`fence.rs`, `broker.rs`,
 `tomted::fence::FenceTable` holds, behind one mutex, the core
 `FenceTable` rule (§2 of [state-machines.md](state-machines.md)), each
 Launch's broker token, and the dispatches that crossed the ordering point and
-have not finished. The mutex is never held across I/O.
+have no authoritative outcome yet. The mutex is never held across I/O.
 
 | Operation | Rule |
 |---|---|
-| `issue_token(launch, gen)` | 32 bytes from `getrandom`, bound to `(launch, gen)`; replaces any earlier token. Admits nothing until authorized |
-| `authorize` / `fence` | The Launch machine's `Authorize(gen)` / `Revoke(gen)` effects. `fence` returns the calls still in flight: their outcomes are unknown |
+| `issue_token(launch, gen)` | 32 bytes from `getrandom`, bound to `(launch, gen)`; replaces any earlier token. Admits nothing until authorized. Compared only in constant time (`constant_time_eq_32`); the token type has no `PartialEq` |
+| `authorize` / `fence` | The Launch machine's `Authorize(gen)` / `Revoke(gen)` effects. `fence` returns the listed calls: their outcomes are unknown |
 | `check(launch, token)` | Early gate a broker runs before pre-dispatch work |
-| `cross(launch, token, op)` | **The ordering point.** Checks the token and the rule and records the call in flight in one critical section; the returned ticket removes it when dropped |
+| `cross(launch, token, op)` | **The ordering point.** Checks the token and the rule and lists the call as `Dispatching` in one critical section |
+| `Crossed::settled()` | The dispatcher knows the outcome (applied, or rejected before any effect): the call is unlisted |
+| ticket dropped unsettled | Timeout, lost response, ambiguous error: the call stays listed as `OutcomeUnknown` |
+| `settle(launch, op)` | An authoritative observer settled an `OutcomeUnknown` call: it is unlisted |
 
 Refusals: `not-authorized` (no token or authorization from this daemon),
 `fenced`, `stale-generation`, `bad-token` (another Launch's token, a token
@@ -36,10 +39,13 @@ stopped, by the owner or at the reauthorization deadline.
 ## Broker socket
 
 `prepare` mints the token, writes it to `<launch>/sock/token` (`0600`) and
-binds `<launch>/sock/broker.sock` (`0600`). The sandbox binds only that
-directory, at `/run/tomte`, so a Launch reaches no other Launch's socket or
-token. One call is one line, `<token-hex> <op-id> <verb>`, answered `ok
-<detail>`, `refused <reason>` or `error <detail>`:
+binds `<launch>/sock/broker.sock` (`0600`). The sandbox mounts only that
+directory, read-only (`--ro-bind` and a read-only Landlock rule), at
+`/run/tomte`: a Launch reaches no other Launch's socket or token, and can
+connect to its own socket but cannot create, replace, rename, unlink or
+chmod anything there. One call is one line, `<token-hex> <op-id> <verb>`,
+answered `ok <detail>`, `refused <reason>`, `error <detail>` or `unknown
+<detail>`:
 
 1. `check` (refuse early);
 2. `Dispatcher::prepare`: pre-dispatch work, such as journaling, that may
@@ -47,32 +53,54 @@ token. One call is one line, `<token-hex> <op-id> <verb>`, answered `ok
 3. `cross`: the ordering point. Refused here, `Dispatcher::refused` runs and
    nothing is dispatched (fence wins);
 4. `Dispatcher::dispatch`: the external call (dispatch wins; a fence now
-   leaves it in flight and the stop reports it unknown).
+   reports it unknown). It returns `Applied`, `Rejected` (both settle the
+   call) or `Unknown` (the call stays `OutcomeUnknown` until `settle`).
 
 S1-08 ships no broker operation (`NoBrokerOps` answers `error` at step 2);
-S1-09 plugs the Git and forge broker in as the `Dispatcher`. A broker socket
-is served while its Launch is non-terminal.
+S1-09 plugs the Git and forge broker in as the `Dispatcher`.
+
+Broker threads run in the daemon, outside the Launch's cgroup, so each
+socket serves at most 4 connections at once; the acceptor answers further
+ones `refused busy` and closes them without a thread. A socket is retired
+(unbound and its file removed) as soon as its Launch is fenced or terminal.
 
 ## Independent stop
 
+Each Launch's scope unit is `tomte-launch-<id>-<home>.scope`, where
+`<home>` is 16 hex digits of an FNV-1a hash of the canonical state home, so
+two daemons on one host never share or stop each other's units. The unit is
+recorded at registration and the recorded name is used after a restart.
+
 `Supervisor::stop` runs from any thread, using memory and `systemctl` only:
 
-1. apply `StopRequested` (its `Revoke` fences under the Launch's lock);
-2. fence again unconditionally, which also covers states whose stop has no
-   `Revoke`, and take the calls still in flight;
-3. `systemctl --user stop tomte-launch-<id>.scope` (SIGTERM, 10 s, SIGKILL)
-   and confirm the unit gone within 15 s.
+1. apply `StopRequested`; its `Revoke` fences under the Launch's lock and
+   takes the snapshot of listed calls, before any scope I/O. A state whose
+   stop has no `Revoke` (`Preparing`, `Reaping`, terminal) is fenced
+   unconditionally instead, also before any scope I/O. The broker socket is
+   retired;
+2. `systemctl --user stop <unit>` (SIGTERM, 10 s, SIGKILL), repeated until
+   the unit is gone **and** the launcher process is quiescent. A Launch is
+   in the stop registry from durable registration on, before its launcher
+   starts; the launcher starts only while the Launch is still `Preparing`,
+   under the same lock. A launcher still running with no unit yet is
+   SIGKILLed through its pidfd, so no scope can appear after the report;
+3. add calls that ended ambiguously meanwhile to the snapshot.
 
 The report lists, separately: `fenced` (the table holds `Fenced`), `scope`
-(`reaped`, `already-gone` or `unconfirmed`), and `outcomes_unknown` (op ids of
-calls that crossed before the fence and had not finished). The applied
-events are queued for the journal and never awaited.
+(`reaped`; `already-gone` only when neither a unit nor a running launcher
+existed; `unconfirmed`), and `outcomes_unknown` (op ids of calls that crossed
+before the fence without an authoritative outcome). The applied events are
+queued for the journal and never awaited.
 
-`tomted serve` serves the stop path on `<home>/control/stop.sock` on its own
-thread (`stop <id>`, `stop-all`, `status`); `tomte stop <id>` or `tomte stop
---all` prints the three parts and exits non-zero unless every Launch is
-fenced and its scope confirmed gone. With `tomted` dead, `systemctl --user
-stop tomte-launch-<id>.scope` stops a scope directly.
+`tomted serve` binds `<home>/control/stop.sock` and starts its loop before it
+adopts any Launch or rebinds any broker socket. The loop serves one request
+at a time on its own thread (5 s read and write timeouts per client), with
+no thread per request: `stop <id>`, `stop-all`, `status`. `tomte stop <id>`
+or `tomte stop --all` reads the typed answer (`control::StopAnswer`), prints
+the three parts and exits non-zero unless every Launch is fenced with scope
+`reaped` or `already-gone`, and, for `stop <id>`, exactly one report for
+that id came back. With `tomted` dead, `systemctl --user stop
+'tomte-launch-<id>-*.scope'` stops a scope directly.
 
 ## Journal and registration
 
@@ -93,7 +121,11 @@ through `Launch::apply`, like intents.
 
 At startup every non-terminal Launch receives `DaemonRestarted`, durably,
 and is adopted with no token; its broker socket is rebound and refuses
-everything. One reconciler thread per Launch then probes the scope by its
+everything. A Launch is adopted (stoppable) before its socket is rebound,
+and a failed rebind is logged, never fatal. A `Failed(ReapUnconfirmed)`
+Launch, including one a crash during `Reaping` just produced, is adopted
+too, with no broker socket and no reconciler, so `tomte stop` can still reach
+its scope. One reconciler thread per Launch then probes the scope by its
 deterministic name, every 250 ms:
 
 | Probe result | Event | Outcome |
@@ -111,6 +143,11 @@ or stopped. `tomted serve --scope-probe-deadline-ms` and
 - The daemon holds each Launch's PTY master. When `tomted` dies the terminal
   hangs up, so a Launch that does not ignore SIGHUP dies with it and is then
   found gone.
+- Generations above `i64::MAX` are refused at `prepare` and at registration,
+  never clamped.
+- A `Failed(ReapUnconfirmed)` Launch stays in the stop registry after a
+  restart even once a stop confirmed its scope gone; a repeated stop reports
+  `already-gone`.
 - A stop recorded only in memory is never replayed: after a restart the
   Launch reconciles from its scope, as above.
 - `--tool name=path` overrides a host tool; the acceptance tests use it to

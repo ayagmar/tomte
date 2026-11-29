@@ -153,7 +153,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 | `Reaping(Forced(StopRequested))` | `ScopeReaped` | All descendants gone | `Failed(Stopped)` | External intents remain independently tracked |
 | `Reaping(Forced(ProgressTimeout))` | `ScopeReaped` | All descendants gone | `Failed(ProgressTimeout)` | — |
 | `Reaping(Forced(NotReauthorized))` | `ScopeReaped` | All descendants gone | `Failed(NotReauthorized)` | — |
-| `Reaping` | `ReapDeadlineExpired` / `DaemonRestarted` | Scope cannot be confirmed empty | `Failed(ReapUnconfirmed)` | `RaiseIncident`; blocks automatic successor |
+| `Reaping` | `ReapDeadlineExpired` / `DaemonRestarted` | Scope cannot be confirmed empty | `Failed(ReapUnconfirmed)` | `RaiseIncident`; blocks automatic successor. Terminal for the machine, but the supervisor keeps it in the stop registry across restarts so an owner stop still fences and reaps its scope |
 | `Reaping` | `StopRequested` | — | unchanged | Already fenced; a repeated stop is idempotent |
 | `ExitedReportPending` | `ReportConsumed` | Valid report ingested by owning Attempt | `Completed` | Prevents invisible finished helpers |
 | `ExitedReportPending` | `ReportMissing` / `AckDeadlineExpired` | — | `Failed(ReportMissing)` | Surfaces loudly in `tomte why` |
@@ -164,7 +164,7 @@ A **heartbeat timeout never changes the lifecycle**: `Running` stalls end throug
 
 ### Generation fencing decision rule (`FenceTable`)
 
-The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4). `tomted::fence::FenceTable` holds it behind one mutex together with the per-Launch broker tokens and the in-flight dispatch set; the broker's ordering point (`cross`) and the stop's fence are single critical sections on it ([fencing-and-stop.md](fencing-and-stop.md)).
+The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4). `tomted::fence::FenceTable` holds it behind one mutex together with the per-Launch broker tokens and the listed dispatches; the broker's ordering point (`cross`) and the stop's fence are single critical sections on it ([fencing-and-stop.md](fencing-and-stop.md)). A listed dispatch has a `DispatchPhase`: `cross` lists it `Dispatching`; an authoritative outcome (`Applied`, `Rejected`) unlists it; an ambiguous end (timeout, lost response) moves it to `OutcomeUnknown`, which only `settle` unlists. Each Launch's launcher process is a `Launcher` in the supervisor: `None` → `Spawned(pidfd)`, allowed only under the Launch's lock while the Launch is `Preparing`; a stop waits until a `Spawned` launcher has exited.
 
 | Operation | Rule |
 |---|---|

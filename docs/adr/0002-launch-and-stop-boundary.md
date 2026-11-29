@@ -16,7 +16,7 @@ Honest posture: **trusted-machine automation with per-launch OS isolation** (not
 
 ### 1. Registered Launch Is the Only Spawn Path
 - Every agent or helper process (`builder`, `reviewer`, `planner`, `investigator`, `verifier`) is spawned exclusively by `tomted`'s Launch supervisor. No name-prefix discovery or unmanaged background processes.
-- **Crash-safe registration ordering:** Before untrusted execution begins, `tomted` persists `(launch_id, attempt_id, generation, deterministic_scope_name, isolation_manifest)` in SQLite (`Preparing`). Only after durable registration does the supervisor spawn the scope (`tomte-launch-<launch_id>.scope`). On restart, registered-but-unacknowledged launches are probed strictly by their deterministic scope name — never adopting an unidentified PID.
+- **Crash-safe registration ordering:** Before untrusted execution begins, `tomted` persists `(launch_id, attempt_id, generation, deterministic_scope_name, isolation_manifest)` in SQLite (`Preparing`). Only after durable registration does the supervisor spawn the scope (`tomte-launch-<launch_id>-<state-home-hash>.scope`, unique per state home on the host). On restart, registered-but-unacknowledged launches are probed strictly by their deterministic scope name — never adopting an unidentified PID.
 - Launch lifecycle separates **`process_exited`**, **`report_available`**, and **`report_consumed`**, and requires capability revocation + scope reaping on **normal exit** as well as forced stop.
 
 ### 2. Fail-Closed Isolation Manifest (Linux Tier 1)
@@ -44,7 +44,7 @@ Before spawning, `tomted` probes host capabilities (Landlock ABI, unprivileged u
   - **Fence wins:** If `generation` is fenced at the ordering point, external dispatch is **refused immediately**.
   - **Dispatch wins:** If an external call already crossed the ordering point before fencing, stop still revokes future dispatch and reaps the local scope, while the in-flight `Intent` stays `Executing`/`OutcomeUnknown` for independent reconciliation. Stop reports separately: **(a) fenced**, **(b) scope reaped**, and **(c) external outcomes still unknown**.
 - **Restart safety after memory-only stop:** On every `tomted` startup, **all prior Launch broker tokens are denied by default** (`FenceTable` starts empty/closed). A Launch token from before a restart is never accepted unless startup explicitly verifies the Launch is still authorized and live — so a stop performed while SQLite was full/wedged can never be undone by a restart.
-- **Independent Stop Control Path:** The Stop Supervisor listens on a dedicated owner-only Unix control socket on its own Tokio runtime/thread with zero dependency on the SQLite writer thread or disk writes. Availability boundary: works while the `tomted` supervisor process itself is alive (or via `systemctl --user stop tomte-launch-<id>.scope` if `tomted` is dead).
+- **Independent Stop Control Path:** The Stop Supervisor listens on a dedicated owner-only Unix control socket on its own Tokio runtime/thread with zero dependency on the SQLite writer thread or disk writes. Availability boundary: works while the `tomted` supervisor process itself is alive (or via `systemctl --user stop 'tomte-launch-<id>-*.scope'` if `tomted` is dead).
 
 ## Consequences
 - **Positive:** Real cross-launch isolation (mount + PID + IPC + user namespaces + private Git dir + private socket), TOCTOU-free trusted Git broker, linearized fencing that survives DB lockups and restarts.

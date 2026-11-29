@@ -64,7 +64,7 @@ running Launch's terminal with `tomte attach <launch-id> --state-dir <home>`;
 fences the Launch's broker token and stops its scope without touching the
 state database, and reports what was fenced, what stopped, and which
 external outcomes are still unknown. If `tomted` itself is dead, run
-`systemctl --user stop tomte-launch-<launch-id>.scope`.
+`systemctl --user stop 'tomte-launch-<launch-id>-*.scope'`.
 
 ## License
 
