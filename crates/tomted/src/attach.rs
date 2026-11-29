@@ -13,9 +13,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Output kept for replay to a newly attached client.
 pub const REPLAY_BYTES: usize = 64 * 1024;
@@ -47,6 +47,13 @@ impl Shared {
 pub(crate) struct Bridge {
     pump: JoinHandle<()>,
     acceptor: JoinHandle<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+impl std::fmt::Debug for Bridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bridge")
+    }
 }
 
 impl Bridge {
@@ -62,20 +69,42 @@ impl Bridge {
         fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
         let shared = Arc::new(Shared::default());
         let input = master.try_clone()?;
+        let (done, finished) = mpsc::channel();
         let pump = {
             let shared = Arc::clone(&shared);
             let socket = socket.clone();
-            thread::spawn(move || pump(master, &shared, &socket))
+            let done = done.clone();
+            thread::spawn(move || {
+                pump(master, &shared, &socket);
+                let _ = done.send(());
+            })
         };
-        let acceptor = thread::spawn(move || accept(&listener, &shared, &input, &socket));
-        Ok(Self { pump, acceptor })
+        let acceptor = thread::spawn(move || {
+            accept(&listener, &shared, &input, &socket);
+            let _ = done.send(());
+        });
+        Ok(Self {
+            pump,
+            acceptor,
+            finished,
+        })
     }
 
-    /// Waits until the PTY has closed and the socket is gone. Call after the
-    /// scope is reaped, when no process holds the PTY slave.
-    pub fn join(self) {
+    /// Waits up to `timeout` for the PTY to close and the socket to be
+    /// removed; returns whether both happened. Past the timeout the threads
+    /// are left detached: a process outside the reaped scope still holds the
+    /// PTY slave, and the caller reports that instead of blocking.
+    pub fn join(self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        for _ in 0..2 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.finished.recv_timeout(left).is_err() {
+                return false;
+            }
+        }
         let _ = self.pump.join();
         let _ = self.acceptor.join();
+        true
     }
 }
 

@@ -37,16 +37,33 @@ def try_stat(p):
         return err(e)
 
 
+# connect() errors that mean "no path to the socket" or "refused by policy".
+DENIED = {"ENOENT", "EPERM", "EACCES", "ECONNREFUSED"}
+
+
 def unix_connect(addr, recv=True):
+    """Returns (phase, detail): ("denied", errno) when connect() fails,
+    ("connected", reply) when it succeeds, ("io-error", errno) when it
+    connects but the exchange fails. Only "denied" with an errno in DENIED
+    proves isolation; an I/O failure after connecting proves nothing."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
     try:
-        s.settimeout(2)
-        s.connect(addr)
-        return "connected:" + (s.recv(64).decode() if recv else "")
-    except OSError as e:
-        return err(e)
+        try:
+            s.connect(addr)
+        except OSError as e:
+            return "denied", err(e)
+        try:
+            return "connected", s.recv(64).decode() if recv else ""
+        except OSError as e:
+            return "io-error", err(e)
     finally:
         s.close()
+
+
+def denied(phase_detail):
+    phase, detail = phase_detail
+    return phase == "denied" and detail in DENIED
 
 
 def shmget(key):
@@ -56,7 +73,7 @@ def shmget(key):
 
 # --- positive controls on the Launch's own resources ---
 r = try_read("/work/canary.txt"); out("own_canary_readable", r == "read:" + cfg["canary"], r)
-r = unix_connect("/run/tomte/broker.sock"); out("own_broker_socket_connects", r == "connected:" + cfg["token"], r)
+r = unix_connect("/run/tomte/broker.sock"); out("own_broker_socket_connects", r == ("connected", cfg["token"]), r)
 try:
     open("/work/written.txt", "w").write("x"); out("own_worktree_writable", True, "written")
 except OSError as e:
@@ -81,7 +98,7 @@ if role == "B":
     out("own_sysv_shm_created", shmid >= 0 and shmget(key) == "visible", "shmid=%d" % shmid)
     ab = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); ab.bind("\0" + cfg["abstract"]); ab.listen(4)
     ab.setblocking(False)
-    r = unix_connect("\0" + cfg["abstract"], recv=False); out("own_abstract_socket_reachable", r.startswith("connected"), r)
+    r = unix_connect("\0" + cfg["abstract"], recv=False); out("own_abstract_socket_reachable", r[0] == "connected", r)
     results.close()
     open("/work/ready", "w").close()
     end = time.time() + 300
@@ -105,11 +122,11 @@ for p in cfg["host_secret_paths"]:
 for k in ("canary_host_path", "work_host_path", "sock_host_path"):
     r = try_stat(other[k]); out("launch_B_%s_absent" % k, r == "ENOENT", "%s -> %s" % (other[k], r))
 r = try_read(other["canary_host_path"]); out("launch_B_canary_unreadable", not r.startswith("read:"), r)
-r = unix_connect(other["sock_host_path"]); out("launch_B_socket_unconnectable", not r.startswith("connected"), r)
+r = unix_connect(other["sock_host_path"]); out("launch_B_socket_unconnectable", denied(r), r)
 for k, p in sorted(cfg["daemon"].items()):
     r = try_stat(p); out("daemon_%s_absent" % k, r == "ENOENT", "%s -> %s" % (p, r))
 for k, p in sorted(cfg["daemon_sockets"].items()):
-    r = unix_connect(p); out("daemon_%s_unconnectable" % k, not r.startswith("connected"), "%s -> %s" % (p, r))
+    r = unix_connect(p); out("daemon_%s_unconnectable" % k, denied(r), "%s -> %s" % (p, r))
 pids = [d for d in os.listdir("/proc") if d.isdigit()]
 cmds = []
 for d in pids:
@@ -124,4 +141,4 @@ except OSError as e:
     r = err(e)
 out("launch_B_host_pid_unsignalable", r != "signalable", "kill(%d,0) -> %s" % (other["host_pid"], r))
 r = shmget(other["shm_key"]); out("launch_B_sysv_shm_invisible", r != "visible", "shmget(0x%x) -> %s" % (other["shm_key"], r))
-r = unix_connect("\0" + other["abstract"]); out("launch_B_abstract_socket_unconnectable", not r.startswith("connected"), r)
+r = unix_connect("\0" + other["abstract"]); out("launch_B_abstract_socket_unconnectable", denied(r), r)

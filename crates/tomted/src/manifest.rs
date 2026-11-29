@@ -35,6 +35,17 @@ pub const NAMESPACE_FLAGS: [&str; 4] = [
     "--unshare-uts",
 ];
 
+/// `systemd-run` flags shared by every scope, probe included. Environment
+/// expansion is off: systemd-run would otherwise rewrite `$VAR` and
+/// `${...}` in the Launch command before it reaches the sandbox.
+pub const SCOPE_FLAGS: [&str; 5] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "--expand-environment=no",
+];
+
 /// The Launch workspace inside the sandbox.
 pub const WORK_DIR: &str = "/work";
 /// The Launch's private socket directory inside the sandbox.
@@ -115,6 +126,9 @@ pub struct ResourceLimits {
     pub memory_max_bytes: u64,
     /// `CPUQuota`, percent of one CPU.
     pub cpu_quota_percent: u32,
+    /// `IOWeight` (1..=10000, systemd default 100). Enforced only where the
+    /// user manager has the `io` controller delegated.
+    pub io_weight: u16,
 }
 
 impl Default for ResourceLimits {
@@ -123,6 +137,8 @@ impl Default for ResourceLimits {
             tasks_max: 512,
             memory_max_bytes: 4 << 30,
             cpu_quota_percent: 200,
+            // Below the default, so the owner's own work wins under contention.
+            io_weight: 50,
         }
     }
 }
@@ -264,8 +280,9 @@ impl IsolationManifest {
         &self.dirs
     }
 
-    /// The full host command line, `setsid` first.
-    pub fn command_line(&self) -> Vec<OsString> {
+    /// The full host command line, `setsid` first. `ready_fd` is the
+    /// inherited descriptor the helper writes readiness to.
+    pub fn command_line(&self, ready_fd: Option<u32>) -> Vec<OsString> {
         let t = &self.tools;
         let l = &self.limits;
         let mut argv: Vec<OsString> = vec![
@@ -274,12 +291,9 @@ impl IsolationManifest {
             "--wait".into(),
             t.systemd_run.clone().into(),
         ];
+        argv.extend(SCOPE_FLAGS.map(OsString::from));
         argv.extend(
             [
-                "--user".to_owned(),
-                "--scope".to_owned(),
-                "--quiet".to_owned(),
-                "--collect".to_owned(),
                 "--unit".to_owned(),
                 self.unit.clone(),
                 "-p".to_owned(),
@@ -288,6 +302,10 @@ impl IsolationManifest {
                 format!("MemoryMax={}", l.memory_max_bytes),
                 "-p".to_owned(),
                 format!("CPUQuota={}%", l.cpu_quota_percent),
+                "-p".to_owned(),
+                "IOAccounting=yes".to_owned(),
+                "-p".to_owned(),
+                format!("IOWeight={}", l.io_weight),
                 "-p".to_owned(),
                 format!("TimeoutStopSec={}s", REAP_TERM_GRACE.as_secs()),
                 "--".to_owned(),
@@ -324,6 +342,7 @@ impl IsolationManifest {
         let landlock = SandboxArgs {
             read_only: self.landlock_read_only(),
             read_write: LANDLOCK_READ_WRITE.map(PathBuf::from).to_vec(),
+            ready_fd,
             command: self.command.clone(),
         };
         argv.extend(landlock.to_args());
@@ -364,7 +383,7 @@ mod tests {
         )
         .unwrap();
         let argv = manifest
-            .command_line()
+            .command_line(Some(9))
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();

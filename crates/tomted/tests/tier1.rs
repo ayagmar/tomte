@@ -1,13 +1,13 @@
-//! Tier-1 isolation on a disposable fixture (no real agents): acceptance
-//! Scenario 5 (filesystem, PID, IPC, abstract-socket and canary isolation
-//! between two simultaneous Launches), Scenario 12c (fail closed before
-//! spawning), PTY attach, and scope stop and reaping.
+//! Tier-1 isolation on a disposable fixture (no real agents), against the
+//! real host kernel: acceptance Scenario 5 (filesystem, PID, IPC,
+//! abstract-socket and canary isolation between two simultaneous Launches),
+//! descriptor sealing, readiness gating, PTY attach, and scope stop and
+//! reaping.
 //!
-//! These tests drive real `bwrap`, Landlock and `systemd-run --user`. On a
-//! host without them, a test that needs them fails, unless
-//! `TOMTE_TIER1_UNAVAILABLE_OK=1` says the run is knowingly on such a host
-//! (CI runners), in which case it reports what is missing and returns.
-//! Scenario 12c runs everywhere.
+//! Every test here needs `bwrap`, Landlock ABI >= 6 and a systemd user
+//! manager, and fails when they are missing. Hosts known to lack them run
+//! the suite with `-E 'not binary(tier1)'`, so "unavailable" is never
+//! reported as "passed".
 
 // Test helpers sit outside #[test] fns, where clippy's test allowances do not
 // reach; AGENTS.md exempts tests from the panic, indexing and print rules.
@@ -15,230 +15,39 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing,
-    clippy::print_stderr
+    clippy::indexing_slicing
 )]
 
-use std::collections::BTreeSet;
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::*;
 use tomte_core::fence::FenceEntry;
-use tomte_core::ids::{AttemptId, Generation, LaunchId};
 use tomte_core::launch::{ExitRecord, FailureReason, LaunchState};
-use tomted::host::{self, HostTools, Requirement};
-use tomted::manifest::ResourceLimits;
-use tomted::supervisor::{LaunchError, LaunchSpec, Supervisor, UnitState, unit_state};
-
-const PAYLOAD: &str = include_str!("fixtures/payload.py");
-const GEN: Generation = Generation(7);
-
-// ---------- fixture helpers ----------
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    /// A fresh directory under the system temp dir. Short, because attach
-    /// socket paths must fit in `sun_path`.
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("tm-{tag}-{}", nonce()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn nonce() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    format!("{}x{nanos:x}", std::process::id())
-}
-
-fn launch_id(tag: &str) -> LaunchId {
-    LaunchId::new(format!("{tag}-{}", nonce()))
-}
-
-fn tools() -> HostTools {
-    HostTools::system(env!("CARGO_BIN_EXE_tomted").into())
-}
-
-/// Whether this host can run Tier-1 Launches; see the module docs.
-fn tier1_available() -> bool {
-    match host::probe(tools()) {
-        Ok(_) => true,
-        Err(unavailable)
-            if std::env::var_os("TOMTE_TIER1_UNAVAILABLE_OK").is_some_and(|v| v == "1") =>
-        {
-            eprintln!("tier-1 unavailable on this host, not run: {unavailable}");
-            false
-        }
-        Err(unavailable) => panic!(
-            "{unavailable}\nset TOMTE_TIER1_UNAVAILABLE_OK=1 only on hosts known to lack Tier-1 support"
-        ),
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("/usr/bin/git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin")
-        .env("HOME", "/nonexistent")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@invalid")
-        .env("GIT_COMMITTER_NAME", "fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
-/// The daemon's local repository the Launches clone from.
-fn fixture_repo(dir: &Path) -> PathBuf {
-    let repo = dir.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
-    fs::write(repo.join("payload.py"), PAYLOAD).unwrap();
-    fs::write(repo.join("README"), "disposable S1-07 fixture\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "--quiet", "-m", "fixture"]);
-    repo
-}
-
-fn spec(launch: &LaunchId, repo: &Path, command: &[&str]) -> LaunchSpec {
-    LaunchSpec {
-        launch: launch.clone(),
-        attempt: AttemptId::new(format!("att-{launch}")),
-        generation: GEN,
-        source_repo: repo.to_owned(),
-        command: command.iter().map(Into::into).collect(),
-        limits: ResourceLimits::default(),
-    }
-}
-
-/// `systemctl --user list-units` lines for this Launch's scope, of any state.
-fn units_left(launch: &LaunchId) -> String {
-    let out = Command::new("/usr/bin/systemctl")
-        .args(["--user", "list-units", "--all", "--plain", "--no-legend"])
-        .arg(format!("tomte-launch-{launch}*"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
-fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !ready() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// A stand-in broker: answers every connection with `token`. The real
-/// broker and token checks arrive with S1-08.
-fn serve_token(socket: PathBuf, token: String) {
-    let listener = UnixListener::bind(socket).unwrap();
-    thread::spawn(move || {
-        for mut conn in listener.incoming().flatten() {
-            let _ = conn.write_all(token.as_bytes());
-        }
-    });
-}
-
-fn json_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn json_obj(fields: &[(&str, String)]) -> String {
-    let body: Vec<String> = fields
-        .iter()
-        .map(|(k, v)| format!("{}: {v}", json_str(k)))
-        .collect();
-    format!("{{{}}}", body.join(", "))
-}
-
-/// `(check, result, line)` from a payload results file.
-fn results(path: &Path) -> Vec<(String, String, String)> {
-    let field = |line: &str, name: &str| {
-        let (_, rest) = line.split_once(&format!("\"{name}\": \"")).unwrap();
-        rest.split_once('"').unwrap().0.to_owned()
-    };
-    fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|l| (field(l, "check"), field(l, "result"), l.to_owned()))
-        .collect()
-}
-
-fn assert_all_pass(who: &str, got: &[(String, String, String)], expected: &[String]) {
-    for (_, result, line) in got {
-        assert_eq!(result, "pass", "{who}: {line}");
-    }
-    let names: BTreeSet<&str> = got.iter().map(|(c, _, _)| c.as_str()).collect();
-    let want: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
-    assert_eq!(names, want, "{who}: check set differs");
-    assert_eq!(got.len(), expected.len(), "{who}: a check ran twice");
-}
-
-const COMMON_CHECKS: [&str; 12] = [
-    "own_canary_readable",
-    "own_broker_socket_connects",
-    "own_worktree_writable",
-    "own_worktree_is_private_git_dir",
-    "hostname_private",
-    "pid_namespace_private",
-    "only_stdio_fds_inherited",
-    "clean_environment",
-    "stdio_is_pty",
-    "system_readonly:/usr/probe-write-test",
-    "system_readonly:/etc/probe-write-test",
-    "system_readonly:/probe-write-test",
-];
-
-fn checks(extra: &[&str]) -> Vec<String> {
-    COMMON_CHECKS
-        .iter()
-        .chain(extra)
-        .map(|c| (*c).to_owned())
-        .collect()
-}
-
-// ---------- Scenario 5 ----------
+use tomted::host::HostTools;
+use tomted::supervisor::{LaunchError, Supervisor, UnitState, unit_state};
 
 /// Scenario 5: two simultaneous Launches. Launch B first proves it can read
 /// its own worktree, canary and broker socket and create IPC and abstract
 /// socket resources; then Launch A, running at the same time, is denied the
-/// owner's `~/.ssh` and `~/.config/gh`, the daemon database, the owner stop
+/// owner's `~/.ssh` and `~/.config/gh` (synthetic fixtures, plus the real
+/// ones where present), the daemon database, the owner stop
 /// and attach sockets, and B's worktree, canary, socket, PIDs, SysV IPC and
 /// abstract socket. Catches any regression in the mount manifest, the
 /// namespaces, or Landlock scoping (P3 finding 1).
 #[test]
 fn scenario_5_two_simultaneous_launches_are_isolated() {
-    if !tier1_available() {
-        return;
-    }
+    require_tier1();
     let tmp = TempDir::new("s5");
     let repo = fixture_repo(tmp.path());
     let state = tmp.path().join("state");
@@ -327,7 +136,33 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
     assert_eq!(reply, "B-abstract");
 
     // Launch A while B is alive.
+    // Owner credentials: synthetic ones that certainly exist on the host,
+    // plus the real ones where present (checked by stat only, never read).
+    let owner = tmp.path().join("owner-home");
+    let synthetic = [
+        owner.join(".ssh/id_ed25519"),
+        owner.join(".config/gh/hosts.yml"),
+    ];
+    for secret in &synthetic {
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(secret, format!("synthetic-secret-{nonce}")).unwrap();
+        assert!(
+            fs::read_to_string(secret)
+                .unwrap()
+                .starts_with("synthetic-secret-")
+        );
+    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let secrets: Vec<String> = synthetic
+        .iter()
+        .cloned()
+        .chain(
+            [home.join(".ssh"), home.join(".config/gh")]
+                .into_iter()
+                .filter(|p| p.exists()),
+        )
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect();
     let b_attach = sup.attach_socket(&b_id);
     let a_attach = sup.attach_socket(&a_id);
     assert!(b_attach.exists(), "B attach socket missing");
@@ -340,9 +175,12 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
             (
                 "host_secret_paths",
                 format!(
-                    "[{}, {}]",
-                    json_str(home.join(".ssh").to_str().unwrap()),
-                    json_str(home.join(".config/gh").to_str().unwrap())
+                    "[{}]",
+                    secrets
+                        .iter()
+                        .map(|p| json_str(p))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             ),
             (
@@ -394,11 +232,11 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
         a_out.launch.state(),
         LaunchState::ExitedReportPending(ExitRecord::Exited(0))
     );
-    let ssh = format!("host_secret_absent:{}", home.join(".ssh").display());
-    let gh = format!("host_secret_absent:{}", home.join(".config/gh").display());
-    let a_checks = checks(&[
-        &ssh,
-        &gh,
+    let secret_checks: Vec<String> = secrets
+        .iter()
+        .map(|p| format!("host_secret_absent:{p}"))
+        .collect();
+    let mut a_checks = checks(&[
         "launch_B_canary_host_path_absent",
         "launch_B_work_host_path_absent",
         "launch_B_sock_host_path_absent",
@@ -415,6 +253,7 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
         "launch_B_sysv_shm_invisible",
         "launch_B_abstract_socket_unconnectable",
     ]);
+    a_checks.extend(secret_checks);
     assert_all_pass("A", &results(&a_dirs.work.join("results.jsonl")), &a_checks);
 
     // B was alive throughout A's run, then stops cleanly.
@@ -434,93 +273,6 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
     assert_eq!(units_left(&b_id), "");
 }
 
-// ---------- Scenario 12c ----------
-
-/// Scenario 12c: with a requirement simulated unavailable, `prepare` fails
-/// closed: the Launch is `Failed(IsolationUnsupported)`, no workspace or
-/// socket is created, nothing is authorized and no scope exists. `false`
-/// stands in for a tool that cannot do its job (a `bwrap` whose namespace
-/// setup is refused, a Landlock helper on a kernel below ABI 6).
-fn assert_fails_closed(tools: HostTools, missing: Requirement) {
-    let tmp = TempDir::new("s12c");
-    let repo = fixture_repo(tmp.path());
-    let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
-    let id = launch_id("C");
-    let marker = sup.launch_dirs(&id).work.join("spawned");
-    let err = sup
-        .prepare(spec(&id, &repo, &["/usr/bin/touch", "/work/spawned"]))
-        .unwrap_err();
-    let LaunchError::IsolationUnsupported {
-        launch,
-        unavailable,
-    } = err
-    else {
-        panic!("expected IsolationUnsupported, got {err:?}");
-    };
-    assert!(unavailable.lacks(missing), "{unavailable}");
-    assert_eq!(
-        launch.state(),
-        LaunchState::Failed(FailureReason::IsolationUnsupported)
-    );
-    assert!(!sup.launch_dirs(&id).root.exists(), "workspace created");
-    assert!(!marker.exists(), "command ran");
-    assert!(!sup.attach_socket(&id).exists(), "attach socket created");
-    assert_eq!(sup.fence_table().entry(&id), None, "authorized");
-    if Path::new("/usr/bin/systemctl").exists() {
-        let out = Command::new("/usr/bin/systemctl")
-            .args(["--user", "list-units", "--all", "--plain", "--no-legend"])
-            .arg(format!("tomte-launch-{id}*"))
-            .output()
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-            "{out:?}"
-        );
-    }
-}
-
-#[test]
-fn scenario_12c_missing_namespaces_fail_closed_before_spawn() {
-    let tools = HostTools {
-        bwrap: "/usr/bin/false".into(),
-        ..tools()
-    };
-    assert_fails_closed(tools, Requirement::Namespaces);
-}
-
-#[test]
-fn scenario_12c_missing_landlock_fails_closed_before_spawn() {
-    let tools = HostTools {
-        sandbox_helper: "/usr/bin/false".into(),
-        ..tools()
-    };
-    assert_fails_closed(tools, Requirement::Landlock);
-}
-
-/// Catches a missing tool being read as "nothing to check".
-#[test]
-fn scenario_12c_absent_tool_fails_closed() {
-    let tools = HostTools {
-        systemd_run: "/nonexistent/systemd-run".into(),
-        ..tools()
-    };
-    assert_fails_closed(tools, Requirement::SystemdUserScope);
-}
-
-// ---------- PTY, attach, stop and reap ----------
-
-/// The `tomte` binary from the same build. Cargo exposes only this
-/// package's binaries, so it is found next to `tomted`.
-fn tomte_bin() -> PathBuf {
-    let path = Path::new(env!("CARGO_BIN_EXE_tomted")).with_file_name("tomte");
-    assert!(
-        path.exists(),
-        "{} missing: build the workspace",
-        path.display()
-    );
-    path
-}
-
 /// Round trip through the built-in PTY and `tomte attach`: input typed into
 /// the attach client reaches the Launch's terminal and its output comes
 /// back; the attach session ends when the Launch exits, and the attach
@@ -528,9 +280,7 @@ fn tomte_bin() -> PathBuf {
 /// leaked slave descriptor (attach would never end), or a stale socket.
 #[test]
 fn pty_attach_round_trip() {
-    if !tier1_available() {
-        return;
-    }
+    require_tier1();
     let tmp = TempDir::new("pty");
     let repo = fixture_repo(tmp.path());
     let state = tmp.path().join("state");
@@ -572,20 +322,6 @@ fn pty_attach_round_trip() {
     assert_eq!(units_left(&id), "");
 }
 
-/// Catches `tomte attach` treating an absent Launch as attached.
-#[test]
-fn attach_to_absent_launch_fails() {
-    let tmp = TempDir::new("noatt");
-    let out = Command::new(tomte_bin())
-        .args(["attach", "nope", "--state-dir"])
-        .arg(tmp.path())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert!(out.stdout.is_empty());
-}
-
 fn host_pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -595,9 +331,7 @@ fn host_pid_alive(pid: u32) -> bool {
 /// `failed` scope behind.
 #[test]
 fn stop_reaps_scope_and_leaves_no_units() {
-    if !tier1_available() {
-        return;
-    }
+    require_tier1();
     let tmp = TempDir::new("stop");
     let repo = fixture_repo(tmp.path());
     let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
@@ -617,8 +351,35 @@ fn stop_reaps_scope_and_leaves_no_units() {
         sup.fence_table().entry(&id),
         Some(FenceEntry::Authorized(GEN))
     );
+    // ADR-0002 caps, as systemd applied them to the scope.
+    let show = Command::new("/usr/bin/systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "TasksMax",
+            "-p",
+            "MemoryMax",
+            "-p",
+            "IOWeight",
+            "-p",
+            "IOAccounting",
+        ])
+        .arg(launch.scope_unit())
+        .output()
+        .unwrap();
+    let props = String::from_utf8_lossy(&show.stdout);
+    for want in [
+        "TasksMax=512",
+        "MemoryMax=4294967296",
+        "IOWeight=50",
+        "IOAccounting=yes",
+    ] {
+        assert!(props.lines().any(|l| l == want), "{want} not in {props}");
+    }
     let pid = launch.host_pid();
     let out = launch.stop().unwrap();
+    assert!(out.pty_closed, "{out:?}");
     assert_eq!(
         out.launch.state(),
         LaunchState::Failed(FailureReason::Stopped)
@@ -633,9 +394,7 @@ fn stop_reaps_scope_and_leaves_no_units() {
 /// Launch waits for its report. Catches a supervisor that only reaps on stop.
 #[test]
 fn normal_exit_revokes_and_reaps_descendants() {
-    if !tier1_available() {
-        return;
-    }
+    require_tier1();
     let tmp = TempDir::new("exit");
     let repo = fixture_repo(tmp.path());
     let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
@@ -652,5 +411,96 @@ fn normal_exit_revokes_and_reaps_descendants() {
         LaunchState::ExitedReportPending(ExitRecord::Exited(3))
     );
     assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
+    assert_eq!(units_left(&id), "");
+}
+
+/// Major regression: a descriptor the daemon inherited without close-on-exec
+/// (here, fd >= 100 duplicated in this test process) must not reach the
+/// Launch command. Catches the helper exec'ing without sealing descriptors,
+/// and `systemd-run` rewriting `${...}` in the command (it expands
+/// environment variables unless told not to).
+#[test]
+fn inherited_non_cloexec_fd_is_not_visible_in_launch() {
+    require_tier1();
+    let tmp = TempDir::new("fds");
+    let repo = fixture_repo(tmp.path());
+    let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
+    let null = fs::File::open("/dev/null").unwrap();
+    // A duplicate at fd >= 100, then made inheritable.
+    let leaked = rustix::io::fcntl_dupfd_cloexec(&null, 100).unwrap();
+    rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty()).unwrap();
+    let leaked_no = leaked.as_raw_fd();
+    let id = launch_id("F");
+    let script = "exec > /work/fds; for f in /proc/self/fd/*; do echo \"${f##*/}\"; done";
+    let out = sup
+        .prepare(spec(&id, &repo, &["/bin/sh", "-c", script]))
+        .unwrap()
+        .spawn()
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    let seen = fs::read_to_string(sup.launch_dirs(&id).work.join("fds")).unwrap();
+    let fds: Vec<i32> = seen.lines().map(|l| l.parse().expect(&seen)).collect();
+    assert!(
+        !fds.contains(&leaked_no),
+        "inherited fd {leaked_no} visible: {fds:?}"
+    );
+    // stdio, plus at most the directory the glob is reading.
+    assert!(fds.iter().all(|fd| *fd <= 3), "{fds:?}");
+    drop(leaked);
+}
+
+/// A sandbox that exits before reporting readiness (here a helper that
+/// fails in the sandbox the way a Landlock or descriptor-sealing failure
+/// does) is never `Running` or authorized, its command never runs, and its
+/// scope is gone. Catches authorization on mere process start.
+#[test]
+fn sandbox_init_failure_is_not_running() {
+    require_tier1();
+    let tmp = TempDir::new("init");
+    let repo = fixture_repo(tmp.path());
+    // Passes the host probe as the real helper; fails inside the sandbox.
+    let helper = tmp.path().join("helper");
+    fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = landlock-check ] && exec {} landlock-check\nexit 97\n",
+            env!("CARGO_BIN_EXE_tomted")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let tools = HostTools {
+        sandbox_helper: helper,
+        ..tools()
+    };
+    let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
+    let id = launch_id("I");
+    let err = sup
+        .prepare(spec(&id, &repo, &["/usr/bin/touch", "/work/ran"]))
+        .unwrap()
+        .spawn()
+        .unwrap_err();
+    let LaunchError::SandboxInitFailed { launch, exit_code } = err else {
+        panic!("expected SandboxInitFailed, got {err:?}");
+    };
+    assert_eq!(exit_code, Some(97));
+    assert_eq!(
+        launch.state(),
+        LaunchState::Failed(FailureReason::IsolationUnsupported)
+    );
+    assert_ne!(
+        sup.fence_table().entry(&id),
+        Some(FenceEntry::Authorized(GEN))
+    );
+    assert!(
+        !sup.launch_dirs(&id).work.join("ran").exists(),
+        "command ran"
+    );
+    assert!(
+        !sup.attach_socket(&id).exists(),
+        "attach socket left behind"
+    );
     assert_eq!(units_left(&id), "");
 }

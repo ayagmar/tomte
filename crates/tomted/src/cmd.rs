@@ -1,7 +1,32 @@
 //! Bounded runs of host tools (`bwrap`, `systemd-run`, `systemctl`, `git`).
 
 use std::io::{self, Read};
-use std::process::{Command, ExitStatus, Stdio};
+use std::os::fd::OwnedFd;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
+
+use rustix::io::{FdFlags, fcntl_setfd};
+
+/// Serializes spawns so a descriptor made inheritable for one child is never
+/// inherited by a concurrent spawn from another thread.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Spawns `cmd` under the spawn lock.
+pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn()
+}
+
+/// Spawns `cmd` with `inherit` passed down at its current number. The
+/// descriptor is inheritable only inside the spawn lock and is closed in
+/// this process before the lock is released.
+pub(crate) fn spawn_inheriting(cmd: &mut Command, inherit: OwnedFd) -> io::Result<Child> {
+    let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    fcntl_setfd(&inherit, FdFlags::empty())?;
+    let child = cmd.spawn();
+    drop(inherit);
+    child
+}
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,11 +53,11 @@ impl Ran {
 /// Runs `cmd` with no stdin, capturing output, and kills it after `timeout`.
 /// A timeout is an error: a hung capability check is not a passed one.
 pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Ran> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let out = thread::spawn(move || read_all(stdout.as_mut()));

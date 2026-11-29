@@ -5,7 +5,9 @@
 //! ```text
 //! prepare: probe host ── miss ──> Failed(IsolationUnsupported), nothing created
 //!          manifest + private clone + socket dir
-//! spawn:   PTY + attach bridge, scope spawned and seen active ──> Running, Authorize
+//! spawn:   PTY + attach bridge + readiness pipe; helper reports ready after
+//!          sealing fds and enforcing Landlock ──> Running, Authorize
+//!          (exit before ready ──> Failed(IsolationUnsupported))
 //! wait:    leader exit ──> Revoke, reap scope ──> ExitedReportPending(Exited(code))
 //! stop:    Revoke, stop scope (SIGTERM, grace, SIGKILL) ──> Failed(Stopped)
 //! ```
@@ -16,10 +18,13 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::io;
+use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +44,9 @@ use crate::manifest::{
     IsolationManifest, LaunchDirs, ManifestError, ResourceLimits, validate_launch_id,
 };
 use crate::pty;
+use crate::sandbox::READY;
 use crate::workspace;
+use rustix::pipe::{PipeFlags, pipe_with};
 
 const POLL: Duration = Duration::from_millis(25);
 
@@ -73,9 +80,18 @@ pub enum LaunchError {
     },
     /// The manifest was refused; nothing was created or spawned.
     Manifest(ManifestError),
-    /// The scope never became active within [`SETUP_TIMEOUT`]; the process
-    /// was killed and the Launch is `Failed(SetupTimeout)`.
+    /// The sandbox helper did not report readiness within [`SETUP_TIMEOUT`];
+    /// the scope was stopped and the Launch is `Failed(SetupTimeout)`.
     SetupTimeout(Launch),
+    /// The sandbox exited before reporting readiness (bwrap, descriptor
+    /// sealing or Landlock failed); the scope was stopped, the command never
+    /// ran, and the Launch is `Failed(IsolationUnsupported)`.
+    SandboxInitFailed {
+        /// The failed Launch.
+        launch: Launch,
+        /// The leader's exit code.
+        exit_code: Option<i32>,
+    },
     /// The state machine refused an event.
     Refused(LaunchRefusal),
     /// The fence table refused authorization.
@@ -89,7 +105,10 @@ impl fmt::Display for LaunchError {
         match self {
             Self::IsolationUnsupported { unavailable, .. } => unavailable.fmt(f),
             Self::Manifest(err) => err.fmt(f),
-            Self::SetupTimeout(_) => write!(f, "scope not active within {SETUP_TIMEOUT:?}"),
+            Self::SetupTimeout(_) => write!(f, "sandbox not ready within {SETUP_TIMEOUT:?}"),
+            Self::SandboxInitFailed { exit_code, .. } => {
+                write!(f, "sandbox exited before readiness (exit {exit_code:?})")
+            }
             Self::Refused(r) => write!(f, "launch event refused: {r:?}"),
             Self::Fence(r) => write!(f, "fence refused authorization: {r:?}"),
             Self::Io(err) => err.fmt(f),
@@ -121,6 +140,10 @@ pub struct LaunchOutcome {
     pub exit_code: Option<i32>,
     /// Incidents raised on the way.
     pub incidents: Vec<LaunchIncident>,
+    /// Whether the PTY closed and the attach socket was removed. False when
+    /// the scope was not confirmed gone, or a process outside it still holds
+    /// the terminal.
+    pub pty_closed: bool,
 }
 
 type Fence = Arc<Mutex<FenceTable>>;
@@ -263,14 +286,14 @@ impl Tracked {
         );
     }
 
-    /// Polls until the scope unit is gone, then records `ScopeReaped`; after
-    /// [`REAP_KILL_ESCALATION`] records `ReapDeadlineExpired` instead.
-    fn confirm_reaped(&mut self) -> Result<(), LaunchError> {
+    /// Polls up to [`REAP_KILL_ESCALATION`] until the scope unit is gone,
+    /// clearing a `failed` unit on the way.
+    fn wait_unit_gone(&self) -> bool {
         let unit = self.unit();
         let deadline = Instant::now() + REAP_KILL_ESCALATION;
         loop {
             match unit_state(&self.systemctl, &unit) {
-                Ok(UnitState::NotFound) => return self.step(LaunchEvent::ScopeReaped),
+                Ok(UnitState::NotFound) => return true,
                 Ok(UnitState::Failed) => {
                     let _ = cmd::run(
                         cmd::user_manager(&mut Command::new(&self.systemctl)).args([
@@ -285,7 +308,7 @@ impl Tracked {
                 Ok(UnitState::Active | UnitState::Other) | Err(_) => {}
             }
             if Instant::now() >= deadline {
-                return self.step(LaunchEvent::ReapDeadlineExpired);
+                return false;
             }
             thread::sleep(POLL);
         }
@@ -359,56 +382,93 @@ impl PreparedLaunch {
         &self.manifest
     }
 
-    /// Spawns the scope on a fresh PTY and waits until systemd reports it
-    /// active (or the leader already exited).
+    /// Spawns the scope on a fresh PTY and waits for the sandbox helper to
+    /// report readiness, which it does only after sealing inherited
+    /// descriptors and enforcing Landlock. Only then is the Launch `Running`
+    /// and authorized. From the moment of spawn the returned or dropped
+    /// [`RunningLaunch`] owns cleanup, so every error path stops the scope.
     pub fn spawn(self) -> Result<RunningLaunch, LaunchError> {
         let Self {
-            mut tracked,
+            tracked,
             manifest,
             attach_socket,
         } = self;
         let pty = pty::open()?;
         let bridge = Bridge::start(pty.master, attach_socket.clone())?;
-        let argv = manifest.command_line();
+        let (ready_read, ready_write) = pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)?;
+        let ready_fd = u32::try_from(ready_write.as_raw_fd())
+            .map_err(|_| io::Error::other("negative descriptor"))?;
+        let argv = manifest.command_line(Some(ready_fd));
         let mut args = argv.into_iter();
         let program = args.next().unwrap_or_default();
-        let mut child = {
+        let child = {
             let mut cmd = Command::new(program);
             cmd.args(args)
                 .stdin(pty.slave.try_clone()?)
                 .stdout(pty.slave.try_clone()?)
                 .stderr(pty.slave);
-            cmd::user_manager(&mut cmd).spawn()?
+            cmd::spawn_inheriting(cmd::user_manager(&mut cmd), ready_write)?
             // `cmd` drops here, closing the daemon's copies of the slave.
         };
-        let deadline = Instant::now() + SETUP_TIMEOUT;
-        let unit = tracked.unit();
-        loop {
-            let active = matches!(unit_state(&tracked.systemctl, &unit), Ok(UnitState::Active));
-            if active || child.try_wait()?.is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                tracked.stop_scope();
-                let _ = child.kill();
-                let _ = child.wait();
-                tracked.step(LaunchEvent::SetupTimeout)?;
-                bridge.join();
-                return Err(LaunchError::SetupTimeout(tracked.launch));
-            }
-            thread::sleep(POLL);
-        }
-        tracked.step(LaunchEvent::ScopeSpawned)?;
-        Ok(RunningLaunch {
+        let mut running = RunningLaunch {
             tracked,
             child,
             bridge: Some(bridge),
             manifest,
             attach_socket,
             settled: false,
-        })
+        };
+        match await_ready(ready_read) {
+            Readiness::Ready => {
+                running.tracked.step(LaunchEvent::ScopeSpawned)?;
+                Ok(running)
+            }
+            Readiness::Closed => {
+                let exit_code = running.teardown();
+                running.tracked.step(LaunchEvent::CapabilityProbeFailed)?;
+                Err(LaunchError::SandboxInitFailed {
+                    launch: running.tracked.launch.clone(),
+                    exit_code,
+                })
+            }
+            Readiness::TimedOut => {
+                running.teardown();
+                running.tracked.step(LaunchEvent::SetupTimeout)?;
+                Err(LaunchError::SetupTimeout(running.tracked.launch.clone()))
+            }
+        }
     }
 }
+
+/// What the readiness pipe said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// The helper wrote [`READY`] after enforcing the sandbox.
+    Ready,
+    /// Every writer closed without [`READY`]: the sandbox never came up.
+    Closed,
+    /// Nothing within [`SETUP_TIMEOUT`].
+    TimedOut,
+}
+
+fn await_ready(read: OwnedFd) -> Readiness {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut got = Vec::new();
+        let _ = File::from(read)
+            .take(READY.len() as u64)
+            .read_to_end(&mut got);
+        let _ = tx.send(got == READY);
+    });
+    match rx.recv_timeout(SETUP_TIMEOUT) {
+        Ok(true) => Readiness::Ready,
+        Ok(false) => Readiness::Closed,
+        Err(_) => Readiness::TimedOut,
+    }
+}
+
+/// Time for the PTY to close after the scope is confirmed gone.
+const PTY_DRAIN: Duration = Duration::from_secs(5);
 
 /// A spawned Launch. Dropping it unsettled revokes and stops its scope.
 #[derive(Debug)]
@@ -419,12 +479,6 @@ pub struct RunningLaunch {
     manifest: IsolationManifest,
     attach_socket: PathBuf,
     settled: bool,
-}
-
-impl fmt::Debug for Bridge {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Bridge")
-    }
 }
 
 impl RunningLaunch {
@@ -471,42 +525,69 @@ impl RunningLaunch {
     /// and returns the outcome (`Failed(Stopped)` when reaped).
     pub fn stop(mut self) -> Result<LaunchOutcome, LaunchError> {
         self.tracked.step(LaunchEvent::StopRequested)?;
-        let deadline = Instant::now() + REAP_KILL_ESCALATION;
-        let status = loop {
-            if let Some(status) = self.child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                break self.child.wait()?;
-            }
-            thread::sleep(POLL);
-        };
-        self.settle(Some(exit_code(status)))
+        let code = self.reap_leader();
+        self.settle(code)
     }
 
-    fn settle(&mut self, exit_code: Option<i32>) -> Result<LaunchOutcome, LaunchError> {
-        self.settled = true;
-        self.tracked.confirm_reaped()?;
-        if let Some(bridge) = self.bridge.take() {
-            bridge.join();
+    /// Waits for the leader up to [`REAP_KILL_ESCALATION`], then SIGKILLs it.
+    fn reap_leader(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + REAP_KILL_ESCALATION;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(exit_code(status)),
+                Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+                Ok(None) | Err(_) => {
+                    let _ = self.child.kill();
+                    return self.child.wait().ok().map(exit_code);
+                }
+            }
         }
+    }
+
+    /// Confirms the scope gone within bounded time, then drains the PTY.
+    /// When the scope is unconfirmed the PTY is not waited for.
+    fn settle(&mut self, exit_code: Option<i32>) -> Result<LaunchOutcome, LaunchError> {
+        let reaped = self.tracked.wait_unit_gone();
+        self.settled = true;
+        self.tracked.step(if reaped {
+            LaunchEvent::ScopeReaped
+        } else {
+            LaunchEvent::ReapDeadlineExpired
+        })?;
+        let pty_closed = reaped && self.bridge.take().is_some_and(|b| b.join(PTY_DRAIN));
         Ok(LaunchOutcome {
             launch: self.tracked.launch.clone(),
             exit_code,
             incidents: self.tracked.incidents.clone(),
+            pty_closed,
         })
+    }
+
+    /// Cleanup outside the state machine (setup failures and drop): fence,
+    /// stop the scope, reap the leader, all bounded.
+    fn teardown(&mut self) -> Option<i32> {
+        self.settled = true;
+        let (id, generation) = (
+            self.tracked.launch.id().clone(),
+            self.tracked.launch.generation(),
+        );
+        lock(&self.tracked.fence).fence(&id, generation);
+        self.tracked.stop_scope();
+        let code = self.reap_leader();
+        if self.tracked.wait_unit_gone()
+            && let Some(bridge) = self.bridge.take()
+        {
+            bridge.join(PTY_DRAIN);
+        }
+        code
     }
 }
 
 impl Drop for RunningLaunch {
     fn drop(&mut self) {
-        if self.settled {
-            return;
+        if !self.settled {
+            self.teardown();
         }
-        let _ = self.tracked.step(LaunchEvent::StopRequested);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

@@ -5,8 +5,16 @@
 //!
 //! Both refuse with [`EXIT_LANDLOCK_UNAVAILABLE`] rather than run with a
 //! weaker ruleset: compatibility is a hard requirement, never best effort.
+//!
+//! `sandbox-exec` order: open the readiness descriptor, mark every inherited
+//! descriptor above stdio close-on-exec and verify it, enforce Landlock, write
+//! [`READY`] to the readiness descriptor, then exec. The supervisor treats a
+//! Launch as spawned only after reading [`READY`]; end of file before it means
+//! the sandbox never came up.
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,6 +37,16 @@ pub const EXIT_USAGE: u8 = 92;
 pub const EXIT_RULE: u8 = 93;
 /// The command could not be executed after enforcement.
 pub const EXIT_EXEC: u8 = 94;
+/// An inherited descriptor could not be made close-on-exec.
+pub const EXIT_FD_LEAK: u8 = 95;
+/// The readiness descriptor could not be opened or written.
+pub const EXIT_READY: u8 = 96;
+
+/// Written to the readiness descriptor once the sandbox is enforced.
+pub const READY: &[u8] = b"ok\n";
+
+/// `O_CLOEXEC` as `/proc/<pid>/fdinfo` reports it in `flags:` (octal).
+const O_CLOEXEC: u32 = 0o2_000_000;
 
 /// The minimum ABI: 6 is the first with `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`.
 const MIN_ABI: ABI = ABI::V6;
@@ -44,6 +62,10 @@ pub enum HelperError {
     Rule(PathBuf, String),
     /// `execve` failed.
     Exec(std::io::Error),
+    /// A descriptor above stdio would be inherited by the command.
+    FdLeak(String),
+    /// The readiness descriptor failed.
+    Ready(std::io::Error),
 }
 
 impl HelperError {
@@ -54,6 +76,8 @@ impl HelperError {
             Self::Usage(_) => EXIT_USAGE,
             Self::Rule(..) => EXIT_RULE,
             Self::Exec(_) => EXIT_EXEC,
+            Self::FdLeak(_) => EXIT_FD_LEAK,
+            Self::Ready(_) => EXIT_READY,
         }
     }
 }
@@ -70,6 +94,8 @@ impl std::fmt::Display for HelperError {
             Self::Usage(why) => write!(f, "sandbox-exec: {why}"),
             Self::Rule(path, why) => write!(f, "landlock: rule for {}: {why}", path.display()),
             Self::Exec(err) => write!(f, "sandbox-exec: exec failed: {err}"),
+            Self::FdLeak(why) => write!(f, "sandbox-exec: inherited descriptor: {why}"),
+            Self::Ready(err) => write!(f, "sandbox-exec: readiness descriptor: {err}"),
         }
     }
 }
@@ -81,6 +107,8 @@ pub struct SandboxArgs {
     pub read_only: Vec<PathBuf>,
     /// Directories with full access.
     pub read_write: Vec<PathBuf>,
+    /// Descriptor number to write [`READY`] to after enforcement.
+    pub ready_fd: Option<u32>,
     /// The command and its arguments.
     pub command: Vec<OsString>,
 }
@@ -89,6 +117,10 @@ impl SandboxArgs {
     /// Renders the helper arguments, after the subcommand name.
     pub fn to_args(&self) -> Vec<OsString> {
         let mut out = Vec::new();
+        if let Some(fd) = self.ready_fd {
+            out.push("--ready-fd".into());
+            out.push(fd.to_string().into());
+        }
         for path in &self.read_only {
             out.push("--ro".into());
             out.push(path.clone().into_os_string());
@@ -102,11 +134,12 @@ impl SandboxArgs {
         out
     }
 
-    /// Parses `--ro P | --rw P ... -- command args...`.
+    /// Parses `[--ready-fd N] --ro P | --rw P ... -- command args...`.
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, HelperError> {
         let mut parsed = Self {
             read_only: Vec::new(),
             read_write: Vec::new(),
+            ready_fd: None,
             command: Vec::new(),
         };
         let mut args = args.into_iter();
@@ -116,6 +149,20 @@ impl SandboxArgs {
             };
             let target = match flag.to_str() {
                 Some("--") => break,
+                Some("--ready-fd") => {
+                    let fd = args.next().and_then(|v| v.to_str()?.parse().ok());
+                    match fd {
+                        Some(fd) if fd > 2 && parsed.ready_fd.is_none() => {
+                            parsed.ready_fd = Some(fd)
+                        }
+                        _ => {
+                            return Err(HelperError::Usage(
+                                "--ready-fd needs one fd above 2".into(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 Some("--ro") => &mut parsed.read_only,
                 Some("--rw") => &mut parsed.read_write,
                 _ => return Err(HelperError::Usage(format!("unknown argument {flag:?}"))),
@@ -183,15 +230,67 @@ pub fn enforce(args: &SandboxArgs) -> Result<(), HelperError> {
     }
 }
 
-/// `sandbox-exec`: enforce, then replace this process with the command.
-/// Returns only on failure.
+/// Marks every descriptor above stdio close-on-exec, then checks each one
+/// in `/proc/self/fdinfo`: a descriptor the daemon inherited from its own
+/// parent must never reach the Launch command.
+pub fn seal_inherited_fds() -> Result<(), HelperError> {
+    close_fds::CloseFdsBuilder::new().cloexecfrom(3);
+    let leak = |why: String| HelperError::FdLeak(why);
+    let entries = std::fs::read_dir("/proc/self/fdinfo").map_err(|e| leak(e.to_string()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| leak(e.to_string()))?;
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if fd <= 2 {
+            continue;
+        }
+        // The directory being listed is itself open; it may be gone by now.
+        let Ok(info) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
+            .ok_or_else(|| leak(format!("fd {fd}: no flags in fdinfo")))?;
+        if flags & O_CLOEXEC == 0 {
+            return Err(leak(format!("fd {fd} is not close-on-exec")));
+        }
+    }
+    Ok(())
+}
+
+/// `sandbox-exec`: seal descriptors, enforce, signal readiness, then replace
+/// this process with the command. Returns only on failure.
 pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
     let parsed = match SandboxArgs::parse(args) {
         Ok(parsed) => parsed,
         Err(err) => return err,
     };
-    if let Err(err) = enforce(&parsed) {
+    // Reopened through /proc before Landlock applies; the new handle is
+    // close-on-exec and the inherited number is sealed below.
+    let mut ready = match parsed.ready_fd {
+        Some(fd) => match OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{fd}"))
+        {
+            Ok(file) => Some(file),
+            Err(err) => return HelperError::Ready(err),
+        },
+        None => None,
+    };
+    if let Err(err) = seal_inherited_fds().and_then(|()| enforce(&parsed)) {
         return err;
+    }
+    if let Some(mut file) = ready.take()
+        && let Err(err) = file.write_all(READY)
+    {
+        return HelperError::Ready(err);
     }
     let mut command = parsed.command.into_iter();
     let program = command.next().unwrap_or_default();
@@ -209,12 +308,14 @@ mod tests {
         let args = SandboxArgs {
             read_only: vec!["/usr".into(), "/etc".into()],
             read_write: vec!["/work".into()],
+            ready_fd: Some(7),
             command: vec!["/bin/sh".into(), "-c".into(), "--ro".into()],
         };
         assert_eq!(SandboxArgs::parse(args.to_args()).unwrap(), args);
     }
 
-    /// Catches a launch running with no command or a truncated rule list.
+    /// Catches a launch running with no command, a truncated rule list, or a
+    /// readiness fd that would overwrite stdio.
     #[test]
     fn malformed_arguments_are_refused() {
         for bad in [
@@ -223,6 +324,8 @@ mod tests {
             vec!["--ro", "/usr"],
             vec!["--x", "/a", "--", "c"],
             vec!["--"],
+            vec!["--ready-fd", "1", "--", "c"],
+            vec!["--ready-fd", "x", "--", "c"],
         ] {
             let err = SandboxArgs::parse(bad.into_iter().map(OsString::from)).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_USAGE, "{err}");

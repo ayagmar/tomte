@@ -65,6 +65,8 @@ pub enum Requirement {
     Namespaces,
     /// Transient `systemd-run --user --scope` units.
     SystemdUserScope,
+    /// `systemctl --user`, which stops scopes and confirms them gone.
+    SystemctlUser,
     /// util-linux `setsid --ctty`.
     Setsid,
     /// `git` for the private clone.
@@ -77,6 +79,7 @@ impl fmt::Display for Requirement {
             Self::Landlock => "Landlock ABI >= 6 with abstract-unix and signal scoping",
             Self::Namespaces => "bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts",
             Self::SystemdUserScope => "systemd-run --user --scope",
+            Self::SystemctlUser => "systemctl --user",
             Self::Setsid => "setsid --ctty",
             Self::Git => "git",
         })
@@ -164,6 +167,14 @@ pub fn probe(tools: HostTools) -> Result<VerifiedHost, Unavailable> {
         check_scope(&tools.systemd_run),
     );
     require(
+        Requirement::SystemctlUser,
+        user_manager_ok(Command::new(&tools.systemctl).args([
+            "--user",
+            "show",
+            "--property=Version",
+        ])),
+    );
+    require(
         Requirement::Setsid,
         succeeds(Command::new(&tools.setsid).arg("--version")),
     );
@@ -210,20 +221,17 @@ fn check_scope(systemd_run: &Path) -> Result<(), String> {
         std::process::id(),
         PROBES.fetch_add(1, Ordering::Relaxed)
     );
-    let ran = cmd::run(
-        cmd::user_manager(&mut Command::new(systemd_run)).args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--unit",
-            &unit,
-            "--",
-            "/usr/bin/true",
-        ]),
-        CHECK_TIMEOUT,
-    )
-    .map_err(|e| e.to_string())?;
+    user_manager_ok(Command::new(systemd_run).args(manifest::SCOPE_FLAGS).args([
+        "--unit",
+        &unit,
+        "--",
+        "/usr/bin/true",
+    ]))
+}
+
+/// Runs a user-manager tool, keeping only the bus environment it needs.
+fn user_manager_ok(cmd: &mut Command) -> Result<(), String> {
+    let ran = cmd::run(cmd::user_manager(cmd), CHECK_TIMEOUT).map_err(|e| e.to_string())?;
     if ran.status.success() {
         Ok(())
     } else {
