@@ -34,7 +34,9 @@ refused, for open and for restore alike, after waiting up to
 |---|---|
 | `tomte.db` | SQLite database (WAL) |
 | `tomted.lock` | Single-writer lock |
-| `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
+| `ops/<op_id>.lock` | Quiescence lock of one Git CAS or broker push child |
+| `broker/trusted.git` | The broker's daemon-owned bare repository ([broker.md](broker.md)) |
+| `broker/staging/<op_id>.git` | Object copy of one submission, removed after the import |
 | `restore-in-progress` | JSON restore marker, present only during a restore |
 | `launches/<id>/` | A Launch's private workspace (`work/`) and socket directory (`sock/`: broker socket, token) |
 | `attach/<id>.sock` | Owner attach socket of a running Launch |
@@ -69,6 +71,7 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `launches` | SQLite | One row per registered Launch: attempt, generation (at most `i64::MAX`; larger is refused, never clamped), scope unit (`tomte-launch-<id>-<home-hash>.scope`, used as recorded after a restart), manifest, derived `state`/`terminal` (schema version 2) |
 | `launch_events` | SQLite | Every accepted Launch event, in order |
 | `excerpts`, `raw_records`, `recording_gaps`, `replay_capsules` | SQLite | Recording classes 2 and 3, gap markers and sealed capsules (schema version 3, [recording.md](recording.md)) |
+| `submissions` | SQLite | One row per broker submission, written with its push intent in one transaction: Launch, candidate, tree, target ref and target base, forge API origin, and the PR intent once journaled (linked compare-and-set) (schema version 4, [broker.md](broker.md)) |
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
@@ -222,5 +225,7 @@ with no database, or an unreadable marker, is refused.
   op lock; the engine spawns `git` directly and expects no descendant to
   outlive it.
 - Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
-- Only `GitRef` intents are dispatched and reconciled; push and PR intents
-  arrive with S1-09.
+- The engine dispatches and reconciles `GitRef` intents; `RemotePush` and
+  `PrCreate` intents are dispatched and reconciled by the broker
+  ([broker.md](broker.md)). Engine recovery still settles a `Pending`
+  broker intent as fenced and moves an `Executing` one to `OutcomeUnknown`.

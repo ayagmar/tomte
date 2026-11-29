@@ -232,6 +232,9 @@ pub struct LaunchOutcome {
 /// order it happened.
 #[derive(Debug)]
 pub enum JournalEntry {
+    /// A job on the engine itself, such as journaling a broker intent; it
+    /// sends its own answer.
+    Engine(EngineJob),
     /// Register a Launch in `Preparing`. Spawn waits for `durable` before
     /// creating the scope.
     Register {
@@ -252,6 +255,30 @@ pub enum JournalEntry {
         event: LaunchEvent,
     },
 }
+
+/// Work the writer thread runs on the engine it owns.
+pub struct EngineJob(Box<dyn FnOnce(&mut crate::engine::Engine) + Send>);
+
+impl EngineJob {
+    /// Wraps `job`.
+    pub fn new(job: impl FnOnce(&mut crate::engine::Engine) + Send + 'static) -> Self {
+        Self(Box::new(job))
+    }
+
+    /// Runs the job.
+    pub fn run(self, engine: &mut crate::engine::Engine) {
+        (self.0)(engine);
+    }
+}
+
+impl fmt::Debug for EngineJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EngineJob(..)")
+    }
+}
+
+/// The directory under the state home holding each Launch's directories.
+pub const LAUNCHES_DIR: &str = "launches";
 
 /// What a stop did to the scope. On the wire: `reaped`, `already-gone`,
 /// `unconfirmed`.
@@ -326,7 +353,7 @@ impl Supervisor {
     /// an earlier daemon is known.
     pub fn new(tools: HostTools, state_dir: PathBuf) -> io::Result<Self> {
         workspace::private_dir(&state_dir.join(ATTACH_DIR))?;
-        workspace::private_dir(&state_dir.join("launches"))?;
+        workspace::private_dir(&state_dir.join(LAUNCHES_DIR))?;
         Ok(Self {
             tools,
             home: state_home_tag(&state_dir)?,
@@ -365,7 +392,7 @@ impl Supervisor {
 
     /// The host directories a Launch would use.
     pub fn launch_dirs(&self, launch: &LaunchId) -> LaunchDirs {
-        LaunchDirs::new(&self.state_dir.join("launches"), launch)
+        LaunchDirs::new(&self.state_dir.join(LAUNCHES_DIR), launch)
     }
 
     /// The scope unit a new Launch of this state home gets.

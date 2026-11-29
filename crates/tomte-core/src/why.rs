@@ -171,6 +171,8 @@ pub enum Wake {
 pub enum Reason {
     /// Intent journaled, not yet dispatched.
     AwaitingDispatch,
+    /// Intent journaled at the ordering point; the effect may be under way.
+    CrossingGate,
     /// Intent dispatched, response outstanding.
     AwaitingResponse,
     /// A reconcile observation is held for commit.
@@ -273,6 +275,12 @@ impl Intent {
                 Reason::AwaitingDispatch,
                 Consumer::OutboxExecutor,
                 vec![Wake::DispatchGate],
+            ),
+            IntentState::Crossing => (
+                "Crossing",
+                Reason::CrossingGate,
+                Consumer::OutboxExecutor,
+                vec![Wake::DispatchGate, Wake::AuthoritativeResponse],
             ),
             IntentState::Executing(Reconcile::Holding(_)) => (
                 "Executing",
@@ -812,6 +820,9 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AwaitingDispatch => f.write_str("journaled, not dispatched yet"),
+            Self::CrossingGate => f.write_str(
+                "journaled at the ordering point; the effect may be under way (a restart makes it unknown)",
+            ),
             Self::ObservationHeld => f.write_str(
                 "an observation is held; nothing else settles it until the observation is committed",
             ),

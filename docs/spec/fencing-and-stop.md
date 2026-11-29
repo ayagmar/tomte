@@ -48,16 +48,26 @@ answered `ok <detail>`, `refused <reason>`, `error <detail>` or `unknown
 <detail>`:
 
 1. `check` (refuse early);
-2. `Dispatcher::prepare`: pre-dispatch work, such as journaling, that may
-   wait on SQLite;
-3. `cross`: the ordering point. Refused here, `Dispatcher::refused` runs and
-   nothing is dispatched (fence wins);
-4. `Dispatcher::dispatch`: the external call (dispatch wins; a fence now
-   reports it unknown). It returns `Applied`, `Rejected` (both settle the
-   call) or `Unknown` (the call stays `OutcomeUnknown` until `settle`).
+2. `Dispatcher::serve`, which does the pre-dispatch work (validation,
+   journaling, which may wait on SQLite) and then, immediately before
+   **each** external effect, crosses the ordering point through its
+   `Gate`: `cross` checks the token and the rule again and lists the effect
+   under its own op id. Refused there, nothing is dispatched (fence wins);
+   admitted, the effect runs (dispatch wins; a fence now reports it
+   unknown). Only the `Crossed` ticket lets an effect run. The last
+   durable write before an effect (the intent's `Crossing`) is made
+   *before* `cross`, and the effect starts right after it: nothing that
+   can wait on SQLite sits between the gate and the effect, so a stop
+   that lands during any journal wait refuses the effect. An authoritative
+   outcome settles the ticket; a timeout or lost answer drops it, leaving
+   the effect `OutcomeUnknown` until `settle`.
 
-S1-08 ships no broker operation (`NoBrokerOps` answers `error` at step 2);
-S1-09 plugs the Git and forge broker in as the `Dispatcher`.
+One call can carry several effects, each crossing separately: a submission
+pushes, then creates a PR, so a fence between the two refuses the PR even
+though the push went out. The Git and forge broker
+([broker.md](broker.md)) is the daemon's `Dispatcher` when `tomted serve`
+runs with `--remote`; without it, `NoBrokerOps` answers every call `error`
+before any ordering point.
 
 Broker threads run in the daemon, outside the Launch's cgroup, so each
 socket serves at most 4 connections at once; the acceptor answers further

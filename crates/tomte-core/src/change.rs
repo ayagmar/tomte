@@ -1,8 +1,9 @@
 //! `Change`: candidate versus landing, kept strictly separate
 //! (`docs/spec/state-machines.md` §4).
 //!
-//! A landing is classified only by comparing `merged_pr_head_oid` with the
-//! evaluated candidate's `pr_head_oid`, so a stale candidate is never credited.
+//! A landing is credited only when `merged_pr_head_oid` is the evaluated
+//! candidate's `pr_head_oid` and it landed on the evaluated `target_ref`, so
+//! neither a stale candidate nor a retargeted PR is ever credited.
 
 use crate::ids::{ObservedAt, Oid, PrNumber, RefName, Repo};
 
@@ -17,6 +18,8 @@ pub struct CandidateEvaluated {
     pub pr_head_oid: Oid,
     /// Its tree.
     pub tree_oid: Oid,
+    /// The ref the PR merges into (`refs/heads/<base>`).
+    pub target_ref: RefName,
     /// The target base it was evaluated against.
     pub target_base_oid: Oid,
     /// Hash of the evaluated PR metadata.
@@ -61,7 +64,7 @@ pub enum ChangeState {
         /// The landing.
         landing: LandingObserved,
     },
-    /// Terminal: a different head landed.
+    /// Terminal: a different head landed, or the head landed on another ref.
     LandedModifiedExternally {
         /// The evaluated candidate.
         candidate: CandidateEvaluated,
@@ -197,7 +200,9 @@ impl Change {
                 if landing.repo != candidate.repo || landing.pr_number != candidate.pr_number {
                     return Err(ChangeRefusal::ForeignLanding);
                 }
-                if landing.merged_pr_head_oid == candidate.pr_head_oid {
+                if landing.merged_pr_head_oid == candidate.pr_head_oid
+                    && landing.target_ref == candidate.target_ref
+                {
                     ChangeState::LandedMatchingCandidate {
                         candidate: candidate.clone(),
                         landing: landing.clone(),

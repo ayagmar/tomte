@@ -69,6 +69,16 @@ state database, and reports what was fenced, what stopped, and which
 external outcomes are still unknown. If `tomted` itself is dead, `tomte stop`
 prints the exact `systemctl --user stop` command for the Launch's scope.
 
+With `--remote <url> --forge-repo <owner/name>` (and optionally
+`--base-branch`, `--forge-api`, `--forge-token-file`, and the candidate rules
+`--forbid-path`, `--max-changed-files`, `--max-diff-bytes`), `tomted serve`
+also runs the trusted Git broker: a Launch submits a commit id over its
+broker socket, and the daemon imports exactly that object into its own bare
+repository, checks it against the rules, pushes it to the new branch
+`tomte/<launch-id>` and opens a PR against the base branch. A token is only
+sent over HTTPS. The Launch never holds forge or SSH credentials, and none of its Git
+config, hooks or filters ever runs. See [docs/spec/broker.md](docs/spec/broker.md).
+
 ## License
 
 Licensed under the MIT License. See [LICENSE](LICENSE).

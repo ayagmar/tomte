@@ -10,6 +10,8 @@
     clippy::indexing_slicing
 )]
 
+pub mod github;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
@@ -23,7 +25,7 @@ use std::sync::{Condvar, Mutex};
 
 use tomte_core::fence::FenceRefusal;
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
-use tomted::broker::{self, BrokerCall, Dispatched, Dispatcher, TOKEN_FILE};
+use tomted::broker::{self, BrokerCall, Dispatcher, Gate, Reply, TOKEN_FILE};
 use tomted::fence::{BrokerToken, GateRefusal};
 use tomted::host::{self, HostTools};
 use tomted::manifest::ResourceLimits;
@@ -331,29 +333,31 @@ impl TestBroker {
 }
 
 impl Dispatcher for TestBroker {
-    fn prepare(&self, call: &BrokerCall) -> Result<(), String> {
+    fn serve(&self, call: &BrokerCall, gate: &Gate<'_>) -> Reply {
         self.record(format!("prepare {} {}", call.launch, call.op));
         self.hold_prepare.pass();
-        Ok(())
-    }
-
-    fn dispatch(&self, call: &BrokerCall) -> Dispatched {
+        let crossed = match gate.cross(call.op.clone()) {
+            Ok(crossed) => crossed,
+            Err(refusal) => {
+                self.record(format!(
+                    "refused {} {} {}",
+                    call.launch,
+                    call.op,
+                    refusal.as_str()
+                ));
+                return Reply::Refused(refusal);
+            }
+        };
         self.record(format!("dispatch {} {}", call.launch, call.op));
         self.hold_dispatch.pass();
         if self.ambiguous {
+            // Dropping the ticket unsettled keeps the call listed as unknown.
+            drop(crossed);
             self.record(format!("timed-out {} {}", call.launch, call.op));
-            Dispatched::Unknown("timed out".into())
+            Reply::Unknown("timed out".into())
         } else {
-            Dispatched::Applied("dispatched".into())
+            crossed.settled();
+            Reply::Ok("dispatched".into())
         }
-    }
-
-    fn refused(&self, call: &BrokerCall, refusal: GateRefusal) {
-        self.record(format!(
-            "refused {} {} {}",
-            call.launch,
-            call.op,
-            refusal.as_str()
-        ));
     }
 }

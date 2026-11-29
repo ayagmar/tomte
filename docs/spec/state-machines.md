@@ -13,7 +13,9 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 **TLA+ Obligation (Required before S1 persistence code):** [docs/spec/tla/IntentJournal.tla](tla/IntentJournal.tla) + [IntentJournal.cfg](tla/IntentJournal.cfg)
 **Check:** [`docs/spec/tla/check-tlc.sh`](tla/check-tlc.sh) (positive TLC run + mutation checks; results in [tla/README.md](tla/README.md))
 **Rust check:** `crates/tomte-core/tests/intent.rs` drives the Rust machine from a simulated world running every TLA action in any order and asserts the TLA safety invariants after each step.
-**Persistence:** `tomted` journals events, not states, and rebuilds each intent by replaying them through `Intent::apply` ([store.md](store.md)). At startup a durable `Pending` intent receives `Dispatch(Refused(NotAuthorized))` (a restarted fence admits nothing), and `Executing`/`OutcomeUnknown` intents receive `DaemonRestarted`.
+**Persistence:** `tomted` journals events, not states, and rebuilds each intent by replaying them through `Intent::apply` ([store.md](store.md)). At startup a durable `Pending` intent receives `Dispatch(Refused(NotAuthorized))` (a restarted fence admits nothing), and `Crossing`/`Executing`/`OutcomeUnknown` intents receive `DaemonRestarted`.
+
+**Dispatch and reconciliation:** `GitRef` intents by the engine ([store.md](store.md)); `RemotePush` and `PrCreate` intents by the broker, each crossing the fence's ordering point on its own ([broker.md](broker.md)). The broker journals `CrossingJournaled` before the gate and `Dispatch` after it, so no durable write separates the gate from the effect (ADR-0002 §4): a stop that lands during that write still refuses the effect.
 
 **Targets:** `GitRef` (local CAS: `ref_name`, `expected_old`, `expected_new`), `RemotePush` (`remote`, `repo`, `branch`, `expected_remote_old`, `candidate`; `repo` is the forge repository behind `remote`, resolved by `tomted` from trusted configuration, never from agent output), `PrCreate` (`repo`, `head_branch`, `base_branch`, `candidate`; discovered by the `<!-- tomte:intent=<op_id> -->` marker).
 
@@ -28,6 +30,7 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Pending` | No | Outbox Executor | Dispatch gate (immediate dispatch or backoff timer) |
+| `Crossing` | No | Outbox Executor | Dispatch gate decision (the effect starts right after admission), or daemon restart |
 | `Executing(Idle)` | No | Outbox Executor / Startup Reconciler | Authoritative response, timeout, or daemon restart |
 | `Executing(Holding)` / `OutcomeUnknown(…, Holding)` | No | Authoritative Reconciler | `ObservationCommitted` (or `DaemonRestarted`, which drops it) |
 | `OutcomeUnknown` (`Probing`) | No | Authoritative Reconciler | Next probe; the 3rd inconclusive probe parks it. For `GitRef` and `RemotePush`, ref observations are refused until the local mutation subprocess exits |
@@ -45,7 +48,7 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 | `Applied(RefObservedAtNew)` | `GitRef` | Ref observed at `expected_new` after quiescence |
 | `Applied(PushReportedOk)` | `RemotePush` | Push subprocess exited 0 reporting the branch updated |
 | `Applied(RemoteObservedAtCandidate)` | `RemotePush` | Remote branch observed at `candidate` after quiescence |
-| `Applied(PrCreatedResponse)` | `PrCreate` | Forge response names the PR and its head equals `candidate` |
+| `Applied(PrCreatedResponse)` | `PrCreate` | Forge response names the PR with this intent's repo, head branch and base branch, and its head equals `candidate` |
 | `Applied(PrDiscovered)` | `PrCreate` | Exactly one PR matches repo + head + base + marker, head equals `candidate` |
 | `NotApplied(FencedBeforeDispatch)` | any | The fence refused dispatch at the ordering point; nothing left the daemon |
 | `NotApplied(RefObservedAtOld)` | `GitRef` | Ref observed at `expected_old` after quiescence |
@@ -76,6 +79,11 @@ Ref observations carry the mutation subprocess's quiescence; any ref observation
 | `Pending` | `Dispatch(Admitted)` (`DispatchAdmitted`) | Generation unfenced at atomic ordering point | `Executing` | — |
 | `Pending` | `Dispatch(Refused(r))` | Fence refused (`NotAuthorized`, `Fenced`, `StaleGeneration`) | `ObservedNotApplied(FencedBeforeDispatch)` | Zero dispatch |
 | `Pending` | `DaemonRestarted` | — | `Pending` | Nothing crossed the ordering point |
+| `Pending` | `CrossingJournaled` | — | `Crossing` | Journaled before the gate; the gate decision follows with no durable write in between |
+| `Crossing` | `Dispatch(Admitted)` | Admitted at the ordering point (journaled after the effect started) | `Executing(Idle)` | — |
+| `Crossing` | `Dispatch(Refused(r))` | Fence refused | `ObservedNotApplied(FencedBeforeDispatch)` | Zero dispatch |
+| `Crossing` | `DaemonRestarted` | — | `OutcomeUnknown(Probing 0, Idle)` (`DaemonRestarted`) | The gate may have admitted an effect: never settled as not applied |
+| `Crossing` | any other event | — | **Refused** (`NotValidInState`) | Outcomes need `Executing` first |
 | `Executing(Idle)` | `AuthoritativeSuccess(e)` | `e` valid for the target (table above) | `ObservedApplied` | Mismatched evidence refused (`EvidenceMismatch`) |
 | `Executing(Idle)` | `AuthoritativeRejection(e)` | `e` valid for the target | `ObservedNotApplied` | HTTP 5xx / 408 / 429 refused (`NotAuthoritativeRejection`: report `AmbiguousError`); `GitRef` refused (`RejectionNeedsRefObservation`: a CAS failure is not a rejection, observe the ref) |
 | `Executing(Holding)` | `AuthoritativeSuccess` / `AuthoritativeRejection` | — | **Refused** (`ObservationHeld`) | TLA `SettleOk` guard `observedRef = none`; commit the held observation first |
@@ -234,7 +242,7 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 
 **TLA+ Obligation (S5):** `LandingAuthorization.tla`
 
-- `CandidateEvaluated` is an **immutable value**: `(repo, pr_number, pr_head_oid, tree_oid, target_base_oid, metadata_hash)`. It never mutates.
+- `CandidateEvaluated` is an **immutable value**: `(repo, pr_number, pr_head_oid, tree_oid, target_ref, target_base_oid, metadata_hash)`. It never mutates.
 - `LandingObserved` is a **separate event**: `(repo, pr_number, target_ref, merged_pr_head_oid, landed_sha, observed_at)`. *(Note: for squash/merge commits, `landed_sha` ≠ `merged_pr_head_oid`; Tomte checks `merged_pr_head_oid == candidate.pr_head_oid` to know whether the evaluated candidate actually landed!)* `observed_at` is read by `tomted` and passed in.
 
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
@@ -242,8 +250,8 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 | `Drafting` | No | Active Builder Launch | Brokered push + PR creation settles |
 | `OpenPrepared` | No | Forge Observer / Owner | Forge poll detects merge, close, or head move |
 | `StaleSuperseded` | No | Owning Attempt / Owner | Forge poll detects merge/close, or owner parks/replaces |
-| `LandedMatchingCandidate` | Yes | Owning Attempt | — (`merged_pr_head_oid == candidate.pr_head_oid`) |
-| `LandedModifiedExternally` | Yes | Owning Attempt | — (`merged_pr_head_oid != candidate.pr_head_oid`) |
+| `LandedMatchingCandidate` | Yes | Owning Attempt | — (`merged_pr_head_oid == candidate.pr_head_oid` and `target_ref == candidate.target_ref`) |
+| `LandedModifiedExternally` | Yes | Owning Attempt | — (another head, or another target ref) |
 | `ClosedUnmerged` | Yes | Owning Attempt | — |
 
 ### Transitions
@@ -251,13 +259,15 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 - `OpenPrepared` / `StaleSuperseded` + `PrCreated(same candidate)` → unchanged (duplicate delivery); a different candidate is **refused** (`CandidateImmutable`)
 - `OpenPrepared` + `ForgeObservedHeadMoved(new_oid != candidate.pr_head_oid)` → `StaleSuperseded`; with `new_oid == candidate.pr_head_oid` → unchanged
 - `StaleSuperseded` + `ForgeObservedHeadMoved(any)` → `StaleSuperseded` (records the latest observed head; S1 has no rework, so it stays stale)
-- `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (guard: `merged_pr_head_oid == candidate.pr_head_oid`) → `LandedMatchingCandidate`
-- `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (guard: `merged_pr_head_oid != candidate.pr_head_oid`) → `LandedModifiedExternally` *(handles head-change-then-merge between polls!)*. Landing classification is by head OID from both states, so the terminal states always mean what the table above says.
+- `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (guard: `merged_pr_head_oid == candidate.pr_head_oid` and `target_ref == candidate.target_ref`) → `LandedMatchingCandidate`
+- `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (otherwise) → `LandedModifiedExternally` *(handles head-change-then-merge between polls, and a PR retargeted to another base)*. Landing classification is by head OID and target ref from both states, so the terminal states always mean what the table above says.
 - `LandingObserved` for a different `repo` or `pr_number` → **refused** (`ForeignLanding`)
 - `OpenPrepared` / `StaleSuperseded` + `ForgeObservedClosed` → `ClosedUnmerged`
 - `Drafting` + any event other than `PrCreated` → **refused**
 - `StaleSuperseded` + `CandidateReplaced(new_candidate)` → `OpenPrepared` is S2+ rework ([parking](../parking.md)); S1 has no such event.
 - Any terminal state refuses all further transitions.
+
+The Forge Observer is `tomted::forge::observe_change`: one poll of the PR, returned as `LandingObserved` (head at merge time), `ForgeObservedClosed`, `ForgeObservedHeadMoved`, or nothing ([broker.md](broker.md)).
 
 ---
 

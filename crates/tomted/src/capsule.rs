@@ -486,6 +486,7 @@ fn parked_on(intent: &Intent) -> Option<Option<String>> {
             ..
         }) => Some(ref_value_out(observed)),
         IntentState::Pending
+        | IntentState::Crossing
         | IntentState::Executing(_)
         | IntentState::OutcomeUnknown(_)
         | IntentState::ObservedApplied(_)

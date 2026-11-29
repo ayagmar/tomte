@@ -564,7 +564,9 @@ impl Engine {
                     &op,
                     &IntentEvent::Dispatch(Admission::Refused(FenceRefusal::NotAuthorized)),
                 )?,
-                IntentState::Executing(_) | IntentState::OutcomeUnknown(_) => {
+                IntentState::Crossing
+                | IntentState::Executing(_)
+                | IntentState::OutcomeUnknown(_) => {
                     let restarted = intent.apply(&IntentEvent::DaemonRestarted);
                     match restarted {
                         Ok(next) if next.state() != intent.state() => {
@@ -620,6 +622,73 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Journals a broker push intent (`Pending`) together with its
+    /// submission, in one transaction, after the per-key admission rule.
+    /// Refused under disk pressure, like any new mutation.
+    pub fn journal_push(
+        &mut self,
+        intent: Intent,
+        submission: &store::Submission,
+    ) -> Result<Intent> {
+        self.require_admitted(WriteKind::Mutation)?;
+        if submission.push_op != *intent.op_id() {
+            return Err(Error::Invalid(
+                "submission names another push intent".into(),
+            ));
+        }
+        let now = now_ms();
+        self.store.journal_with(intent, &[], now, |conn| {
+            store::submissions::insert(conn, submission, now)
+        })
+    }
+
+    /// Journals a broker PR intent (`Pending`), linking it to the submission
+    /// of `push_op` in the same transaction, compare-and-set on the PR
+    /// intent it supersedes ([`store::submissions::link_pr`]).
+    pub fn journal_pr(&mut self, intent: Intent, push_op: &OpId) -> Result<Intent> {
+        self.require_admitted(WriteKind::Mutation)?;
+        let (pr_op, previous) = (intent.op_id().clone(), intent.supersedes().cloned());
+        self.store.journal_with(intent, &[], now_ms(), |conn| {
+            store::submissions::link_pr(conn, push_op, previous.as_ref(), &pr_op)
+        })
+    }
+
+    /// The submission behind the push intent `push_op`.
+    pub fn submission(&self, push_op: &OpId) -> Result<Option<store::Submission>> {
+        self.store.submission(push_op)
+    }
+
+    /// The submission the PR intent `pr_op` is linked to.
+    pub fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<store::Submission>> {
+        self.store.submission_for_pr(pr_op)
+    }
+
+    /// `launch`'s submissions, newest first.
+    pub fn submissions(&self, launch: &LaunchId) -> Result<Vec<store::Submission>> {
+        self.store.submissions(launch)
+    }
+
+    /// Appends `event` to the journaled intent `op`; a refused event writes
+    /// nothing.
+    pub fn record_intent(&mut self, op: &OpId, event: &IntentEvent) -> Result<Intent> {
+        self.record(op, event)
+    }
+
+    /// One intent, replayed from the journal.
+    pub fn intent(&self, op: &OpId) -> Result<Option<Intent>> {
+        self.store.intent(op)
+    }
+
+    /// Every unresolved intent, oldest first.
+    pub fn unresolved_intents(&self) -> Result<Vec<Intent>> {
+        self.store.unresolved()
+    }
+
+    /// The most recent intent on `key`.
+    pub fn latest_intent(&self, key: &SerialKey) -> Result<Option<Intent>> {
+        self.store.latest_for(key)
     }
 
     /// The state home.
@@ -788,6 +857,7 @@ fn settlement_effects(
             ..
         }) => Some(divergence.clone()),
         IntentState::Pending
+        | IntentState::Crossing
         | IntentState::Executing(_)
         | IntentState::OutcomeUnknown(_)
         | IntentState::ObservedApplied(_)

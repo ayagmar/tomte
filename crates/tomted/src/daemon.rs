@@ -33,10 +33,13 @@ use crate::control::{
 };
 use crate::engine::{Config, Engine};
 use crate::error::{Error, Result, io_at};
+use crate::forge::{ForgeConfig, ForgeToken};
+use crate::gitbroker::{BrokerConfig, GitBroker, WriterLog};
 use crate::host::HostTools;
 use crate::manifest::ResourceLimits;
 use crate::reconcile::Deadlines;
 use crate::supervisor::{JournalEntry, LaunchSpec, Supervisor};
+use crate::trusted::CandidatePolicy;
 use crate::workspace;
 
 /// Pause between attempts to append a journal entry SQLite refused.
@@ -53,6 +56,53 @@ pub struct DaemonConfig {
     pub tools: HostTools,
     /// Restart reconciliation deadlines.
     pub deadlines: Deadlines,
+    /// The Git and forge broker; without it every broker call is refused.
+    pub forge: Option<ForgeSettings>,
+}
+
+/// `tomted serve` broker flags: trusted configuration only.
+#[derive(Debug, Clone)]
+pub struct ForgeSettings {
+    /// `--remote`: the URL candidates are pushed to.
+    pub remote: String,
+    /// `--forge-repo`: `owner/name` behind the remote.
+    pub repo: String,
+    /// `--base-branch`: the PR base and trusted target base.
+    pub base_branch: String,
+    /// `--forge-api`: the API base URL.
+    pub api_base: String,
+    /// `--forge-token-file`: a file holding the API token, if any.
+    pub token_file: Option<PathBuf>,
+    /// `--forbid-path` (repeatable, replacing the defaults),
+    /// `--max-changed-files`, `--max-diff-bytes`: the candidate rules.
+    pub policy: CandidatePolicy,
+}
+
+/// Budget for one forge request.
+const FORGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for one push.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn broker_config(home: &Path, git: &Path, forge: ForgeSettings) -> Result<BrokerConfig> {
+    Ok(BrokerConfig {
+        home: home.to_path_buf(),
+        git: git.to_path_buf(),
+        remote: tomte_core::ids::Remote::new(forge.remote)?,
+        base_branch: tomte_core::ids::BranchName::new(forge.base_branch)?,
+        forge: ForgeConfig {
+            api_base: forge.api_base,
+            repo: tomte_core::ids::Repo::new(forge.repo)?,
+            token: forge
+                .token_file
+                .as_deref()
+                .map(ForgeToken::from_file)
+                .transpose()?,
+            timeout: FORGE_TIMEOUT,
+        },
+        policy: forge.policy,
+        push_timeout: PUSH_TIMEOUT,
+        quiescence_wait: Duration::from_secs(10),
+    })
 }
 
 /// Writes one line to stderr; the daemon never writes stdout.
@@ -67,16 +117,57 @@ pub fn serve(config: DaemonConfig) -> Result<()> {
         repo,
         tools,
         deadlines,
+        forge,
     } = config;
     let mut engine = Engine::open(Config::new(home.clone(), repo.clone()))?;
     let restarted = engine.restart_launches()?;
     let (journal, entries) = mpsc::channel();
-    let sup = Arc::new(
-        Supervisor::new(tools, home.clone())
-            .map_err(io_at(&home))?
-            .with_journal(journal),
-    );
+    let git = tools.git.clone();
+    let mut sup = Supervisor::new(tools, home.clone())
+        .map_err(io_at(&home))?
+        .with_journal(journal.clone());
+    let broker = match forge {
+        Some(forge) => {
+            let broker = Arc::new(GitBroker::new(
+                broker_config(&home, &git, forge)?,
+                Arc::new(WriterLog::new(journal)),
+                Arc::clone(sup.fences()),
+            )?);
+            sup = sup.with_dispatcher(broker.clone());
+            Some(broker)
+        }
+        None => None,
+    };
+    let sup = Arc::new(sup);
     thread::spawn(move || writer(engine, &entries));
+    if let Some(broker) = &broker {
+        // Before any Launch can submit: drop pins a crash left behind.
+        match broker.sweep_pins() {
+            Ok(removed) => {
+                for pin in removed {
+                    log(&format!("removed orphaned candidate pin {pin}"));
+                }
+            }
+            Err(err) => log(&format!("broker pin sweep: {err}")),
+        }
+    }
+    if let Some(broker) = broker {
+        thread::spawn(move || match broker.reconcile_unresolved() {
+            Ok(results) => {
+                for result in results {
+                    match result {
+                        Ok(intent) => log(&format!(
+                            "reconciled {}: {}",
+                            intent.op_id(),
+                            intent.why().state
+                        )),
+                        Err(err) => log(&format!("broker reconcile: {err}")),
+                    }
+                }
+            }
+            Err(err) => log(&format!("broker reconcile: {err}")),
+        });
+    }
 
     // The stop socket is bound before anything a Launch could have touched;
     // restart never rebinds broker sockets. Adoption is memory only, so it
@@ -230,6 +321,7 @@ fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
 fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
     for entry in entries {
         match entry {
+            JournalEntry::Engine(job) => job.run(&mut engine),
             JournalEntry::Register {
                 launch,
                 scope_unit,
@@ -265,7 +357,10 @@ fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
 }
 
 /// `tomted serve` arguments: `--home H --repo R [--tool name=path]...
-/// [--scope-probe-deadline-ms N] [--reauthorization-deadline-ms N]`.
+/// [--scope-probe-deadline-ms N] [--reauthorization-deadline-ms N]
+/// [--remote URL --forge-repo OWNER/NAME [--base-branch B] [--forge-api URL]
+/// [--forge-token-file F] [--forbid-path P]... [--max-changed-files N]
+/// [--max-diff-bytes N]]`.
 pub fn parse_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     helper: PathBuf,
@@ -274,6 +369,11 @@ pub fn parse_args(
     let mut repo = None;
     let mut tools = HostTools::system(helper);
     let mut deadlines = Deadlines::default();
+    let (mut remote, mut forge_repo, mut token_file) = (None, None, None);
+    let mut base_branch = "main".to_owned();
+    let mut api_base = "https://api.github.com".to_owned();
+    let mut policy = CandidatePolicy::default();
+    let mut forbidden: Option<Vec<String>> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or("non-UTF-8 flag")?.to_owned();
@@ -289,6 +389,23 @@ pub fn parse_args(
             "--repo" => repo = Some(PathBuf::from(value()?)),
             "--scope-probe-deadline-ms" => deadlines.scope_probe = ms(value()?)?,
             "--reauthorization-deadline-ms" => deadlines.reauthorization = ms(value()?)?,
+            "--remote" => remote = Some(utf8(value()?)?),
+            "--forge-repo" => forge_repo = Some(utf8(value()?)?),
+            "--base-branch" => base_branch = utf8(value()?)?,
+            "--forge-api" => api_base = utf8(value()?)?,
+            "--forge-token-file" => token_file = Some(PathBuf::from(value()?)),
+            "--forbid-path" => forbidden.get_or_insert_default().push(utf8(value()?)?),
+            "--max-changed-files" | "--max-diff-bytes" => {
+                let n = value()?
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(format!("{flag} needs a number"))?;
+                if flag == "--max-changed-files" {
+                    policy.max_changed_files = n;
+                } else {
+                    policy.max_diff_bytes = n;
+                }
+            }
             "--tool" => {
                 let spec = value()?;
                 let spec = spec.to_str().ok_or("non-UTF-8 --tool")?;
@@ -306,10 +423,34 @@ pub fn parse_args(
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if let Some(forbidden) = forbidden {
+        policy.forbidden_paths = forbidden;
+    }
+    let forge = match (remote, forge_repo) {
+        (Some(remote), Some(repo)) => Some(ForgeSettings {
+            remote,
+            repo,
+            base_branch,
+            api_base,
+            token_file,
+            policy,
+        }),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("--remote and --forge-repo go together".into());
+        }
+    };
     Ok(DaemonConfig {
         home: home.ok_or("--home is required")?,
         repo: repo.ok_or("--repo is required")?,
         tools,
         deadlines,
+        forge,
     })
+}
+
+fn utf8(value: std::ffi::OsString) -> std::result::Result<String, String> {
+    value
+        .into_string()
+        .map_err(|_| "non-UTF-8 value".to_owned())
 }
