@@ -645,18 +645,24 @@ impl Engine {
     }
 
     /// Journals a broker PR intent (`Pending`), linking it to the submission
-    /// of `push_op` in the same transaction.
+    /// of `push_op` in the same transaction, compare-and-set on the PR
+    /// intent it supersedes ([`store::submissions::link_pr`]).
     pub fn journal_pr(&mut self, intent: Intent, push_op: &OpId) -> Result<Intent> {
         self.require_admitted(WriteKind::Mutation)?;
-        let pr_op = intent.op_id().clone();
+        let (pr_op, previous) = (intent.op_id().clone(), intent.supersedes().cloned());
         self.store.journal_with(intent, &[], now_ms(), |conn| {
-            store::submissions::link_pr(conn, push_op, &pr_op)
+            store::submissions::link_pr(conn, push_op, previous.as_ref(), &pr_op)
         })
     }
 
     /// The submission behind the push intent `push_op`.
     pub fn submission(&self, push_op: &OpId) -> Result<Option<store::Submission>> {
         self.store.submission(push_op)
+    }
+
+    /// The submission the PR intent `pr_op` is linked to.
+    pub fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<store::Submission>> {
+        self.store.submission_for_pr(pr_op)
     }
 
     /// `launch`'s submissions, newest first.

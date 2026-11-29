@@ -453,6 +453,14 @@ impl TrustedRepo {
         parse_oid(out.trim())
     }
 
+    /// Every ref under `prefix` (which ends in `/`).
+    pub fn refs(&self, prefix: &str) -> Result<Vec<RefName>> {
+        self.run(["for-each-ref", "--format=%(refname)", prefix])?
+            .lines()
+            .map(|line| Ok(RefName::new(line)?))
+            .collect()
+    }
+
     /// Deletes a pin, if present.
     pub fn unpin(&self, pin: &RefName) -> Result<()> {
         self.run(["update-ref", "--no-deref", "-d", pin.as_str()])

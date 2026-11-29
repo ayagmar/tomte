@@ -140,6 +140,17 @@ pub fn serve(config: DaemonConfig) -> Result<()> {
     };
     let sup = Arc::new(sup);
     thread::spawn(move || writer(engine, &entries));
+    if let Some(broker) = &broker {
+        // Before any Launch can submit: drop pins a crash left behind.
+        match broker.sweep_pins() {
+            Ok(removed) => {
+                for pin in removed {
+                    log(&format!("removed orphaned candidate pin {pin}"));
+                }
+            }
+            Err(err) => log(&format!("broker pin sweep: {err}")),
+        }
+    }
     if let Some(broker) = broker {
         thread::spawn(move || match broker.reconcile_unresolved() {
             Ok(results) => {

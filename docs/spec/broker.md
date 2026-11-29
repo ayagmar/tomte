@@ -21,9 +21,9 @@ branch is `tomte/<launch-id>`.
 | 0. Prior submissions | pre-dispatch | A Launch prepares one candidate. An unsettled push answers `unknown`; the same candidate already pushed resumes at step 5; another candidate is `candidate-already-submitted` |
 | 1. Import | pre-dispatch | Copy object files into `broker/staging/<op>.git`, fetch exactly `<commit-oid>` into `broker/trusted.git`, pin it at `refs/tomte/candidates/<op>/head` |
 | 2. Validate | pre-dispatch | Fetch the remote base branch (pinned at `.../base`); the candidate must be a commit, differ from the base, descend from it and meet the candidate rules below |
-| 3. Journal push | pre-dispatch | `git ls-remote` must find the branch absent (else `branch-exists`: never lease over a ref the broker did not create); journal `RemotePush { remote, repo, branch, expected_remote_old: absent, candidate }` as `Pending` and its submission row (candidate, tree, target ref, target base) in one transaction. The base pin is dropped; a failed journal drops the head pin too |
+| 3. Journal push | pre-dispatch | `git ls-remote` must find the branch absent (else `branch-exists`: never lease over a ref the broker did not create); journal `RemotePush { remote, repo, branch, expected_remote_old: absent, candidate }` as `Pending` and its submission row (candidate, tree, target ref, target base, forge API origin) in one transaction. The base pin is dropped; a failed journal drops the head pin too |
 | 4. Cross, push | ordering point | Journal `Crossing`, then cross. Refused: `ObservedNotApplied(FencedBeforeDispatch)`. Admitted: start `git push --force-with-lease=<branch>: <remote> <oid>:refs/heads/<branch>` at once, then journal `Executing`. The head pin is dropped once the push settles |
-| 5. Journal PR | after the push applied | `PrCreate { repo, head_branch, base_branch, candidate }`, body marker below, linked to the submission in one transaction; it supersedes a PR intent settled as not applied |
+| 5. Journal PR | after the push applied | Refused `submission-target-changed` unless the submission's target ref and forge origin are the configured ones. `PrCreate { repo, head_branch, base_branch, candidate }`, body marker below, linked to the submission in one transaction by compare-and-set on the previous link (none, or the not-applied PR intent it supersedes); a call that loses the race answers from the winner's PR intent |
 | 6. Cross, create PR | ordering point | As step 4, its own crossing: a fence after the push refuses the PR |
 
 `Crossing` is the last durable write before an effect and is made before
@@ -127,8 +127,9 @@ Reconciliation takes one observation and commits it
   Creation is never requested again.
 
 Recovery is bound to what the intent journaled: a push intent whose remote
-or repository, or a PR intent whose repository, differs from the configured
-one is refused before any request, so no credential goes to a target the
+or repository, or a PR intent whose repository or recorded forge API origin
+(`scheme://host[:port]`), differs from the configured one is refused before
+any request, so no credential goes to a target the
 owner has since replaced. Inconclusive probes spend the intent's probe
 budget; the third parks it for the owner. The broker reconciles once right after the ambiguous end and once
 at `tomted serve` startup (after engine recovery moved `Executing` intents to
@@ -167,4 +168,7 @@ retargeted to another base) and the Attempt reacts (`Succeeded` /
 - A push that fails to start is recorded `AmbiguousError` and stays
   `OutcomeUnknown` (an unchanged remote never settles), for the owner.
 - Candidate objects stay in the trusted repository after their pins are
-  dropped; automatic GC is off.
+  dropped; automatic GC is off. At startup, before any Launch can submit,
+  `tomted serve` sweeps `refs/tomte/candidates/`: it keeps only the head pin
+  of a journaled push that is still unsettled, so a crash between import
+  and journaling leaves no pin behind.

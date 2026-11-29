@@ -60,6 +60,7 @@ pub struct MockPr {
 struct State {
     prs: Vec<MockPr>,
     posts: u32,
+    requests: u32,
     mode: CreateMode,
 }
 
@@ -83,6 +84,7 @@ impl MockGitHub {
             state: Arc::new(Mutex::new(State {
                 prs: Vec::new(),
                 posts: 0,
+                requests: 0,
                 mode: CreateMode::Normal,
             })),
         };
@@ -103,6 +105,11 @@ impl MockGitHub {
 
     pub fn set_mode(&self, mode: CreateMode) {
         self.state.lock().unwrap().mode = mode;
+    }
+
+    /// Requests of any kind received.
+    pub fn requests(&self) -> u32 {
+        self.state.lock().unwrap().requests
     }
 
     /// PR creation requests received.
@@ -152,6 +159,7 @@ impl MockGitHub {
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        self.state.lock().unwrap().requests += 1;
         let mut words = request_line.split_whitespace();
         let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -461,6 +469,10 @@ impl IntentLog for HeldLog {
 
     fn submission(&self, push_op: &OpId) -> tomted::Result<Option<Submission>> {
         self.engine.submission(push_op)
+    }
+
+    fn submission_for_pr(&self, pr_op: &OpId) -> tomted::Result<Option<Submission>> {
+        self.engine.submission_for_pr(pr_op)
     }
 
     fn submissions(&self, launch: &LaunchId) -> tomted::Result<Vec<Submission>> {

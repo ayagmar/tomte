@@ -166,6 +166,11 @@ impl GitHub {
         &self.config.repo
     }
 
+    /// The API origin requests go to.
+    pub fn origin(&self) -> Result<String> {
+        origin(&self.config.api_base)
+    }
+
     fn url(&self, tail: &str) -> String {
         format!(
             "{}/repos/{}/pulls{tail}",
@@ -237,6 +242,23 @@ impl GitHub {
             .call();
         parse_pull(&answer(response, 200)?)
     }
+}
+
+/// The origin of a URL: lowercase `scheme://host[:port]`, without user
+/// info, path, query or fragment. Requests and credentials go only there.
+pub fn origin(url: &str) -> Result<String> {
+    let bad = || Error::Invalid(format!("{url} is not an http(s) URL"));
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(bad());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if host.is_empty() {
+        return Err(bad());
+    }
+    Ok(format!("{scheme}://{}", host.to_ascii_lowercase()))
 }
 
 fn answer(

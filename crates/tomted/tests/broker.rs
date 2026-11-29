@@ -622,6 +622,117 @@ fn recovery_is_bound_to_the_journaled_remote() {
     );
 }
 
+/// PR recovery talks only to the forge origin the submission recorded:
+/// after the owner points the daemon at another forge API, an unknown PR is
+/// refused before any request (the new forge sees none, nothing is
+/// recorded), and a pushed submission's PR step is refused before any POST.
+/// Catches a lookup or creation sent with today's token to another forge.
+#[test]
+fn pr_recovery_is_bound_to_the_recorded_forge() {
+    let fx = Fixture::new("origin", SLOW, QUICK);
+    fx.github.set_mode(CreateMode::StallWithoutCreate);
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("unknown "), "{reply}");
+    let pr = reply_op(&reply, "pr");
+    let probes = fx.log.get(&pr).last_probe();
+
+    let other = MockGitHub::start(&fx.remote);
+    let config = broker_config(&fx.home, &fx.remote, &other, SLOW, SLOW);
+    let moved = Arc::new(GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).unwrap());
+    assert!(moved.reconcile(&pr).is_err());
+    assert_eq!(fx.log.get(&pr).last_probe(), probes, "no probe recorded");
+    assert_eq!(other.requests(), 0);
+
+    // The same submission through the reconfigured broker: no PR request.
+    let socket = fx.home.join("moved.sock");
+    let _bound = Broker::bind(
+        socket.clone(),
+        fx.launch.clone(),
+        Arc::clone(&fx.fences),
+        moved,
+    )
+    .unwrap();
+    let reply = broker::call(
+        &socket,
+        &fx.token,
+        "op-call",
+        &format!("submit:{candidate}"),
+    )
+    .unwrap();
+    assert_eq!(reply, "error submission-target-changed");
+    assert_eq!(other.requests(), 0);
+    assert_eq!(
+        forge::origin("HTTPS://User@API.Example.com:8443/v3?x").unwrap(),
+        "https://api.example.com:8443"
+    );
+}
+
+/// The PR link is compare-and-set: a PR intent journaled against a stale
+/// view of the submission (no PR yet, or a superseded one) is refused and
+/// the applied link stays. Catches two concurrent resumes overwriting an
+/// applied PR with a second creation.
+#[test]
+fn pr_link_never_overwrites_an_applied_pr() {
+    let fx = Fixture::new("cas", SLOW, SLOW);
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("ok "), "{reply}");
+    let (push, pr) = (reply_op(&reply, "push"), reply_op(&reply, "pr"));
+    let target = fx.log.get(&pr).target().clone();
+    for (n, previous) in [None, Some(tomte_core::ids::OpId::new("op-stale").unwrap())]
+        .into_iter()
+        .enumerate()
+    {
+        let late = tomte_core::intent::Intent::new(
+            tomte_core::ids::OpId::new(format!("op-late-{n}")).unwrap(),
+            target.clone(),
+            previous,
+        );
+        assert!(fx.log.engine.journal_pr(late, &push).is_err());
+        assert_eq!(only_submission(&fx).pr_op, Some(pr.clone()));
+    }
+    assert_eq!(fx.submit(&candidate), reply);
+    assert_eq!(fx.github.posts(), 1);
+}
+
+/// A crash between import and journaling leaves candidate pins no
+/// submission owns. The startup sweep removes them and every base pin, and
+/// keeps only the head pin of a push that is still unsettled. Catches pins
+/// leaking without bound across crashes.
+#[test]
+fn startup_sweep_removes_orphaned_pins() {
+    let fx = Fixture::new("sweep", QUICK, SLOW);
+    remote_hook(&fx.remote, "pre-receive", "sleep 30");
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("unknown push="), "{reply}");
+    let push = reply_op(&reply, "push");
+    let live = format!("refs/tomte/candidates/{push}/head");
+    assert_eq!(pins(&fx), vec![live.clone()]);
+
+    let trusted = fx.home.join("broker/trusted.git");
+    for orphan in [
+        "refs/tomte/candidates/op-crashed/head",
+        "refs/tomte/candidates/op-crashed/base",
+        &format!("refs/tomte/candidates/{push}/base"),
+    ] {
+        git(
+            &fx.home,
+            &[
+                "--git-dir",
+                trusted.to_str().unwrap(),
+                "update-ref",
+                orphan,
+                candidate.as_str(),
+            ],
+        );
+    }
+    let removed = fx.broker.sweep_pins().unwrap();
+    assert_eq!(removed.len(), 3, "{removed:?}");
+    assert_eq!(pins(&fx), vec![live]);
+}
+
 /// The one submission journaled in the fixture.
 fn only_submission(fx: &Fixture) -> tomted::store::Submission {
     let mut all = fx.log.engine.submissions(&fx.launch).unwrap();

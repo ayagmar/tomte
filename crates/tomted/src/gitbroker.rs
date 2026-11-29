@@ -78,6 +78,8 @@ pub trait IntentLog: Send + Sync + fmt::Debug {
     fn latest(&self, key: &SerialKey) -> Result<Option<Intent>>;
     /// The submission behind the push intent `push_op`.
     fn submission(&self, push_op: &OpId) -> Result<Option<Submission>>;
+    /// The submission the PR intent `pr_op` is linked to.
+    fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<Submission>>;
     /// `launch`'s submissions, newest first.
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>>;
 }
@@ -113,6 +115,10 @@ impl IntentLog for Mutex<Engine> {
 
     fn submission(&self, push_op: &OpId) -> Result<Option<Submission>> {
         engine(self).submission(push_op)
+    }
+
+    fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<Submission>> {
+        engine(self).submission_for_pr(pr_op)
     }
 
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
@@ -179,6 +185,11 @@ impl IntentLog for WriterLog {
     fn submission(&self, push_op: &OpId) -> Result<Option<Submission>> {
         let op = push_op.clone();
         self.ask(move |e| e.submission(&op))
+    }
+
+    fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<Submission>> {
+        let op = pr_op.clone();
+        self.ask(move |e| e.submission_for_pr(&op))
     }
 
     fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
@@ -460,6 +471,7 @@ impl GitBroker {
             tree: valid.tree,
             target_ref: target_ref(&self.base_branch).at(Step::Validate)?,
             target_base: valid.base,
+            forge_origin: self.forge.origin().at(Step::Validate)?,
             pr_op: None,
         }))
     }
@@ -473,6 +485,12 @@ impl GitBroker {
         submission: &Submission,
     ) -> std::result::Result<Reply, Failed> {
         let push = &submission.push_op;
+        // The PR goes where the submission was validated for, or nowhere.
+        let origin = self.forge.origin().at(Step::Pr)?;
+        let target = target_ref(&self.base_branch).at(Step::Pr)?;
+        if submission.forge_origin != origin || submission.target_ref != target {
+            return Ok(Reply::Error("submission-target-changed".into()));
+        }
         let mut supersedes = None;
         if let Some(pr_op) = &submission.pr_op {
             let pr = self
@@ -496,12 +514,37 @@ impl GitBroker {
             },
             supersedes,
         );
-        let pr = self.log.journal_pr(intent, push).at(Step::Journal)?;
+        let pr = match self.log.journal_pr(intent, push) {
+            Ok(pr) => pr,
+            Err(err) => return self.linked_elsewhere(submission, err),
+        };
         let pr = match self.dispatch_pr(gate, &pr).at(Step::Pr)? {
             Effect::Refused(refusal) => return Ok(Reply::Refused(refusal)),
             Effect::Ran(pr) => *pr,
         };
         Ok(pr_reply(push, &pr))
+    }
+
+    /// A PR intent that failed to journal, most likely because a concurrent
+    /// call linked its own first (the link is compare-and-set): answers from
+    /// that one, never journaling over it.
+    fn linked_elsewhere(
+        &self,
+        submission: &Submission,
+        err: Error,
+    ) -> std::result::Result<Reply, Failed> {
+        let now = self
+            .log
+            .submission(&submission.push_op)
+            .at(Step::Journal)?
+            .and_then(|s| s.pr_op);
+        match now.filter(|op| Some(op) != submission.pr_op.as_ref()) {
+            Some(op) => {
+                let pr = self.load(&op).at(Step::Journal)?;
+                Ok(pr_reply(&submission.push_op, &pr))
+            }
+            None => Err(Failed(Step::Journal, err)),
+        }
     }
 
     /// The ordering point for `op`. `Crossing` is journaled first, so the
@@ -769,9 +812,12 @@ impl GitBroker {
                 base_branch,
                 ..
             } => {
-                if repo != &self.repo {
+                let origin = self.forge.origin()?;
+                let recorded = self.log.submission_for_pr(op)?.map(|s| s.forge_origin);
+                if repo != &self.repo || recorded.as_deref() != Some(origin.as_str()) {
                     return Err(Error::Invalid(format!(
-                        "{op} was journaled for {repo}, not the configured {}",
+                        "{op} was journaled for {repo} on {}, not the configured {} on {origin}",
+                        recorded.as_deref().unwrap_or("an unrecorded forge"),
                         self.repo
                     )));
                 }
@@ -815,6 +861,40 @@ impl GitBroker {
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(Quiescence::Confirmed)
+    }
+
+    /// Removes every candidate pin in the trusted repository that no
+    /// unsettled push needs: base pins (dropped right after validation),
+    /// and head pins of submissions that were never journaled (a crash
+    /// between import and journaling) or whose push is settled. Run at
+    /// startup, before any submission can be in progress. Returns the pins
+    /// removed.
+    pub fn sweep_pins(&self) -> Result<Vec<RefName>> {
+        let mut removed = Vec::new();
+        for pin in self.trusted.refs(CANDIDATE_PINS)? {
+            let tail = pin
+                .as_str()
+                .strip_prefix(CANDIDATE_PINS)
+                .and_then(|t| t.split_once('/'));
+            let needed = match tail {
+                Some((op, "head")) => match OpId::new(op) {
+                    Ok(op) => {
+                        self.log.submission(&op)?.is_some()
+                            && self
+                                .log
+                                .intent(&op)?
+                                .is_some_and(|i| !i.state().is_terminal())
+                    }
+                    Err(_) => false,
+                },
+                Some(_) | None => false,
+            };
+            if !needed {
+                self.trusted.unpin(&pin)?;
+                removed.push(pin);
+            }
+        }
+        Ok(removed)
     }
 
     /// Reconciles every unresolved push and PR intent once, as at startup.
@@ -937,10 +1017,13 @@ fn probing(intent: &Intent) -> bool {
 /// target base.
 fn pins(push: &OpId) -> Result<(RefName, RefName)> {
     Ok((
-        RefName::new(format!("refs/tomte/candidates/{push}/head"))?,
-        RefName::new(format!("refs/tomte/candidates/{push}/base"))?,
+        RefName::new(format!("{CANDIDATE_PINS}{push}/head"))?,
+        RefName::new(format!("{CANDIDATE_PINS}{push}/base"))?,
     ))
 }
+
+/// Where submissions pin objects in the trusted repository.
+const CANDIDATE_PINS: &str = "refs/tomte/candidates/";
 
 /// The ref a PR into `base` lands on.
 fn target_ref(base: &BranchName) -> Result<RefName> {

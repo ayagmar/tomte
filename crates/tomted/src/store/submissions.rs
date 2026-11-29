@@ -24,13 +24,17 @@ pub struct Submission {
     pub target_ref: RefName,
     /// The trusted target base it was validated against.
     pub target_base: Oid,
+    /// The forge API origin (`scheme://host[:port]`) its PR is created on
+    /// and recovered from.
+    pub forge_origin: String,
     /// The PR intent, once journaled.
     pub pr_op: Option<OpId>,
 }
 
-const COLUMNS: &str = "push_op, launch_id, candidate, tree_oid, target_ref, target_base, pr_op";
+const COLUMNS: &str =
+    "push_op, launch_id, candidate, tree_oid, target_ref, target_base, forge_origin, pr_op";
 
-fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 7]> {
+fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 8]> {
     Ok([
         row.get(0)?,
         row.get(1)?,
@@ -39,10 +43,11 @@ fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 7]> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
+        row.get(7)?,
     ])
 }
 
-fn decode(fields: [Option<String>; 7]) -> Result<Submission> {
+fn decode(fields: [Option<String>; 8]) -> Result<Submission> {
     let bad = |what: &str| Error::Invalid(format!("submission row: invalid {what}"));
     let [
         push_op,
@@ -51,6 +56,7 @@ fn decode(fields: [Option<String>; 7]) -> Result<Submission> {
         tree,
         target_ref,
         target_base,
+        forge_origin,
         pr_op,
     ] = fields;
     let need = |v: Option<String>, what: &str| v.ok_or_else(|| bad(what));
@@ -64,6 +70,7 @@ fn decode(fields: [Option<String>; 7]) -> Result<Submission> {
         tree: oid(tree, "tree_oid")?,
         target_ref: RefName::new(need(target_ref, "target_ref")?)?,
         target_base: oid(target_base, "target_base")?,
+        forge_origin: need(forge_origin, "forge_origin")?,
         pr_op: pr_op.map(OpId::new).transpose()?,
     })
 }
@@ -72,10 +79,11 @@ fn decode(fields: [Option<String>; 7]) -> Result<Submission> {
 pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()> {
     guard_text("launch id", submission.launch.as_str())?;
     guard_text("target ref", submission.target_ref.as_str())?;
+    guard_text("forge origin", &submission.forge_origin)?;
     conn.execute(
         "INSERT INTO submissions (push_op, launch_id, candidate, tree_oid, target_ref,
-                                  target_base, pr_op, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                                  target_base, forge_origin, pr_op, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
         params![
             submission.push_op.as_str(),
             submission.launch.as_str(),
@@ -83,6 +91,7 @@ pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()
             submission.tree.as_str(),
             submission.target_ref.as_str(),
             submission.target_base.as_str(),
+            submission.forge_origin,
             int(now)
         ],
     )?;
@@ -90,18 +99,25 @@ pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()
 }
 
 /// Links the PR intent `pr_op` to its submission (inside the transaction
-/// journaling the PR intent). A PR intent that replaces one settled as not
-/// applied supersedes it, so the earlier one stays reachable.
-pub fn link_pr(conn: &Connection, push_op: &OpId, pr_op: &OpId) -> Result<()> {
+/// journaling the PR intent), compare-and-set: only while the submission is
+/// still linked to `previous` (`None`: no PR intent yet; otherwise the
+/// not-applied PR intent `pr_op` supersedes). A concurrent link that got
+/// there first fails this one, so an applied link is never overwritten.
+pub fn link_pr(
+    conn: &Connection,
+    push_op: &OpId,
+    previous: Option<&OpId>,
+    pr_op: &OpId,
+) -> Result<()> {
     let changed = conn.execute(
-        "UPDATE submissions SET pr_op = ?2 WHERE push_op = ?1",
-        params![push_op.as_str(), pr_op.as_str()],
+        "UPDATE submissions SET pr_op = ?3 WHERE push_op = ?1 AND pr_op IS ?2",
+        params![push_op.as_str(), previous.map(OpId::as_str), pr_op.as_str()],
     )?;
     if changed == 1 {
         Ok(())
     } else {
         Err(Error::Invalid(format!(
-            "no submission for push intent {push_op}"
+            "submission {push_op} is not linked to {previous:?} any more"
         )))
     }
 }
@@ -109,10 +125,19 @@ pub fn link_pr(conn: &Connection, push_op: &OpId, pr_op: &OpId) -> Result<()> {
 impl Store {
     /// The submission behind the push intent `push_op`.
     pub fn submission(&self, push_op: &OpId) -> Result<Option<Submission>> {
+        self.submission_where("push_op", push_op)
+    }
+
+    /// The submission the PR intent `pr_op` is linked to.
+    pub fn submission_for_pr(&self, pr_op: &OpId) -> Result<Option<Submission>> {
+        self.submission_where("pr_op", pr_op)
+    }
+
+    fn submission_where(&self, column: &str, op: &OpId) -> Result<Option<Submission>> {
         self.conn
             .query_row(
-                &format!("SELECT {COLUMNS} FROM submissions WHERE push_op = ?1"),
-                [push_op.as_str()],
+                &format!("SELECT {COLUMNS} FROM submissions WHERE {column} = ?1"),
+                [op.as_str()],
                 read,
             )
             .optional()?

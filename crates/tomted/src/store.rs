@@ -185,7 +185,8 @@ CREATE TABLE replay_capsules (
 -- S1-09: one row per broker submission, written in the transaction that
 -- journals its push intent. It keeps the evidence the Change's evaluated
 -- candidate needs (tree, target ref and base), so nothing depends on
--- trusted-repository refs, and it links the push to its PR intent.
+-- trusted-repository refs, the forge API origin its PR is created on and
+-- recovered from, and it links the push to its PR intent.
 CREATE TABLE submissions (
     push_op     TEXT PRIMARY KEY REFERENCES intents(op_id),
     launch_id   TEXT NOT NULL,
@@ -193,6 +194,7 @@ CREATE TABLE submissions (
     tree_oid    TEXT NOT NULL,
     target_ref  TEXT NOT NULL,
     target_base TEXT NOT NULL,
+    forge_origin TEXT NOT NULL,
     pr_op       TEXT UNIQUE REFERENCES intents(op_id),
     created_at  INTEGER NOT NULL
 ) STRICT;
