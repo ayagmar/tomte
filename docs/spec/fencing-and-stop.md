@@ -54,7 +54,11 @@ answered `ok <detail>`, `refused <reason>`, `error <detail>` or `unknown
    `Gate`: `cross` checks the token and the rule again and lists the effect
    under its own op id. Refused there, nothing is dispatched (fence wins);
    admitted, the effect runs (dispatch wins; a fence now reports it
-   unknown). Only the `Crossed` ticket lets an effect run. An authoritative
+   unknown). Only the `Crossed` ticket lets an effect run. The last
+   durable write before an effect (the intent's `Crossing`) is made
+   *before* `cross`, and the effect starts right after it: nothing that
+   can wait on SQLite sits between the gate and the effect, so a stop
+   that lands during any journal wait refuses the effect. An authoritative
    outcome settles the ticket; a timeout or lost answer drops it, leaving
    the effect `OutcomeUnknown` until `settle`.
 

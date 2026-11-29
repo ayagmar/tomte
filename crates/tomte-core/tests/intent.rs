@@ -398,10 +398,7 @@ fn inconclusive_probe_during_dispatch_keeps_waiting_for_the_response() {
     assert_eq!(probed.state(), &IntentState::Executing(Reconcile::Idle));
     let settled = step(
         &probed,
-        IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(CANDIDATE),
-        }),
+        IntentEvent::AuthoritativeSuccess(pr_created(PR, oid(CANDIDATE))),
     );
     assert_eq!(
         settled.state(),
@@ -409,15 +406,75 @@ fn inconclusive_probe_during_dispatch_keeps_waiting_for_the_response() {
     );
 }
 
+// Review finding: the gate must be the last step before the effect, so the
+// durable write comes first. `Crossing` refused settles as never dispatched;
+// admitted, it executes; a restart before either cannot know, so the
+// outcome is unknown, never "not applied".
+#[test]
+fn crossing_settles_by_the_gate_and_restart_makes_it_unknown() {
+    let crossing = step(
+        &intent("op-1", push_target()),
+        IntentEvent::CrossingJournaled,
+    );
+    assert_eq!(crossing.state(), &IntentState::Crossing);
+    assert_eq!(
+        step(
+            &crossing,
+            IntentEvent::Dispatch(Admission::Refused(FenceRefusal::Fenced))
+        )
+        .state(),
+        &IntentState::ObservedNotApplied(NotAppliedBasis::FencedBeforeDispatch(
+            FenceRefusal::Fenced
+        ))
+    );
+    assert_eq!(
+        step(&crossing, IntentEvent::Dispatch(Admission::Admitted)).state(),
+        &IntentState::Executing(Reconcile::Idle)
+    );
+    let restarted = step(&crossing, IntentEvent::DaemonRestarted);
+    assert!(
+        matches!(
+            restarted.state(),
+            IntentState::OutcomeUnknown(tomte_core::intent::Unknown {
+                cause: tomte_core::intent::UnknownCause::DaemonRestarted,
+                ..
+            })
+        ),
+        "{:?}",
+        restarted.state()
+    );
+    assert_eq!(
+        crossing.apply(&IntentEvent::AuthoritativeSuccess(
+            SuccessEvidence::PushExitedOk
+        )),
+        Err(IntentRefusal::NotValidInState)
+    );
+}
+
+// Review finding: a created PR is credited only with this intent's repo,
+// head branch and base branch, as discovery is.
+#[test]
+fn pr_response_for_another_base_does_not_settle() {
+    let other_base = SuccessEvidence::PrCreated {
+        pr: PR,
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("release").unwrap(),
+        head: oid(CANDIDATE),
+    };
+    assert_eq!(
+        executing(pr_target()).apply(&IntentEvent::AuthoritativeSuccess(other_base)),
+        Err(IntentRefusal::EvidenceMismatch)
+    );
+}
+
 #[test]
 fn pr_response_with_other_head_does_not_settle() {
     assert_eq!(
-        executing(pr_target()).apply(&IntentEvent::AuthoritativeSuccess(
-            SuccessEvidence::PrCreated {
-                pr: PR,
-                head: oid(OID_EXT),
-            }
-        )),
+        executing(pr_target()).apply(&IntentEvent::AuthoritativeSuccess(pr_created(
+            PR,
+            oid(OID_EXT)
+        ))),
         Err(IntentRefusal::EvidenceMismatch)
     );
 }
@@ -718,10 +775,7 @@ fn any_event() -> impl Strategy<Value = IntentEvent> {
     let success = prop_oneof![
         Just(SuccessEvidence::LocalCasExitedOk),
         Just(SuccessEvidence::PushExitedOk),
-        prop_oneof![Just(CANDIDATE), Just(OID_EXT)].prop_map(|h| SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(h)
-        }),
+        prop_oneof![Just(CANDIDATE), Just(OID_EXT)].prop_map(|h| pr_created(PR, oid(h))),
     ];
     let rejection = prop_oneof![
         Just(RejectionEvidence::RemotePushRejected),
@@ -751,6 +805,7 @@ fn any_event() -> impl Strategy<Value = IntentEvent> {
     let evidence = prop_oneof![Just(OwnerEvidence::None), Just(OwnerEvidence::Pr(PR))];
     prop_oneof![
         admission.prop_map(IntentEvent::Dispatch),
+        Just(IntentEvent::CrossingJournaled),
         success.prop_map(IntentEvent::AuthoritativeSuccess),
         rejection.prop_map(IntentEvent::AuthoritativeRejection),
         Just(IntentEvent::TimedOut),

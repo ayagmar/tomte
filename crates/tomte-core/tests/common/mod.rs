@@ -5,7 +5,9 @@
 use proptest::test_runner::Config;
 use tomte_core::change::CandidateEvaluated;
 use tomte_core::ids::{BranchName, Oid, OpId, PrNumber, ProbeSeq, RefName, RefValue, Remote, Repo};
-use tomte_core::intent::{Intent, IntentEvent, IntentRefusal, IntentTarget, Observation};
+use tomte_core::intent::{
+    Intent, IntentEvent, IntentRefusal, IntentTarget, Observation, SuccessEvidence,
+};
 
 /// Deterministic: proptest runs without its `std` feature, so the seed is fixed
 /// and nothing is persisted or read from the environment.
@@ -61,6 +63,17 @@ pub fn pr_target() -> IntentTarget {
     }
 }
 
+/// The forge's answer creating `pr` from the fixture's branch with `head`.
+pub fn pr_created(pr: PrNumber, head: Oid) -> SuccessEvidence {
+    SuccessEvidence::PrCreated {
+        pr,
+        repo: Repo::new("owner/fixture").unwrap(),
+        head_branch: BranchName::new("tomte/tm-01").unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
+        head,
+    }
+}
+
 pub fn intent(op: &str, target: IntentTarget) -> Intent {
     Intent::new(OpId::new(op).unwrap(), target, None)
 }
@@ -73,6 +86,7 @@ pub fn candidate() -> CandidateEvaluated {
         pr_number: PR,
         pr_head_oid: oid(CANDIDATE),
         tree_oid: oid(0xd0),
+        target_ref: tomte_core::ids::RefName::new("refs/heads/main").unwrap(),
         target_base_oid: oid(0xa0),
         metadata_hash: "m1".to_owned(),
     }

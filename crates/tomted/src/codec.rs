@@ -60,7 +60,13 @@ enum FenceRefusalDto {
 enum SuccessDto {
     LocalCasExitedOk,
     PushExitedOk,
-    PrCreated { pr: u64, head: String },
+    PrCreated {
+        pr: u64,
+        repo: String,
+        head_branch: String,
+        base_branch: String,
+        head: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,6 +117,7 @@ enum EventDto {
     Dispatch {
         refused: Option<FenceRefusalDto>,
     },
+    CrossingJournaled,
     AuthoritativeSuccess {
         evidence: SuccessDto,
     },
@@ -216,6 +223,7 @@ pub fn decode_target(json: &str) -> Result<IntentTarget, DecodeError> {
 /// Encodes an event.
 pub fn encode_event(event: &IntentEvent) -> String {
     let dto = match event {
+        IntentEvent::CrossingJournaled => EventDto::CrossingJournaled,
         IntentEvent::Dispatch(admission) => EventDto::Dispatch {
             refused: match admission {
                 Admission::Admitted => None,
@@ -230,8 +238,17 @@ pub fn encode_event(event: &IntentEvent) -> String {
             evidence: match evidence {
                 SuccessEvidence::LocalCasExitedOk => SuccessDto::LocalCasExitedOk,
                 SuccessEvidence::PushExitedOk => SuccessDto::PushExitedOk,
-                SuccessEvidence::PrCreated { pr, head } => SuccessDto::PrCreated {
+                SuccessEvidence::PrCreated {
+                    pr,
+                    repo,
+                    head_branch,
+                    base_branch,
+                    head,
+                } => SuccessDto::PrCreated {
                     pr: pr.0,
+                    repo: repo.to_string(),
+                    head_branch: head_branch.to_string(),
+                    base_branch: base_branch.to_string(),
                     head: head.to_string(),
                 },
             },
@@ -277,6 +294,7 @@ pub fn encode_event(event: &IntentEvent) -> String {
 pub fn decode_event(json: &str) -> Result<IntentEvent, DecodeError> {
     let dto: EventDto = serde_json::from_str(json).map_err(|e| e.to_string())?;
     Ok(match dto {
+        EventDto::CrossingJournaled => IntentEvent::CrossingJournaled,
         EventDto::Dispatch { refused } => IntentEvent::Dispatch(match refused {
             None => Admission::Admitted,
             Some(refusal) => Admission::Refused(match refusal {
@@ -289,8 +307,17 @@ pub fn decode_event(json: &str) -> Result<IntentEvent, DecodeError> {
             IntentEvent::AuthoritativeSuccess(match evidence {
                 SuccessDto::LocalCasExitedOk => SuccessEvidence::LocalCasExitedOk,
                 SuccessDto::PushExitedOk => SuccessEvidence::PushExitedOk,
-                SuccessDto::PrCreated { pr, head } => SuccessEvidence::PrCreated {
+                SuccessDto::PrCreated {
+                    pr,
+                    repo,
+                    head_branch,
+                    base_branch,
+                    head,
+                } => SuccessEvidence::PrCreated {
                     pr: PrNumber(pr),
+                    repo: id(Repo::new(repo))?,
+                    head_branch: id(BranchName::new(head_branch))?,
+                    base_branch: id(BranchName::new(base_branch))?,
                     head: oid_in(&head)?,
                 },
             })
@@ -437,10 +464,14 @@ mod tests {
         let oid = Oid::parse(&"a".repeat(40)).unwrap();
         let events = vec![
             IntentEvent::Dispatch(Admission::Admitted),
+            IntentEvent::CrossingJournaled,
             IntentEvent::Dispatch(Admission::Refused(FenceRefusal::StaleGeneration)),
             IntentEvent::AuthoritativeSuccess(SuccessEvidence::LocalCasExitedOk),
             IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
                 pr: PrNumber(7),
+                repo: Repo::new("acme/widgets").unwrap(),
+                head_branch: BranchName::new("tomte/l").unwrap(),
+                base_branch: BranchName::new("main").unwrap(),
                 head: oid.clone(),
             }),
             IntentEvent::AuthoritativeRejection(RejectionEvidence::ForgeStatus(422)),

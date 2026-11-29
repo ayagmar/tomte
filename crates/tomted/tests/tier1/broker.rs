@@ -46,19 +46,15 @@ struct Setup {
     id: LaunchId,
 }
 
-fn setup(tag: &str, hold_journal: bool, push_timeout: Duration) -> Setup {
+/// `hold_at`: which crossing journal write the journal holds (1 = push).
+fn setup(tag: &str, hold_at: Option<usize>, push_timeout: Duration) -> Setup {
     require_tier1();
     let tmp = TempDir::new(tag);
     let repo = fixture_repo(tmp.path());
     let remote = bare_remote(tmp.path(), &repo);
     let home = tmp.path().join("state");
     let engine = Engine::open(Config::new(home.clone(), repo)).unwrap();
-    let hold = if hold_journal {
-        Hold::armed()
-    } else {
-        Hold::default()
-    };
-    let log = Arc::new(HeldLog::new(engine, hold));
+    let log = Arc::new(HeldLog::new(engine, hold_at));
     let github = MockGitHub::start(&remote);
     let sup = Supervisor::new(tools(), home.clone()).unwrap();
     let broker = GitBroker::new(
@@ -191,7 +187,7 @@ fn arm_workspace(work: &Path, evil: &Path) {
 /// the request, and an unjournaled forge write.
 #[test]
 fn scenario_6_broker_ignores_candidate_config_and_pushes_exact_oid() {
-    let s = setup("s6", false, WAIT);
+    let s = setup("s6", None, WAIT);
     let marker = s.tmp.path().join("candidate-code-ran");
     let evil = s.tmp.path().join("evil.sh");
     fs::write(
@@ -261,14 +257,14 @@ fn scenario_6_broker_ignores_candidate_config_and_pushes_exact_oid() {
 }
 
 /// Scenario 10a with the real broker, fence wins: the submission is held in
-/// its pre-dispatch journal write (a wedged SQLite writer) when the stop
-/// lands. The stop fences and reaps with no unknown outcome; released, the
+/// the push's last journal write before its ordering point (a wedged SQLite
+/// writer) when the stop lands. The stop fences and reaps with no unknown outcome; released, the
 /// push is refused at the ordering point and journaled
 /// `ObservedNotApplied(FencedBeforeDispatch)`: the remote is untouched and
 /// no PR is requested. Catches a gate checked only before the wait.
 #[test]
 fn scenario_10a_full_broker_fence_wins() {
-    let s = setup("s10fa", true, WAIT);
+    let s = setup("s10fa", Some(1), WAIT);
     let (launch, _) = s.start(builder_commits);
     s.log.hold.wait_entered(WAIT);
 
@@ -307,7 +303,7 @@ fn scenario_10a_full_broker_fence_wins() {
 /// in-flight push, and a second effect dispatched after the fence.
 #[test]
 fn scenario_10b_full_broker_dispatch_wins() {
-    let s = setup("s10fb", false, WAIT);
+    let s = setup("s10fb", None, WAIT);
     let entered = s.tmp.path().join("push-entered");
     let go = s.tmp.path().join("push-go");
     remote_hook(

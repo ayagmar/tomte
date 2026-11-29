@@ -60,6 +60,80 @@ const TRUSTED_CONFIG: &[&str] = &[
     "submodule.recurse=false",
 ];
 
+/// The change rules a candidate must meet against its target base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePolicy {
+    /// Paths the candidate may not add, change or delete. An entry ending in
+    /// `/` is a directory prefix; any other entry is a file or a directory.
+    pub forbidden_paths: Vec<String>,
+    /// Most files the change may touch.
+    pub max_changed_files: u64,
+    /// Most bytes of new file content the change may carry.
+    pub max_diff_bytes: u64,
+}
+
+impl Default for CandidatePolicy {
+    /// CI workflows and repository settings (`.github/`) and submodule
+    /// configuration (`.gitmodules`) are protected; at most 1000 files and
+    /// 8 MiB of new content.
+    fn default() -> Self {
+        Self {
+            forbidden_paths: vec![".github/".into(), ".gitmodules".into()],
+            max_changed_files: 1000,
+            max_diff_bytes: 8 << 20,
+        }
+    }
+}
+
+impl CandidatePolicy {
+    fn forbids(&self, path: &str) -> bool {
+        self.forbidden_paths.iter().any(|rule| {
+            if rule.ends_with('/') {
+                path.starts_with(rule.as_str())
+            } else {
+                path == rule
+                    || path
+                        .strip_prefix(rule.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+    }
+}
+
+/// Why a candidate was refused before anything was journaled or pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// The object is not a commit.
+    NotACommit,
+    /// The candidate is the target base itself: nothing to land.
+    IsBase,
+    /// The candidate does not descend from the target base.
+    NotDescendant,
+    /// The change touches a forbidden path.
+    ForbiddenPath,
+    /// The change adds, changes or removes a submodule.
+    Submodule,
+    /// The change touches more files than allowed.
+    TooManyFiles,
+    /// The change carries more new content than allowed.
+    DiffTooLarge,
+}
+
+impl Rejection {
+    /// The code the broker answers with.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotACommit => "not-a-commit",
+            Self::IsBase => "no-change",
+            Self::NotDescendant => "not-based-on-target",
+            Self::ForbiddenPath => "forbidden-path",
+            Self::Submodule => "submodule-change",
+            Self::TooManyFiles => "too-many-files",
+            Self::DiffTooLarge => "diff-too-large",
+        }
+    }
+}
+
 /// What the pushed candidate was checked against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidCandidate {
@@ -89,18 +163,36 @@ pub enum PushExit {
 pub struct TrustedRepo {
     dir: PathBuf,
     git: PathBuf,
-    token: Option<ForgeToken>,
+    /// The token and the HTTPS remote it authenticates to.
+    auth: Option<(String, ForgeToken)>,
 }
 
 impl TrustedRepo {
     /// Opens the bare repository at `dir`, creating it (mode `0700`) with no
-    /// template if it does not exist. `token`, if any, authenticates HTTPS
-    /// pushes and reads; it is passed to Git through its environment only.
-    pub fn open(git: &Path, dir: &Path, token: Option<ForgeToken>) -> Result<Self> {
+    /// template if it does not exist. `token`, if any, authenticates to
+    /// `remote` only, which must then be an `https://` URL; it is passed to
+    /// Git through its environment, scoped to that URL.
+    pub fn open(
+        git: &Path,
+        dir: &Path,
+        remote: &Remote,
+        token: Option<ForgeToken>,
+    ) -> Result<Self> {
+        let auth = match token {
+            Some(token) if remote.as_str().starts_with("https://") => {
+                Some((remote.as_str().to_owned(), token))
+            }
+            Some(_) => {
+                return Err(Error::Invalid(format!(
+                    "a forge token is only sent over HTTPS; {remote} is not an https:// URL"
+                )));
+            }
+            None => None,
+        };
         let repo = Self {
             dir: dir.to_path_buf(),
             git: git.to_path_buf(),
-            token,
+            auth,
         };
         if !dir.join("HEAD").exists() {
             crate::workspace::private_dir(dir).map_err(io_at(dir))?;
@@ -135,11 +227,12 @@ impl TrustedRepo {
     fn command_in(&self, git_dir: &Path) -> Command {
         let mut cmd = self.base_command();
         cmd.current_dir(git_dir).env("GIT_DIR", git_dir);
-        if let Some(token) = &self.token {
-            // Header auth for HTTPS remotes, through the environment so the
-            // token never appears in an argument list.
+        if let Some((url, token)) = &self.auth {
+            // Header auth for the configured remote only (Git's per-URL
+            // `http.<url>.*`), through the environment so the token never
+            // appears in an argument list.
             cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
                 .env(
                     "GIT_CONFIG_VALUE_0",
                     format!(
@@ -246,20 +339,23 @@ impl TrustedRepo {
         self.resolve(pin.as_str())
     }
 
-    /// Validates the pinned candidate against the trusted base: a commit,
-    /// not the base itself, descending from it.
-    pub fn validate(&self, candidate: &Oid, base: &Oid) -> Result<ValidCandidate> {
+    /// Validates the pinned candidate against the trusted base and
+    /// `policy`: a commit, not the base itself, descending from it, whose
+    /// change from the base touches no forbidden path or submodule and stays
+    /// within the file and byte caps. The outer error is a Git failure; the
+    /// inner one the candidate's rejection.
+    pub fn validate(
+        &self,
+        candidate: &Oid,
+        base: &Oid,
+        policy: &CandidatePolicy,
+    ) -> Result<Result<ValidCandidate, Rejection>> {
         let kind = self.run(["cat-file", "-t", candidate.as_str()])?;
         if kind.trim() != "commit" {
-            return Err(Error::Invalid(format!(
-                "candidate {candidate} is a {}, not a commit",
-                kind.trim()
-            )));
+            return Ok(Err(Rejection::NotACommit));
         }
         if candidate == base {
-            return Err(Error::Invalid(format!(
-                "candidate {candidate} is the target base itself"
-            )));
+            return Ok(Err(Rejection::IsBase));
         }
         let mut ancestor = self.command_in(&self.dir);
         ancestor.args([
@@ -269,15 +365,85 @@ impl TrustedRepo {
             candidate.as_str(),
         ]);
         let ran = cmd::run(&mut ancestor, COMMAND_TIMEOUT).map_err(io_at(&self.dir))?;
-        if !ran.status.success() {
-            return Err(Error::Invalid(format!(
-                "candidate {candidate} does not descend from target base {base}"
-            )));
+        match ran.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(Err(Rejection::NotDescendant)),
+            _ => return Err(git_error("merge-base --is-ancestor", &ran.describe())),
         }
-        Ok(ValidCandidate {
+        if let Err(rejection) = self.check_diff(base, candidate, policy)? {
+            return Ok(Err(rejection));
+        }
+        Ok(Ok(ValidCandidate {
             commit: candidate.clone(),
             tree: self.resolve(&format!("{candidate}^{{tree}}"))?,
             base: base.clone(),
+        }))
+    }
+
+    /// The path and size rules on `base..candidate`.
+    fn check_diff(
+        &self,
+        base: &Oid,
+        candidate: &Oid,
+        policy: &CandidatePolicy,
+    ) -> Result<Result<(), Rejection>> {
+        let raw = self.run([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            base.as_str(),
+            candidate.as_str(),
+        ])?;
+        let mut fields = raw.split('\0');
+        let mut files = 0u64;
+        let mut new_blobs = String::new();
+        while let Some(meta) = fields.next() {
+            if meta.is_empty() {
+                continue;
+            }
+            let path = fields
+                .next()
+                .ok_or_else(|| git_error("diff-tree", "entry without a path"))?;
+            // `:<old mode> <new mode> <old oid> <new oid> <status>`
+            let mut meta = meta.trim_start_matches(':').split(' ');
+            let (Some(old_mode), Some(new_mode), Some(_), Some(new_oid)) =
+                (meta.next(), meta.next(), meta.next(), meta.next())
+            else {
+                return Err(git_error("diff-tree", "unexpected entry"));
+            };
+            if old_mode == "160000" || new_mode == "160000" {
+                return Ok(Err(Rejection::Submodule));
+            }
+            if policy.forbids(path) {
+                return Ok(Err(Rejection::ForbiddenPath));
+            }
+            files = files.saturating_add(1);
+            if files > policy.max_changed_files {
+                return Ok(Err(Rejection::TooManyFiles));
+            }
+            if new_oid.bytes().any(|b| b != b'0') {
+                new_blobs.push_str(new_oid);
+                new_blobs.push('\n');
+            }
+        }
+        let sizes = self.run_stdin(
+            &["cat-file", "--batch-check=%(objectsize)"],
+            new_blobs.into_bytes(),
+        )?;
+        let mut bytes = 0u64;
+        for line in sizes.lines() {
+            let size: u64 = line
+                .trim()
+                .parse()
+                .map_err(|_| git_error("cat-file --batch-check", line))?;
+            bytes = bytes.saturating_add(size);
+        }
+        Ok(if bytes > policy.max_diff_bytes {
+            Err(Rejection::DiffTooLarge)
+        } else {
+            Ok(())
         })
     }
 
@@ -295,24 +461,36 @@ impl TrustedRepo {
 
     /// The content digest Git would give `bytes` as a blob (nothing written).
     pub fn digest(&self, bytes: &[u8]) -> Result<Oid> {
+        let out = self.run_stdin(&["hash-object", "--stdin"], bytes.to_vec())?;
+        parse_oid(out.trim())
+    }
+
+    /// Runs Git in the trusted repository with `input` on its stdin, written
+    /// from another thread so a large input cannot deadlock on the output.
+    fn run_stdin(&self, args: &[&str], input: Vec<u8>) -> Result<String> {
         let mut command = self.command_in(&self.dir);
         command
-            .args(["hash-object", "--stdin"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd::spawn(&mut command).map_err(io_at(&self.dir))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).map_err(io_at(&self.dir))?;
-        }
+        let writer = child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            })
+        });
         let out = child.wait_with_output().map_err(io_at(&self.dir))?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         if !out.status.success() {
             return Err(git_error(
-                "hash-object",
+                &args.join(" "),
                 &String::from_utf8_lossy(&out.stderr),
             ));
         }
-        parse_oid(String::from_utf8_lossy(&out.stdout).trim())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// Reads `branch` on `remote` with `git ls-remote`: the authoritative

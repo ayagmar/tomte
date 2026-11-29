@@ -5,20 +5,26 @@
 //!
 //! 1. imports exactly that object from the Launch's private clone into the
 //!    daemon-owned [`TrustedRepo`] and validates it against the trusted
-//!    target base fetched from the remote (pre-dispatch work);
-//! 2. reads the remote branch (`expected_remote_old`), journals a
-//!    `RemotePush` intent, crosses the ordering point and pushes that exact
-//!    object with a lease on `expected_remote_old`;
+//!    target base and the [`CandidatePolicy`] (pre-dispatch work);
+//! 2. requires the Launch's branch to be absent on the remote, journals a
+//!    `RemotePush` intent with its [`Submission`] in one transaction, and
+//!    pushes that exact object with a lease on the branch's absence;
 //! 3. once the push is applied, journals a separate `PrCreate` intent whose
-//!    PR body carries the intent marker ([`forge::intent_marker`]), crosses
-//!    the ordering point again and creates the PR.
+//!    PR body carries the intent marker ([`forge::intent_marker`]), and
+//!    creates the PR.
+//!
+//! Each effect is journaled `Crossing` before its ordering point and starts
+//! right after it with no durable write in between, so a stop that lands
+//! during any journal wait refuses the effect (ADR-0002 §4).
 //!
 //! The pushed branch is chosen by daemon policy (`tomte/<launch>`), never by
-//! the Launch. A timeout or ambiguous answer records `TimedOut` or
-//! `AmbiguousError` and reconciles at once: a push from `git ls-remote` once
-//! the push's process group is gone, a PR by repo + head + base + marker
-//! lookup. An unchanged remote or an absent or ambiguous PR lookup stays
-//! `OutcomeUnknown`; nothing is ever retried blindly.
+//! the Launch, and a Launch prepares one candidate. A timeout or ambiguous
+//! answer records `TimedOut` or `AmbiguousError` and reconciles at once: a
+//! push from `git ls-remote` once the push's process group is gone, a PR by
+//! repo + head + base + marker lookup. An unchanged remote or an absent or
+//! ambiguous PR lookup stays `OutcomeUnknown`; nothing is ever retried
+//! blindly. Recovery talks only to the remote and repository the intent
+//! journaled.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -29,7 +35,7 @@ use std::time::{Duration, Instant};
 use tomte_core::change::CandidateEvaluated;
 use tomte_core::fence::{Admission, FenceRefusal};
 use tomte_core::ids::{
-    BranchName, LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, Remote, Repo,
+    BranchName, LaunchId, Oid, OpId, ProbeSeq, Quiescence, RefName, RefValue, Remote, Repo,
 };
 use tomte_core::intent::{
     Intent, IntentEvent, IntentRefusal, IntentState, IntentTarget, Observation, OwnerDecision,
@@ -44,19 +50,24 @@ use crate::forge::{self, ForgeConfig, ForgeError, GitHub};
 use crate::ids;
 use crate::manifest::LaunchDirs;
 use crate::quiescence::OpLocks;
+use crate::store::Submission;
 use crate::supervisor::{EngineJob, JournalEntry, LAUNCHES_DIR};
-use crate::trusted::{self, PushExit, TrustedRepo};
+use crate::trusted::{self, CandidatePolicy, PushExit, TrustedRepo};
 
 /// The broker's directory inside the state home.
 pub const BROKER_DIR: &str = "broker";
 /// The verb prefix of a candidate submission.
 pub const SUBMIT: &str = "submit:";
 
-/// Where intents are journaled. The daemon routes every call to its single
-/// writer thread ([`WriterLog`]); tests may use an engine directly.
+/// Where intents and submissions are journaled. The daemon routes every
+/// call to its single writer thread ([`WriterLog`]); tests may use an engine
+/// directly.
 pub trait IntentLog: Send + Sync + fmt::Debug {
-    /// Journals a new intent and its first events.
-    fn journal(&self, intent: Intent, events: &[IntentEvent]) -> Result<Intent>;
+    /// Journals a new `Pending` push intent with its submission, atomically.
+    fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent>;
+    /// Journals a new `Pending` PR intent linked to the submission of
+    /// `push_op`, atomically.
+    fn journal_pr(&self, intent: Intent, push_op: &OpId) -> Result<Intent>;
     /// Appends `event` to `op`.
     fn record(&self, op: &OpId, event: &IntentEvent) -> Result<Intent>;
     /// One intent.
@@ -65,6 +76,10 @@ pub trait IntentLog: Send + Sync + fmt::Debug {
     fn unresolved(&self) -> Result<Vec<Intent>>;
     /// The most recent intent on `key`.
     fn latest(&self, key: &SerialKey) -> Result<Option<Intent>>;
+    /// The submission behind the push intent `push_op`.
+    fn submission(&self, push_op: &OpId) -> Result<Option<Submission>>;
+    /// `launch`'s submissions, newest first.
+    fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>>;
 }
 
 fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
@@ -72,8 +87,12 @@ fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 }
 
 impl IntentLog for Mutex<Engine> {
-    fn journal(&self, intent: Intent, events: &[IntentEvent]) -> Result<Intent> {
-        engine(self).journal_intent(intent, events)
+    fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
+        engine(self).journal_push(intent, &submission)
+    }
+
+    fn journal_pr(&self, intent: Intent, push_op: &OpId) -> Result<Intent> {
+        engine(self).journal_pr(intent, push_op)
     }
 
     fn record(&self, op: &OpId, event: &IntentEvent) -> Result<Intent> {
@@ -90,6 +109,14 @@ impl IntentLog for Mutex<Engine> {
 
     fn latest(&self, key: &SerialKey) -> Result<Option<Intent>> {
         engine(self).latest_intent(key)
+    }
+
+    fn submission(&self, push_op: &OpId) -> Result<Option<Submission>> {
+        engine(self).submission(push_op)
+    }
+
+    fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
+        engine(self).submissions(launch)
     }
 }
 
@@ -121,9 +148,13 @@ impl WriterLog {
 }
 
 impl IntentLog for WriterLog {
-    fn journal(&self, intent: Intent, events: &[IntentEvent]) -> Result<Intent> {
-        let events = events.to_vec();
-        self.ask(move |e| e.journal_intent(intent, &events))
+    fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
+        self.ask(move |e| e.journal_push(intent, &submission))
+    }
+
+    fn journal_pr(&self, intent: Intent, push_op: &OpId) -> Result<Intent> {
+        let push_op = push_op.clone();
+        self.ask(move |e| e.journal_pr(intent, &push_op))
     }
 
     fn record(&self, op: &OpId, event: &IntentEvent) -> Result<Intent> {
@@ -144,6 +175,16 @@ impl IntentLog for WriterLog {
         let key = key.clone();
         self.ask(move |e| e.latest_intent(&key))
     }
+
+    fn submission(&self, push_op: &OpId) -> Result<Option<Submission>> {
+        let op = push_op.clone();
+        self.ask(move |e| e.submission(&op))
+    }
+
+    fn submissions(&self, launch: &LaunchId) -> Result<Vec<Submission>> {
+        let launch = launch.clone();
+        self.ask(move |e| e.submissions(&launch))
+    }
 }
 
 /// Broker settings. `remote` and `repo` are trusted configuration: the
@@ -161,6 +202,8 @@ pub struct BrokerConfig {
     pub base_branch: BranchName,
     /// The forge.
     pub forge: ForgeConfig,
+    /// The path and size rules a candidate must meet.
+    pub policy: CandidatePolicy,
     /// How long a push may run before it counts as timed out.
     pub push_timeout: Duration,
     /// How long reconciliation waits for a killed push to be gone.
@@ -174,6 +217,7 @@ pub struct GitBroker {
     remote: Remote,
     repo: Repo,
     base_branch: BranchName,
+    policy: CandidatePolicy,
     push_timeout: Duration,
     quiescence_wait: Duration,
     trusted: TrustedRepo,
@@ -194,6 +238,56 @@ enum Effect {
     Ran(Box<Intent>),
 }
 
+/// The step of a submission that failed for a reason inside the daemon. The
+/// Launch is answered with the code only; the detail goes to the daemon log.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Import,
+    FetchBase,
+    Validate,
+    ReadRemote,
+    Journal,
+    Push,
+    Pr,
+}
+
+impl Step {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Import => "import-failed",
+            Self::FetchBase => "base-unavailable",
+            Self::Validate => "validation-failed",
+            Self::ReadRemote => "remote-unavailable",
+            Self::Journal => "journal-failed",
+            Self::Push => "push-failed",
+            Self::Pr => "pr-failed",
+        }
+    }
+}
+
+/// A submission that ended before its answer, by an internal failure.
+struct Failed(Step, Error);
+
+trait At<T> {
+    fn at(self, step: Step) -> std::result::Result<T, Failed>;
+}
+
+impl<T> At<T> for Result<T> {
+    fn at(self, step: Step) -> std::result::Result<T, Failed> {
+        self.map_err(|err| Failed(step, err))
+    }
+}
+
+/// Where the Launch's earlier submissions leave a new one.
+enum Prior {
+    /// None was pushed: the branch must be absent.
+    Nothing,
+    /// One push is not settled yet.
+    Unresolved(OpId),
+    /// This submission was pushed.
+    Pushed(Submission),
+}
+
 impl GitBroker {
     /// Opens (or creates) the trusted repository under `config.home`.
     pub fn new(
@@ -204,6 +298,7 @@ impl GitBroker {
         let trusted = TrustedRepo::open(
             &config.git,
             &config.home.join(BROKER_DIR).join("trusted.git"),
+            &config.remote,
             config.forge.token.clone(),
         )?;
         Ok(Self {
@@ -213,6 +308,7 @@ impl GitBroker {
             home: config.home,
             remote: config.remote,
             base_branch: config.base_branch,
+            policy: config.policy,
             push_timeout: config.push_timeout,
             quiescence_wait: config.quiescence_wait,
             trusted,
@@ -232,98 +328,188 @@ impl GitBroker {
         Ok(BranchName::new(format!("tomte/{launch}"))?)
     }
 
-    fn submit(&self, gate: &Gate<'_>, candidate: &Oid) -> Result<Reply> {
+    fn submit(&self, gate: &Gate<'_>, candidate: &Oid) -> std::result::Result<Reply, Failed> {
         let launch = gate.launch();
-        let branch = Self::branch_for(launch)?;
-        let push_op = ids::new_op_id()?;
-        let (head_pin, base_pin) = pins(&push_op)?;
+        match self.prior(launch).at(Step::Journal)? {
+            Prior::Nothing => {}
+            Prior::Unresolved(op) => {
+                return Ok(Reply::Unknown(format!("push={op} outcome unknown")));
+            }
+            // The same candidate again resumes at the PR step, so an applied
+            // push whose PR was never created is not stranded.
+            Prior::Pushed(submission) if &submission.candidate == candidate => {
+                return self.open_pr(gate, &submission);
+            }
+            Prior::Pushed(_) => return Ok(Reply::Error("candidate-already-submitted".into())),
+        }
+        let branch = Self::branch_for(launch).at(Step::Validate)?;
+        let push_op = ids::new_op_id().at(Step::Journal)?;
+        let (head_pin, base_pin) = pins(&push_op).at(Step::Journal)?;
+        let prepared = self.prepare(launch, &push_op, candidate, &head_pin, &base_pin, &branch);
+        // The submission row keeps the base; only the candidate object must
+        // stay pinned until it is pushed.
+        let _ = self.trusted.unpin(&base_pin);
+        let submission = match prepared {
+            Ok(Ok(submission)) => submission,
+            Ok(Err(code)) => {
+                let _ = self.trusted.unpin(&head_pin);
+                return Ok(Reply::Error(code.into()));
+            }
+            Err(failed) => {
+                let _ = self.trusted.unpin(&head_pin);
+                return Err(failed);
+            }
+        };
+        let intent = Intent::new(
+            push_op,
+            IntentTarget::RemotePush {
+                remote: self.remote.clone(),
+                repo: self.repo.clone(),
+                branch,
+                expected_remote_old: RefValue::Absent,
+                candidate: candidate.clone(),
+            },
+            None,
+        );
+        let push = match self.log.journal_push(intent, submission.clone()) {
+            Ok(push) => push,
+            Err(err) => {
+                let _ = self.trusted.unpin(&head_pin);
+                return Err(Failed(Step::Journal, err));
+            }
+        };
+        let push = match self.dispatch_push(gate, &push).at(Step::Push)? {
+            Effect::Refused(refusal) => return Ok(Reply::Refused(refusal)),
+            Effect::Ran(push) => *push,
+        };
+        match push.state().outcome() {
+            Some(OwnerDecision::Applied) => self.open_pr(gate, &submission),
+            Some(OwnerDecision::NotApplied) => {
+                Ok(Reply::Error(format!("push={} rejected", push.op_id())))
+            }
+            None => Ok(Reply::Unknown(format!(
+                "push={} outcome unknown",
+                push.op_id()
+            ))),
+        }
+    }
+
+    /// The Launch's latest submission that was not settled as not pushed.
+    fn prior(&self, launch: &LaunchId) -> Result<Prior> {
+        for submission in self.log.submissions(launch)? {
+            let push = self
+                .log
+                .intent(&submission.push_op)?
+                .ok_or_else(|| Error::NotFound(submission.push_op.to_string()))?;
+            match push.state().outcome() {
+                None => return Ok(Prior::Unresolved(submission.push_op)),
+                Some(OwnerDecision::Applied) => return Ok(Prior::Pushed(submission)),
+                Some(OwnerDecision::NotApplied) => {}
+            }
+        }
+        Ok(Prior::Nothing)
+    }
+
+    /// Pre-dispatch work: import and pin the candidate, fetch and pin the
+    /// trusted base, validate, and require the Launch's branch to be absent
+    /// on the remote. The inner error is the code the Launch is answered.
+    fn prepare(
+        &self,
+        launch: &LaunchId,
+        push_op: &OpId,
+        candidate: &Oid,
+        head_pin: &RefName,
+        base_pin: &RefName,
+        branch: &BranchName,
+    ) -> std::result::Result<std::result::Result<Submission, &'static str>, Failed> {
         let work = LaunchDirs::new(&self.home.join(LAUNCHES_DIR), launch).work;
         let staging = self
             .home
             .join(BROKER_DIR)
             .join("staging")
             .join(push_op.as_str());
-        let valid = self
+        self.trusted
+            .import(&work, &staging, candidate, head_pin)
+            .at(Step::Import)?;
+        let base = self
             .trusted
-            .import(&work, &staging, candidate, &head_pin)
-            .and_then(|()| {
-                self.trusted
-                    .fetch_base(&self.remote, &self.base_branch, &base_pin)
-            })
-            .and_then(|base| self.trusted.validate(candidate, &base));
-        if let Err(err) = valid {
-            let _ = self.trusted.unpin(&head_pin);
-            let _ = self.trusted.unpin(&base_pin);
-            return Err(err);
-        }
-        let expected_remote_old = self.trusted.ls_remote(&self.remote, &branch)?;
-        let push = self.journal_new(
-            push_op,
-            IntentTarget::RemotePush {
-                remote: self.remote.clone(),
-                repo: self.repo.clone(),
-                branch: branch.clone(),
-                expected_remote_old: expected_remote_old.clone(),
-                candidate: candidate.clone(),
-            },
-        )?;
-        let push = match self.dispatch_push(gate, &push)? {
-            Effect::Refused(refusal) => return Ok(Reply::Refused(refusal)),
-            Effect::Ran(push) => *push,
+            .fetch_base(&self.remote, &self.base_branch, base_pin)
+            .at(Step::FetchBase)?;
+        let valid = match self
+            .trusted
+            .validate(candidate, &base, &self.policy)
+            .at(Step::Validate)?
+        {
+            Ok(valid) => valid,
+            Err(rejection) => return Ok(Err(rejection.code())),
         };
-        match push.state().outcome() {
-            Some(OwnerDecision::Applied) => {}
-            Some(OwnerDecision::NotApplied) => {
-                return Ok(Reply::Error(format!("push={} rejected", push.op_id())));
-            }
-            None => {
-                return Ok(Reply::Unknown(format!(
-                    "push={} outcome unknown",
-                    push.op_id()
-                )));
+        // Never lease over a ref this broker did not create: a branch that
+        // exists already is someone else's.
+        if self
+            .trusted
+            .ls_remote(&self.remote, branch)
+            .at(Step::ReadRemote)?
+            != RefValue::Absent
+        {
+            return Ok(Err("branch-exists"));
+        }
+        Ok(Ok(Submission {
+            push_op: push_op.clone(),
+            launch: launch.clone(),
+            candidate: valid.commit,
+            tree: valid.tree,
+            target_ref: target_ref(&self.base_branch).at(Step::Validate)?,
+            target_base: valid.base,
+            pr_op: None,
+        }))
+    }
+
+    /// The PR step of a pushed submission: answers from its PR intent when
+    /// one is applied or unresolved; otherwise journals a new one
+    /// (superseding a PR intent settled as not applied) and creates it.
+    fn open_pr(
+        &self,
+        gate: &Gate<'_>,
+        submission: &Submission,
+    ) -> std::result::Result<Reply, Failed> {
+        let push = &submission.push_op;
+        let mut supersedes = None;
+        if let Some(pr_op) = &submission.pr_op {
+            let pr = self
+                .log
+                .intent(pr_op)
+                .at(Step::Journal)?
+                .ok_or_else(|| Failed(Step::Journal, Error::NotFound(pr_op.to_string())))?;
+            match pr.state().outcome() {
+                Some(OwnerDecision::NotApplied) => supersedes = Some(pr_op.clone()),
+                Some(OwnerDecision::Applied) | None => return Ok(pr_reply(push, &pr)),
             }
         }
-        let pr = self.journal_new(
-            ids::new_op_id()?,
+        let branch = Self::branch_for(&submission.launch).at(Step::Pr)?;
+        let intent = Intent::new(
+            ids::new_op_id().at(Step::Journal)?,
             IntentTarget::PrCreate {
                 repo: self.repo.clone(),
                 head_branch: branch,
                 base_branch: self.base_branch.clone(),
-                candidate: candidate.clone(),
+                candidate: submission.candidate.clone(),
             },
-        )?;
-        let pr = match self.dispatch_pr(gate, &pr)? {
+            supersedes,
+        );
+        let pr = self.log.journal_pr(intent, push).at(Step::Journal)?;
+        let pr = match self.dispatch_pr(gate, &pr).at(Step::Pr)? {
             Effect::Refused(refusal) => return Ok(Reply::Refused(refusal)),
             Effect::Ran(pr) => *pr,
         };
-        let ops = format!("push={} pr={}", push.op_id(), pr.op_id());
-        Ok(match (pr.state().outcome(), pr.applied_pr()) {
-            (Some(OwnerDecision::Applied), Some(number)) => {
-                Reply::Ok(format!("{ops} number={}", number.0))
-            }
-            (Some(OwnerDecision::Applied | OwnerDecision::NotApplied), _) => {
-                Reply::Error(format!("{ops} not created"))
-            }
-            (None, _) => Reply::Unknown(format!("{ops} outcome unknown")),
-        })
+        Ok(pr_reply(push, &pr))
     }
 
-    /// Journals a new `Pending` intent; a retry of an intent settled as not
-    /// applied on the same key supersedes it.
-    fn journal_new(&self, op: OpId, target: IntentTarget) -> Result<Intent> {
-        let supersedes = self
-            .log
-            .latest(&target.serial_key())?
-            .filter(|prior| prior.state().outcome() == Some(OwnerDecision::NotApplied))
-            .map(|prior| prior.op_id().clone());
-        self.log.journal(Intent::new(op, target, supersedes), &[])
-    }
-
-    /// The ordering point for `intent`: refused, its refusal is journaled
-    /// (`FencedBeforeDispatch`); admitted, `Executing` is journaled before
-    /// the effect may run.
-    fn cross(&self, gate: &Gate<'_>, intent: &Intent) -> Result<Result<Crossed, GateRefusal>> {
-        let op = intent.op_id();
+    /// The ordering point for `op`. `Crossing` is journaled first, so the
+    /// gate decision is the last step before the effect: refused, the
+    /// refusal is journaled (`FencedBeforeDispatch`); admitted, the caller
+    /// starts the effect at once and journals `Executing` after.
+    fn cross(&self, gate: &Gate<'_>, op: &OpId) -> Result<Result<Crossed, GateRefusal>> {
+        self.log.record(op, &IntentEvent::CrossingJournaled)?;
         match gate.cross(op.clone()) {
             Err(refusal) => {
                 let why = match refusal {
@@ -336,33 +522,59 @@ impl GitBroker {
                     .record(op, &IntentEvent::Dispatch(Admission::Refused(why)))?;
                 Ok(Err(refusal))
             }
-            Ok(crossed) => {
-                if let Err(err) = self
-                    .log
-                    .record(op, &IntentEvent::Dispatch(Admission::Admitted))
-                {
-                    // Nothing was dispatched: the intent stays `Pending`,
-                    // which a restart settles as refused.
-                    crossed.settled();
-                    return Err(err);
-                }
-                Ok(Ok(crossed))
+            Ok(crossed) => Ok(Ok(crossed)),
+        }
+    }
+
+    /// Journals `Executing` for a dispatched effect. On failure the intent
+    /// stays `Crossing` (a restart makes its outcome unknown) and the ticket
+    /// is left unsettled.
+    fn admitted(
+        &self,
+        launch: &LaunchId,
+        crossed: Crossed,
+        op: &OpId,
+    ) -> Result<(Intent, Crossed)> {
+        match self
+            .log
+            .record(op, &IntentEvent::Dispatch(Admission::Admitted))
+        {
+            Ok(intent) => Ok((intent, crossed)),
+            Err(err) => {
+                self.leave_unknown(launch, crossed, op);
+                Err(err)
             }
         }
     }
 
-    /// Settles the fence ticket when the intent is settled; otherwise drops
-    /// it, leaving the effect listed as unknown until [`Self::reconcile`].
+    /// Settles the fence ticket when the intent is settled; otherwise leaves
+    /// the effect listed as unknown until [`Self::reconcile`].
     fn finish(&self, launch: &LaunchId, crossed: Crossed, intent: &Intent) -> Result<()> {
         if intent.state().is_terminal() {
             crossed.settled();
-            self.locks.release(intent.op_id())
+            self.settled(intent)
         } else {
-            self.unknown_ops()
-                .insert(intent.op_id().clone(), launch.clone());
-            drop(crossed);
+            self.leave_unknown(launch, crossed, intent.op_id());
             Ok(())
         }
+    }
+
+    fn leave_unknown(&self, launch: &LaunchId, crossed: Crossed, op: &OpId) {
+        self.unknown_ops().insert(op.clone(), launch.clone());
+        drop(crossed);
+    }
+
+    /// Releases what a settled intent held: its op lock and, for a push,
+    /// the candidate pin. The pin is housekeeping only (the evidence is in
+    /// SQLite), so failing to drop it does not fail the call.
+    fn settled(&self, intent: &Intent) -> Result<()> {
+        if matches!(intent.target(), IntentTarget::RemotePush { .. }) {
+            let (head_pin, _) = pins(intent.op_id())?;
+            if let Err(err) = self.trusted.unpin(&head_pin) {
+                crate::daemon::log(&format!("broker: keeping pin {head_pin}: {err}"));
+            }
+        }
+        self.locks.release(intent.op_id())
     }
 
     fn unknown_ops(&self) -> MutexGuard<'_, BTreeMap<OpId, LaunchId>> {
@@ -386,21 +598,28 @@ impl GitBroker {
             path: self.home.clone(),
             source: e,
         })?;
-        let crossed = match self.cross(gate, intent)? {
+        let crossed = match self.cross(gate, op)? {
             Err(refusal) => {
                 drop((lock, child_stdin));
-                self.locks.release(op)?;
+                self.settled(&self.load(op)?)?;
                 return Ok(Effect::Refused(refusal));
             }
             Ok(crossed) => crossed,
         };
-        let (exit, leader) = match self.trusted.spawn_push(
-            remote,
-            branch,
-            candidate,
-            expected_remote_old,
-            child_stdin,
-        ) {
+        let spawned =
+            self.trusted
+                .spawn_push(remote, branch, candidate, expected_remote_old, child_stdin);
+        let (_, crossed) = match self.admitted(gate.launch(), crossed, op) {
+            Ok(admitted) => admitted,
+            Err(err) => {
+                // The push may be running: let it end under the lock.
+                if let Ok(child) = spawned {
+                    let _ = trusted::wait_push(child, branch, self.push_timeout);
+                }
+                return Err(err);
+            }
+        };
+        let (exit, leader) = match spawned {
             Ok(child) => {
                 let leader = child.id();
                 (
@@ -440,7 +659,6 @@ impl GitBroker {
         let IntentTarget::PrCreate {
             head_branch,
             base_branch,
-            candidate,
             ..
         } = intent.target()
         else {
@@ -448,34 +666,40 @@ impl GitBroker {
         };
         let op = intent.op_id();
         let (title, body) = pr_text(op, intent.target())?;
-        let crossed = match self.cross(gate, intent)? {
+        let crossed = match self.cross(gate, op)? {
             Err(refusal) => return Ok(Effect::Refused(refusal)),
             Ok(crossed) => crossed,
         };
         let created = self
             .forge
             .create_pr(head_branch, base_branch, &title, &body);
+        let (executing, crossed) = self.admitted(gate.launch(), crossed, op)?;
         let after = match created {
-            Ok(pr) if &pr.head == candidate => self.log.record(
-                op,
-                &IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
+            Ok(pr) => {
+                // Credited only when the answer is this intent's PR: repo,
+                // head and base branch and head object (checked by the core).
+                let success = IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
                     pr: pr.number,
+                    repo: pr.repo,
+                    head_branch: pr.head_branch,
+                    base_branch: pr.base_branch,
                     head: pr.head,
-                }),
-            )?,
-            // A PR with another head is not ours to credit: look it up.
-            Ok(_) | Err(ForgeError::Transport(_) | ForgeError::Malformed(_)) => {
+                });
+                if executing.apply(&success).is_ok() {
+                    self.log.record(op, &success)?
+                } else {
+                    self.log.record(op, &IntentEvent::AmbiguousError)?;
+                    self.reconcile(op)?
+                }
+            }
+            Err(ForgeError::Transport(_) | ForgeError::Malformed(_)) => {
                 self.log.record(op, &IntentEvent::AmbiguousError)?;
                 self.reconcile(op)?
             }
             Err(ForgeError::Status(status)) => {
                 let rejection =
                     IntentEvent::AuthoritativeRejection(RejectionEvidence::ForgeStatus(status));
-                let current = self
-                    .log
-                    .intent(op)?
-                    .ok_or_else(|| Error::NotFound(op.to_string()))?;
-                match current.apply(&rejection) {
+                match executing.apply(&rejection) {
                     Ok(_) => self.log.record(op, &rejection)?,
                     // 5xx, 408, 429: the request may have applied.
                     Err(IntentRefusal::NotAuthoritativeRejection) | Err(_) => {
@@ -493,28 +717,45 @@ impl GitBroker {
         Ok(Effect::Ran(Box::new(after)))
     }
 
-    /// One reconcile probe of a broker intent in `OutcomeUnknown`: a push is observed with `git
-    /// ls-remote` once its local child is quiescent, a PR by lookup. A held
-    /// observation is committed at once. Settled, parked and other intents
-    /// are returned unchanged.
+    fn load(&self, op: &OpId) -> Result<Intent> {
+        self.log
+            .intent(op)?
+            .ok_or_else(|| Error::NotFound(op.to_string()))
+    }
+
+    /// One reconcile probe of a broker intent in `OutcomeUnknown`: a push is
+    /// observed with `git ls-remote` once its local child is quiescent, a PR
+    /// by lookup. A held observation is committed at once. Settled, parked
+    /// and other intents are returned unchanged. An intent journaled for
+    /// another remote or repository than the configured one is refused
+    /// before any network request, so no credential goes to a target the
+    /// owner has since replaced.
     pub fn reconcile(&self, op: &OpId) -> Result<Intent> {
         self.reconcile_with(op, None)
     }
 
     fn reconcile_with(&self, op: &OpId, leader: Option<u32>) -> Result<Intent> {
-        let intent = self
-            .log
-            .intent(op)?
-            .ok_or_else(|| Error::NotFound(op.to_string()))?;
+        let intent = self.load(op)?;
         if !probing(&intent) {
             return Ok(intent);
         }
         let observation = match intent.target() {
-            IntentTarget::RemotePush { remote, branch, .. } => {
+            IntentTarget::RemotePush {
+                remote,
+                repo,
+                branch,
+                ..
+            } => {
+                if remote != &self.remote || repo != &self.repo {
+                    return Err(Error::Invalid(format!(
+                        "{op} was journaled for {remote} ({repo}), not the configured {} ({})",
+                        self.remote, self.repo
+                    )));
+                }
                 if self.push_quiescence(op, leader)? == Quiescence::NotConfirmed {
                     return Ok(intent);
                 }
-                match self.trusted.ls_remote(remote, branch) {
+                match self.trusted.ls_remote(&self.remote, branch) {
                     Ok(value) => Observation::Ref {
                         value,
                         local_child: Quiescence::Confirmed,
@@ -523,10 +764,17 @@ impl GitBroker {
                 }
             }
             IntentTarget::PrCreate {
+                repo,
                 head_branch,
                 base_branch,
                 ..
             } => {
+                if repo != &self.repo {
+                    return Err(Error::Invalid(format!(
+                        "{op} was journaled for {repo}, not the configured {}",
+                        self.repo
+                    )));
+                }
                 let marker = forge::intent_marker(op, intent.target())
                     .ok_or_else(|| Error::Invalid("not a PR intent".into()))?;
                 match self.forge.find_prs(head_branch, base_branch) {
@@ -545,7 +793,7 @@ impl GitBroker {
             if let Some(launch) = self.unknown_ops().remove(op) {
                 self.fences.settle(&launch, op);
             }
-            self.locks.release(op)?;
+            self.settled(&after)?;
         }
         Ok(after)
     }
@@ -570,13 +818,14 @@ impl GitBroker {
     }
 
     /// Reconciles every unresolved push and PR intent once, as at startup.
-    /// Returns the intents as they stand afterwards.
-    pub fn reconcile_unresolved(&self) -> Result<Vec<Intent>> {
+    /// Returns each one's result: the intent as it stands afterwards, or why
+    /// it was not probed.
+    pub fn reconcile_unresolved(&self) -> Result<Vec<Result<Intent>>> {
         let mut out = Vec::new();
         for intent in self.log.unresolved()? {
             match intent.target() {
                 IntentTarget::RemotePush { .. } | IntentTarget::PrCreate { .. } => {
-                    out.push(self.reconcile(intent.op_id())?);
+                    out.push(self.reconcile(intent.op_id()));
                 }
                 IntentTarget::GitRef { .. } => {}
             }
@@ -585,45 +834,60 @@ impl GitBroker {
     }
 
     /// The immutable evaluated candidate of a submission whose push and PR
-    /// intents are applied, for the Change's `PrCreated`: the candidate, its
-    /// tree and target base from the trusted repository, and a digest of the
-    /// PR title and body.
-    pub fn candidate_evaluated(&self, push: &OpId, pr: &OpId) -> Result<CandidateEvaluated> {
-        let load = |op: &OpId| {
-            self.log
-                .intent(op)?
-                .ok_or_else(|| Error::NotFound(op.to_string()))
-        };
-        let (push, pr) = (load(push)?, load(pr)?);
+    /// intents are applied, for the Change's `PrCreated`. Everything comes
+    /// from SQLite: the submission (candidate, tree, target ref and base)
+    /// and its linked PR intent, which must name the same repository,
+    /// branch, base and candidate. The metadata hash digests the PR title
+    /// and body.
+    pub fn candidate_evaluated(&self, push_op: &OpId) -> Result<CandidateEvaluated> {
+        let submission = self
+            .log
+            .submission(push_op)?
+            .ok_or_else(|| Error::NotFound(push_op.to_string()))?;
+        let pr_op = submission
+            .pr_op
+            .as_ref()
+            .ok_or_else(|| Error::Invalid(format!("{push_op} has no PR intent")))?;
+        let (push, pr) = (self.load(push_op)?, self.load(pr_op)?);
         let applied = |i: &Intent| i.state().outcome() == Some(OwnerDecision::Applied);
         let (
             IntentTarget::RemotePush {
-                candidate, repo, ..
+                repo: push_repo,
+                branch,
+                candidate,
+                ..
             },
             IntentTarget::PrCreate {
+                repo,
+                head_branch,
+                base_branch,
                 candidate: pr_candidate,
-                ..
             },
         ) = (push.target(), pr.target())
         else {
             return Err(Error::Invalid("expected a push and a PR intent".into()));
         };
-        let number = pr.applied_pr().filter(|_| applied(&push) && applied(&pr));
-        let Some(pr_number) = number.filter(|_| candidate == pr_candidate) else {
+        let same = candidate == pr_candidate
+            && candidate == &submission.candidate
+            && push_repo == repo
+            && branch == head_branch
+            && target_ref(base_branch)? == submission.target_ref;
+        let number = pr
+            .applied_pr()
+            .filter(|_| same && applied(&push) && applied(&pr));
+        let Some(pr_number) = number else {
             return Err(Error::Invalid(format!(
-                "{} and {} are not both applied for one candidate",
-                push.op_id(),
-                pr.op_id()
+                "{push_op} and {pr_op} are not both applied for one candidate, branch and base"
             )));
         };
-        let (_, base_pin) = pins(push.op_id())?;
-        let (title, body) = pr_text(pr.op_id(), pr.target())?;
+        let (title, body) = pr_text(pr_op, pr.target())?;
         Ok(CandidateEvaluated {
             repo: repo.clone(),
             pr_number,
-            pr_head_oid: candidate.clone(),
-            tree_oid: self.trusted.resolve(&format!("{candidate}^{{tree}}"))?,
-            target_base_oid: self.trusted.resolve(base_pin.as_str())?,
+            pr_head_oid: submission.candidate,
+            tree_oid: submission.tree,
+            target_ref: submission.target_ref,
+            target_base_oid: submission.target_base,
             metadata_hash: self
                 .trusted
                 .digest(format!("{title}\n\n{body}").as_bytes())?
@@ -635,13 +899,20 @@ impl GitBroker {
 impl Dispatcher for GitBroker {
     fn serve(&self, call: &BrokerCall, gate: &Gate<'_>) -> Reply {
         let Some(hex) = call.verb.strip_prefix(SUBMIT) else {
-            return Reply::Error(format!("unknown verb; expected {SUBMIT}<commit>"));
+            return Reply::Error("unknown-verb".into());
         };
         let Ok(candidate) = Oid::parse(hex) else {
-            return Reply::Error(format!("{SUBMIT} needs a commit object id"));
+            return Reply::Error("bad-object-id".into());
         };
         self.submit(gate, &candidate)
-            .unwrap_or_else(|err| Reply::Error(err.to_string()))
+            .unwrap_or_else(|Failed(step, err)| {
+                crate::daemon::log(&format!(
+                    "broker {} submit {candidate}: {}: {err}",
+                    gate.launch(),
+                    step.code()
+                ));
+                Reply::Error(step.code().into())
+            })
     }
 }
 
@@ -654,6 +925,7 @@ fn probing(intent: &Intent) -> bool {
         },
         // An executing intent is still answered by its dispatcher.
         IntentState::Pending
+        | IntentState::Crossing
         | IntentState::Executing(_)
         | IntentState::ObservedApplied(_)
         | IntentState::ObservedNotApplied(_)
@@ -668,6 +940,25 @@ fn pins(push: &OpId) -> Result<(RefName, RefName)> {
         RefName::new(format!("refs/tomte/candidates/{push}/head"))?,
         RefName::new(format!("refs/tomte/candidates/{push}/base"))?,
     ))
+}
+
+/// The ref a PR into `base` lands on.
+fn target_ref(base: &BranchName) -> Result<RefName> {
+    Ok(RefName::new(format!("refs/heads/{base}"))?)
+}
+
+/// The answer for a submission whose PR intent is `pr`.
+fn pr_reply(push: &OpId, pr: &Intent) -> Reply {
+    let ops = format!("push={push} pr={}", pr.op_id());
+    match (pr.state().outcome(), pr.applied_pr()) {
+        (Some(OwnerDecision::Applied), Some(number)) => {
+            Reply::Ok(format!("{ops} number={}", number.0))
+        }
+        (Some(OwnerDecision::Applied | OwnerDecision::NotApplied), _) => {
+            Reply::Error(format!("{ops} not-created"))
+        }
+        (None, _) => Reply::Unknown(format!("{ops} outcome unknown")),
+    }
 }
 
 /// The PR title and body, derived only from the journaled intent so that

@@ -39,8 +39,12 @@ pub const TOKEN_FILE: &str = "token";
 
 /// Longest accepted request line.
 const MAX_LINE: u64 = 512;
-/// A client that sends nothing for this long is dropped.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A client that has not sent its request line after this long is dropped.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`call`] waits for the reply. A submission runs a push and a PR
+/// creation, each with its own budget, plus reconciliation, so the reply can
+/// take minutes; this only bounds a wedged daemon.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Connections served at once per Launch. Their threads run in the daemon,
 /// outside the Launch's cgroup, so a Launch cannot open more; extra
 /// connections are answered `refused busy` and closed by the acceptor.
@@ -123,7 +127,7 @@ pub struct NoBrokerOps;
 
 impl Dispatcher for NoBrokerOps {
     fn serve(&self, _call: &BrokerCall, _gate: &Gate<'_>) -> Reply {
-        Reply::Error("no broker operations are configured".into())
+        Reply::Error("no-broker-operations".into())
     }
 }
 
@@ -220,7 +224,7 @@ fn serve(
     fences: &Arc<FenceTable>,
     dispatcher: &dyn Dispatcher,
 ) {
-    let _ = conn.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = conn.set_read_timeout(Some(REQUEST_TIMEOUT));
     let Ok(mut writer) = conn.try_clone() else {
         return;
     };
@@ -269,11 +273,13 @@ fn answer(
     dispatcher.serve(&call, &gate).line()
 }
 
-/// Sends one call to a broker socket and returns the reply line. For the
-/// owner side and tests; a Launch uses its own client.
+/// Sends one call to a broker socket and returns the reply line, waiting up
+/// to [`REPLY_TIMEOUT`] for it. For the owner side and tests; a Launch uses
+/// its own client.
 pub fn call(socket: &Path, token: &str, op: &str, verb: &str) -> io::Result<String> {
     let mut conn = UnixStream::connect(socket)?;
-    conn.set_read_timeout(Some(READ_TIMEOUT))?;
+    conn.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    conn.set_read_timeout(Some(REPLY_TIMEOUT))?;
     conn.write_all(format!("{token} {op} {verb}\n").as_bytes())?;
     let mut reply = String::new();
     BufReader::new(conn.take(MAX_LINE)).read_line(&mut reply)?;

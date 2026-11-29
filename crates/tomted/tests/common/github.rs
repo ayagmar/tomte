@@ -8,6 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,8 @@ use tomte_core::intent::{Intent, IntentEvent, SerialKey};
 use tomted::Engine;
 use tomted::forge::ForgeConfig;
 use tomted::gitbroker::{BrokerConfig, IntentLog};
+use tomted::store::Submission;
+use tomted::trusted::CandidatePolicy;
 
 use super::Hold;
 
@@ -35,6 +38,11 @@ pub enum CreateMode {
     CreateTwiceThenStall,
     /// Stall without creating anything.
     StallWithoutCreate,
+    /// Create the PR into another base than asked and answer 201 (a forge
+    /// or proxy that rewrote the request).
+    WrongBase,
+    /// Answer 422 without creating anything.
+    Reject,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +112,13 @@ impl MockGitHub {
 
     pub fn prs(&self) -> Vec<MockPr> {
         self.state.lock().unwrap().prs.clone()
+    }
+
+    /// A human retargets PR `number` to `base`.
+    pub fn retarget(&self, number: u64, base: &str) {
+        let mut state = self.state.lock().unwrap();
+        let pr = state.prs.iter_mut().find(|p| p.number == number).unwrap();
+        pr.base_ref = base.to_owned();
     }
 
     /// A human merges PR `number` at its current head.
@@ -176,13 +191,18 @@ impl MockGitHub {
             state.posts += 1;
             state.mode
         };
-        if branch_head(&self.remote, &head).is_none() {
+        if branch_head(&self.remote, &head).is_none() || mode == CreateMode::Reject {
             return Some((422, json!({"message": "Validation Failed"})));
         }
+        let base = if mode == CreateMode::WrongBase {
+            "release".to_owned()
+        } else {
+            base
+        };
         let copies = match mode {
-            CreateMode::Normal | CreateMode::CreateThenStall => 1,
+            CreateMode::Normal | CreateMode::CreateThenStall | CreateMode::WrongBase => 1,
             CreateMode::CreateTwiceThenStall => 2,
-            CreateMode::StallWithoutCreate => 0,
+            CreateMode::StallWithoutCreate | CreateMode::Reject => 0,
         };
         let mut created = None;
         for _ in 0..copies {
@@ -198,7 +218,7 @@ impl MockGitHub {
             });
             created = Some(number);
         }
-        if mode == CreateMode::Normal {
+        if matches!(mode, CreateMode::Normal | CreateMode::WrongBase) {
             return Some((201, self.one(created.unwrap()).unwrap()));
         }
         thread::sleep(STALL);
@@ -332,6 +352,7 @@ pub fn broker_config(
             token: None,
             timeout: forge_timeout,
         },
+        policy: CandidatePolicy::default(),
         push_timeout,
         quiescence_wait: Duration::from_secs(5),
     }
@@ -371,19 +392,29 @@ pub fn remote_ref(remote: &Path, launch: &LaunchId) -> RefValue {
     }
 }
 
-/// The journal of the fixture: an engine, optionally holding `journal`
-/// calls the way a wedged SQLite writer would.
+/// The journal of the fixture: an engine, optionally holding one
+/// `Crossing` journal write (the last durable write before an ordering
+/// point) the way a wedged SQLite writer would.
 #[derive(Debug)]
 pub struct HeldLog {
     pub engine: Mutex<Engine>,
     pub hold: Hold,
+    /// Which crossing write to hold: 1 is the push's, 2 the PR's.
+    hold_at: Option<usize>,
+    crossings: AtomicUsize,
 }
 
 impl HeldLog {
-    pub fn new(engine: Engine, hold: Hold) -> Self {
+    pub fn new(engine: Engine, hold_at: Option<usize>) -> Self {
         Self {
             engine: Mutex::new(engine),
-            hold,
+            hold: if hold_at.is_some() {
+                Hold::armed()
+            } else {
+                Hold::default()
+            },
+            hold_at,
+            crossings: AtomicUsize::new(0),
         }
     }
 
@@ -397,12 +428,22 @@ impl HeldLog {
 }
 
 impl IntentLog for HeldLog {
-    fn journal(&self, intent: Intent, events: &[IntentEvent]) -> tomted::Result<Intent> {
-        self.hold.pass();
-        self.engine.journal(intent, events)
+    fn journal_push(&self, intent: Intent, submission: Submission) -> tomted::Result<Intent> {
+        self.engine.journal_push(intent, submission)
+    }
+
+    fn journal_pr(&self, intent: Intent, push_op: &OpId) -> tomted::Result<Intent> {
+        self.engine.journal_pr(intent, push_op)
     }
 
     fn record(&self, op: &OpId, event: &IntentEvent) -> tomted::Result<Intent> {
+        if event == &IntentEvent::CrossingJournaled {
+            let n = self.crossings.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.hold_at == Some(n) {
+                // The write is held before it commits, as SQLite would.
+                self.hold.pass();
+            }
+        }
         self.engine.record(op, event)
     }
 
@@ -416,5 +457,13 @@ impl IntentLog for HeldLog {
 
     fn latest(&self, key: &SerialKey) -> tomted::Result<Option<Intent>> {
         IntentLog::latest(&self.engine, key)
+    }
+
+    fn submission(&self, push_op: &OpId) -> tomted::Result<Option<Submission>> {
+        self.engine.submission(push_op)
+    }
+
+    fn submissions(&self, launch: &LaunchId) -> tomted::Result<Vec<Submission>> {
+        self.engine.submissions(launch)
     }
 }

@@ -24,13 +24,15 @@ use tomte_core::intent::{
 use tomted::broker::{self, BROKER_SOCKET, Broker};
 use tomted::fence::{DispatchPhase, FenceTable};
 use tomted::forge::{self, GitHub};
-use tomted::gitbroker::GitBroker;
+use tomted::gitbroker::{GitBroker, IntentLog as _};
 use tomted::manifest::LaunchDirs;
 use tomted::supervisor::LAUNCHES_DIR;
+use tomted::trusted::CandidatePolicy;
 use tomted::{Config, Engine, workspace};
 
 struct Fixture {
     _tmp: TempDir,
+    home: PathBuf,
     remote: PathBuf,
     work: PathBuf,
     launch: LaunchId,
@@ -45,12 +47,30 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str, push_timeout: Duration, forge_timeout: Duration) -> Self {
+        Self::with(
+            tag,
+            push_timeout,
+            forge_timeout,
+            None,
+            CandidatePolicy::default(),
+        )
+    }
+
+    /// A fixture whose journal holds the `hold_at`-th crossing write, with
+    /// candidate rules `policy`.
+    fn with(
+        tag: &str,
+        push_timeout: Duration,
+        forge_timeout: Duration,
+        hold_at: Option<usize>,
+        policy: CandidatePolicy,
+    ) -> Self {
         let tmp = TempDir::new(tag);
         let repo = fixture_repo(tmp.path());
         let remote = bare_remote(tmp.path(), &repo);
         let home = tmp.path().join("state");
         let engine = Engine::open(Config::new(home.clone(), repo.clone())).unwrap();
-        let log = Arc::new(HeldLog::new(engine, Hold::default()));
+        let log = Arc::new(HeldLog::new(engine, hold_at));
         let fences = FenceTable::at_startup();
         let launch = launch_id("B");
         let token = fences.issue_token(&launch, GEN).unwrap();
@@ -58,14 +78,9 @@ impl Fixture {
         let dirs = LaunchDirs::new(&home.join(LAUNCHES_DIR), &launch);
         workspace::create("/usr/bin/git".as_ref(), &repo, &dirs).unwrap();
         let github = MockGitHub::start(&remote);
-        let broker = Arc::new(
-            GitBroker::new(
-                broker_config(&home, &remote, &github, push_timeout, forge_timeout),
-                log.clone(),
-                Arc::clone(&fences),
-            )
-            .unwrap(),
-        );
+        let mut config = broker_config(&home, &remote, &github, push_timeout, forge_timeout);
+        config.policy = policy;
+        let broker = Arc::new(GitBroker::new(config, log.clone(), Arc::clone(&fences)).unwrap());
         let socket = dirs.sock.join(BROKER_SOCKET);
         let bound = Broker::bind(
             socket.clone(),
@@ -76,6 +91,7 @@ impl Fixture {
         .unwrap();
         Self {
             _tmp: tmp,
+            home,
             remote,
             work: dirs.work,
             launch,
@@ -260,22 +276,31 @@ fn scenario_7b_absent_or_ambiguous_lookup_stays_unknown() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Merge {
+    Matching,
+    ModifiedHead,
+    Retargeted,
+}
+
 /// Scenario 9: a submitted candidate is prepared for a human; (a) the human
 /// merges the exact prepared head: `LandedMatchingCandidate`, Attempt
 /// `Succeeded`; (b) the head is changed and merged before the next poll:
 /// `LandedModifiedExternally`, Attempt `Parked(LandedDifferentHead)`, never
-/// crediting the stale candidate. Catches a landing judged by PR state or
-/// merge commit instead of the merged head.
+/// crediting the stale candidate; (c) the PR is retargeted to another base
+/// and merged at the prepared head: also `LandedModifiedExternally`. Catches
+/// a landing judged by PR state, merge commit or head alone instead of the
+/// merged head on the evaluated target.
 #[test]
 fn scenario_9_human_merge_of_matching_and_modified_head() {
-    for modified in [false, true] {
+    for merge in [Merge::Matching, Merge::ModifiedHead, Merge::Retargeted] {
         let fx = Fixture::new("s9", SLOW, SLOW);
         let candidate = commit(&fx.work, "feature.txt", "feature\n");
         let reply = fx.submit(&candidate);
         assert!(reply.starts_with("ok "), "{reply}");
         let (push, pr) = (reply_op(&reply, "push"), reply_op(&reply, "pr"));
 
-        let evaluated = fx.broker.candidate_evaluated(&push, &pr).unwrap();
+        let evaluated = fx.broker.candidate_evaluated(&push).unwrap();
         assert_eq!(evaluated.pr_head_oid, candidate);
         assert_eq!(evaluated.pr_number, PrNumber(1));
         let change = Change::drafting()
@@ -301,7 +326,10 @@ fn scenario_9_human_merge_of_matching_and_modified_head() {
             forge::observe_change(&forge, change.state(), ObservedAt(1)).unwrap(),
             None
         );
-        if modified {
+        if merge == Merge::Retargeted {
+            fx.github.retarget(1, "release");
+        }
+        if merge == Merge::ModifiedHead {
             // Someone pushes another head to the PR branch, then a human
             // merges before Tomte polls again.
             let other = commit(&fx.work, "other.txt", "changed by a human\n");
@@ -324,10 +352,10 @@ fn scenario_9_human_merge_of_matching_and_modified_head() {
             .apply(AttemptEvent::ChangeObserved, &view(&landed))
             .unwrap()
             .attempt;
-        if modified {
+        if merge != Merge::Matching {
             assert!(
                 matches!(landed.state(), ChangeState::LandedModifiedExternally { .. }),
-                "{:?}",
+                "{merge:?}: {:?}",
                 landed.state()
             );
             assert_eq!(
@@ -345,6 +373,293 @@ fn scenario_9_human_merge_of_matching_and_modified_head() {
     }
 }
 
+/// Critical ordering (ADR-0002 §4): a stop that lands while the last journal
+/// write before an ordering point is held (a wedged SQLite writer) refuses
+/// that effect once the write completes. Held at the push's crossing: no
+/// push, no PR request. Held at the PR's crossing: the push applied before
+/// the stop, but no PR request. Catches a gate crossed before a durable
+/// write the effect then waits on.
+#[test]
+fn stop_during_the_crossing_write_dispatches_nothing() {
+    for hold_at in [1, 2] {
+        let fx = Fixture::with("xw", SLOW, SLOW, Some(hold_at), CandidatePolicy::default());
+        let candidate = commit(&fx.work, "feature.txt", "feature\n");
+        let fx = Arc::new(fx);
+        let submit = {
+            let fx = Arc::clone(&fx);
+            let candidate = candidate.clone();
+            std::thread::spawn(move || fx.submit(&candidate))
+        };
+        fx.log.hold.wait_entered(SLOW);
+        let in_flight = fx.fences.fence(&fx.launch, GEN);
+        assert!(in_flight.is_empty(), "{in_flight:?}");
+        fx.log.hold.release();
+        let reply = submit.join().unwrap();
+        assert_eq!(reply, "refused fenced", "hold {hold_at}");
+        assert_eq!(fx.github.posts(), 0, "hold {hold_at}");
+        let fenced = IntentState::ObservedNotApplied(
+            tomte_core::intent::NotAppliedBasis::FencedBeforeDispatch(
+                tomte_core::fence::FenceRefusal::Fenced,
+            ),
+        );
+        let submission = only_submission(&fx);
+        let push = fx.log.get(&submission.push_op);
+        if hold_at == 1 {
+            assert_eq!(push.state(), &fenced);
+            assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::Absent);
+            assert_eq!(submission.pr_op, None);
+        } else {
+            assert_eq!(
+                push.state(),
+                &IntentState::ObservedApplied(AppliedBasis::PushReportedOk)
+            );
+            assert_eq!(fx.state(submission.pr_op.as_ref().unwrap()), fenced);
+        }
+        assert!(fx.fences.in_flight(&fx.launch).is_empty());
+        assert!(pins(&fx).is_empty(), "{:?}", pins(&fx));
+    }
+}
+
+/// ADR-0002 §3 candidate rules, checked on `base..candidate` before anything
+/// is journaled or pushed: a protected path, too many files, too much new
+/// content. Each is answered with its bare code, leaves no submission, no
+/// pin, no remote branch and no PR request. An object the Launch does not
+/// have is answered with a bare code too, never Git's stderr. Catches a
+/// candidate validated by ancestry alone, and Git output echoed to the
+/// Launch.
+#[test]
+fn candidate_rules_refuse_before_push() {
+    let policy = CandidatePolicy {
+        forbidden_paths: vec![".github/".into(), "deploy".into()],
+        max_changed_files: 2,
+        max_diff_bytes: 64,
+    };
+    type Change = fn(&std::path::Path);
+    let cases: [(&str, Change); 5] = [
+        ("forbidden-path", |work| {
+            std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+            std::fs::write(work.join(".github/workflows/ci.yml"), "x\n").unwrap();
+        }),
+        ("forbidden-path", |work| {
+            std::fs::create_dir_all(work.join("deploy")).unwrap();
+            std::fs::write(work.join("deploy/prod.sh"), "x\n").unwrap();
+        }),
+        ("too-many-files", |work| {
+            for name in ["a", "b", "c"] {
+                std::fs::write(work.join(name), "x\n").unwrap();
+            }
+        }),
+        ("diff-too-large", |work| {
+            std::fs::write(work.join("big.txt"), "x".repeat(65)).unwrap();
+        }),
+        ("import-failed", |_| {}),
+    ];
+    for (code, change) in cases {
+        let fx = Fixture::with("rules", SLOW, SLOW, None, policy.clone());
+        let candidate = if code == "import-failed" {
+            Oid::parse(&"ab".repeat(20)).unwrap()
+        } else {
+            change(&fx.work);
+            git(&fx.work, &["add", "-A"]);
+            git(&fx.work, &["commit", "--quiet", "-m", code]);
+            head(&fx.work)
+        };
+        assert_eq!(fx.submit(&candidate), format!("error {code}"));
+        assert_eq!(
+            remote_ref(&fx.remote, &fx.launch),
+            RefValue::Absent,
+            "{code}"
+        );
+        assert!(
+            fx.log.engine.submissions(&fx.launch).unwrap().is_empty(),
+            "{code}"
+        );
+        assert!(pins(&fx).is_empty(), "{code}: {:?}", pins(&fx));
+        assert_eq!(fx.github.posts(), 0, "{code}");
+    }
+    // Within the rules the same fixture submits.
+    let fx = Fixture::with("rules-ok", SLOW, SLOW, None, policy);
+    let candidate = commit(&fx.work, "small.txt", "small\n");
+    assert!(fx.submit(&candidate).starts_with("ok "));
+}
+
+/// The Launch's branch already exists on the remote (a human or another
+/// tool created it): the broker never leases over it. Answered
+/// `branch-exists`, nothing journaled, the branch untouched. Catches a lease
+/// on whatever the remote currently holds.
+#[test]
+fn existing_branch_is_never_overwritten() {
+    let fx = Fixture::new("brx", SLOW, SLOW);
+    let human = commit(&fx.work, "human.txt", "a human's work\n");
+    git(
+        &fx.work,
+        &[
+            "push",
+            "--quiet",
+            fx.remote.to_str().unwrap(),
+            &format!("{human}:refs/heads/tomte/{}", fx.launch),
+        ],
+    );
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    assert_eq!(fx.submit(&candidate), "error branch-exists");
+    assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::At(human));
+    assert!(fx.log.engine.submissions(&fx.launch).unwrap().is_empty());
+    assert_eq!(fx.github.posts(), 0);
+}
+
+/// One candidate per Launch, kept in SQLite: a PR creation the forge
+/// rejects leaves the applied push and its submission; submitting the same
+/// candidate again resumes at the PR step (no second push) with a PR intent
+/// that supersedes the rejected one; once it is open, the same submission
+/// is answered from the journal and another candidate is refused. The
+/// evaluated candidate comes from SQLite after every trusted-repository pin
+/// is gone. Catches an applied push stranded without its PR, a second push
+/// over the first, and evidence that depends on trusted-repository refs.
+#[test]
+fn applied_push_resumes_at_the_pr_step() {
+    let fx = Fixture::new("resume", SLOW, SLOW);
+    fx.github.set_mode(CreateMode::Reject);
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let first = fx.submit(&candidate);
+    assert!(first.ends_with(" not-created"), "{first}");
+    let push = reply_op(&first, "push");
+    let rejected = reply_op(&first, "pr");
+    assert_eq!(
+        remote_ref(&fx.remote, &fx.launch),
+        RefValue::At(candidate.clone())
+    );
+
+    fx.github.set_mode(CreateMode::Normal);
+    let second = fx.submit(&candidate);
+    assert!(second.starts_with(&format!("ok push={push} ")), "{second}");
+    let pr = reply_op(&second, "pr");
+    assert_ne!(pr, rejected);
+    assert_eq!(fx.log.get(&pr).supersedes(), Some(&rejected));
+    assert_eq!(fx.github.posts(), 2);
+    assert_eq!(journal_events(&fx, &push).len(), 3, "pushed once");
+
+    assert_eq!(fx.submit(&candidate), second, "answered from the journal");
+    let other = commit(&fx.work, "other.txt", "other\n");
+    assert_eq!(fx.submit(&other), "error candidate-already-submitted");
+    assert_eq!(
+        remote_ref(&fx.remote, &fx.launch),
+        RefValue::At(candidate.clone())
+    );
+    assert_eq!(fx.github.posts(), 2);
+
+    assert!(pins(&fx).is_empty(), "{:?}", pins(&fx));
+    let evaluated = fx.broker.candidate_evaluated(&push).unwrap();
+    assert_eq!(evaluated.pr_head_oid, candidate);
+    assert_eq!(evaluated.pr_number, PrNumber(1));
+    assert_eq!(evaluated.target_ref.as_str(), "refs/heads/main");
+    let base = branch_head(&fx.remote, "main").unwrap();
+    assert_eq!(evaluated.target_base_oid.as_str(), base);
+}
+
+/// A 201 whose PR is not this intent's (here: another base) is not credited:
+/// the intent is `AmbiguousError` and reconciled by lookup, which finds no
+/// marked PR into the intended base, so it stays unknown. Catches PR
+/// evidence bound by head object alone.
+#[test]
+fn pr_answer_for_another_base_is_not_credited() {
+    let fx = Fixture::new("wrongbase", SLOW, SLOW);
+    fx.github.set_mode(CreateMode::WrongBase);
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("unknown "), "{reply}");
+    let pr = reply_op(&reply, "pr");
+    assert_eq!(
+        fx.state(&pr),
+        unknown_after(UnknownCause::AmbiguousError, 1)
+    );
+    assert_eq!(fx.github.posts(), 1);
+}
+
+/// Recovery talks only to what the intent journaled: after the owner points
+/// the daemon at another remote, an unknown push is refused before any
+/// probe, so nothing is recorded and no credential leaves for the new
+/// target. A token is only accepted for HTTPS endpoints. Catches recovery
+/// that sends today's credentials to yesterday's target, and a bearer token
+/// sent in clear.
+#[test]
+fn recovery_is_bound_to_the_journaled_remote() {
+    let fx = Fixture::new("bound", QUICK, SLOW);
+    remote_hook(&fx.remote, "pre-receive", "sleep 30");
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("unknown push="), "{reply}");
+    let push = reply_op(&reply, "push");
+    let probes = fx.log.get(&push).last_probe();
+
+    let elsewhere = fx.home.join("elsewhere.git");
+    git(
+        &fx.home,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            fx.remote.to_str().unwrap(),
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    let config = broker_config(&fx.home, &elsewhere, &fx.github, SLOW, SLOW);
+    let moved = GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).unwrap();
+    std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
+    assert!(moved.reconcile(&push).is_err());
+    assert_eq!(fx.log.get(&push).last_probe(), probes, "no probe recorded");
+
+    let token_file = fx.home.join("token");
+    std::fs::write(&token_file, "secret\n").unwrap();
+    let mut config = broker_config(&fx.home, &fx.remote, &fx.github, SLOW, SLOW);
+    config.forge.token = Some(tomted::forge::ForgeToken::from_file(&token_file).unwrap());
+    assert!(
+        GitHub::new(config.forge.clone()).is_err(),
+        "token over http://"
+    );
+    assert!(
+        GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).is_err(),
+        "token with a non-HTTPS remote"
+    );
+}
+
+/// The one submission journaled in the fixture.
+fn only_submission(fx: &Fixture) -> tomted::store::Submission {
+    let mut all = fx.log.engine.submissions(&fx.launch).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+/// The trusted repository's candidate pins.
+fn pins(fx: &Fixture) -> Vec<String> {
+    let out = std::process::Command::new("/usr/bin/git")
+        .arg("--git-dir")
+        .arg(fx.home.join("broker/trusted.git"))
+        .args(["for-each-ref", "--format=%(refname)", "refs/tomte/"])
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The clone's `HEAD` commit.
+fn head(work: &std::path::Path) -> Oid {
+    let out = std::process::Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(work)
+        .args(["rev-parse", "HEAD"])
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    Oid::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap()
+}
+
 /// The journaled events of `op`, in order.
 fn journal_events(fx: &Fixture, op: &tomte_core::ids::OpId) -> Vec<IntentEvent> {
     let db = rusqlite_path(fx);
@@ -359,9 +674,5 @@ fn journal_events(fx: &Fixture, op: &tomte_core::ids::OpId) -> Vec<IntentEvent> 
 }
 
 fn rusqlite_path(fx: &Fixture) -> PathBuf {
-    fx.work
-        .ancestors()
-        .find(|p| p.ends_with("state"))
-        .unwrap()
-        .join(tomted::engine::DB_FILE)
+    fx.home.join(tomted::engine::DB_FILE)
 }

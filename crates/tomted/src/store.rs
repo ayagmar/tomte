@@ -22,12 +22,14 @@ use crate::task::TaskSpec;
 
 mod launches;
 mod recording;
+pub(crate) mod submissions;
 
 pub use launches::state_label;
 pub use recording::{
     Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
     gap_reason_text, guard_structured, guard_text, guard_value,
 };
+pub use submissions::Submission;
 
 /// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
 /// applied migrations are never edited, only appended to.
@@ -178,6 +180,24 @@ CREATE TABLE replay_capsules (
     sealed_at      INTEGER NOT NULL,
     UNIQUE (subject, body)
 ) STRICT;
+",
+    r"
+-- S1-09: one row per broker submission, written in the transaction that
+-- journals its push intent. It keeps the evidence the Change's evaluated
+-- candidate needs (tree, target ref and base), so nothing depends on
+-- trusted-repository refs, and it links the push to its PR intent.
+CREATE TABLE submissions (
+    push_op     TEXT PRIMARY KEY REFERENCES intents(op_id),
+    launch_id   TEXT NOT NULL,
+    candidate   TEXT NOT NULL,
+    tree_oid    TEXT NOT NULL,
+    target_ref  TEXT NOT NULL,
+    target_base TEXT NOT NULL,
+    pr_op       TEXT UNIQUE REFERENCES intents(op_id),
+    created_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX submissions_by_launch ON submissions (launch_id, created_at);
 ",
 ];
 
@@ -331,6 +351,21 @@ impl Store {
     /// Journals `intent` and its first `events` in one transaction, after
     /// the core journal admission rule (per-ref serialization) accepts it.
     pub fn journal(&mut self, intent: Intent, events: &[IntentEvent], now: u64) -> Result<Intent> {
+        self.journal_with(intent, events, now, |_| Ok(()))
+    }
+
+    /// [`Self::journal`], running `effects` in the same transaction after the
+    /// intent is inserted.
+    pub fn journal_with<F>(
+        &mut self,
+        intent: Intent,
+        events: &[IntentEvent],
+        now: u64,
+        effects: F,
+    ) -> Result<Intent>
+    where
+        F: FnOnce(&Connection) -> Result<()>,
+    {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -383,6 +418,7 @@ impl Store {
             current = append(&tx, &current, seq, event, now)?;
             seq = seq.saturating_add(1);
         }
+        effects(&tx)?;
         tx.commit()?;
         Ok(current)
     }
@@ -891,7 +927,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

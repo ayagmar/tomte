@@ -125,8 +125,16 @@ pub struct GitHub {
 }
 
 impl GitHub {
-    /// A client for `config`. The repository must be `owner/name`.
+    /// A client for `config`. The repository must be `owner/name`, and a
+    /// token is only accepted with an `https://` API base: plain `http://`
+    /// is for unauthenticated loopback tests.
     pub fn new(config: ForgeConfig) -> Result<Self> {
+        if config.token.is_some() && !config.api_base.starts_with("https://") {
+            return Err(Error::Invalid(format!(
+                "a forge token is only sent over HTTPS; {} is not an https:// URL",
+                config.api_base
+            )));
+        }
         let owner = match config.repo.as_str().split_once('/') {
             Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
                 owner.to_owned()

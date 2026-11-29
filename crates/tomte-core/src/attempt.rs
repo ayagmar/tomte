@@ -126,7 +126,7 @@ pub enum AttemptRefusal {
     NotValidInState,
     /// An owned Launch is not terminal yet.
     LaunchesNotTerminal,
-    /// An owned intent is `Pending`, `Executing` or `OutcomeUnknown`.
+    /// An owned intent is `Pending`, `Crossing`, `Executing` or `OutcomeUnknown`.
     IntentsUnresolved,
     /// No owned intent is `OutcomeUnknown`.
     NoAmbiguousIntent,

@@ -76,10 +76,7 @@ fn applied(target: IntentTarget, op: &str) -> Intent {
     let i = dispatched(op, target);
     let evidence = match i.target() {
         IntentTarget::RemotePush { .. } => SuccessEvidence::PushExitedOk,
-        _ => SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(CANDIDATE),
-        },
+        _ => pr_created(PR, oid(CANDIDATE)),
     };
     i.apply(&IntentEvent::AuthoritativeSuccess(evidence))
         .unwrap()
@@ -165,6 +162,18 @@ fn landing_credits_only_the_matching_head() {
             .attempt;
         assert_eq!(*next.state(), attempt_state);
     }
+}
+
+// Review finding: a PR retargeted to another base and merged there at the
+// prepared head is not the evaluated landing.
+#[test]
+fn landing_on_another_ref_is_not_credited() {
+    let mut retargeted = landing(CANDIDATE);
+    retargeted.target_ref = RefName::new("refs/heads/release").unwrap();
+    let landed = open_change()
+        .apply(&ChangeEvent::LandingObserved(retargeted))
+        .unwrap();
+    assert_eq!(landed.why().state, "LandedModifiedExternally");
 }
 
 #[test]
@@ -548,10 +557,7 @@ fn drive_intent(i: &Intent, kind: Kind, n: u8) -> Option<Intent> {
     };
     let event = match (n, kind) {
         (0, _) => IntentEvent::Dispatch(Admission::Admitted),
-        (1, Kind::Pr) => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PrCreated {
-            pr: PR,
-            head: oid(CANDIDATE),
-        }),
+        (1, Kind::Pr) => IntentEvent::AuthoritativeSuccess(pr_created(PR, oid(CANDIDATE))),
         (1, Kind::Push) => IntentEvent::AuthoritativeSuccess(SuccessEvidence::PushExitedOk),
         (2, _) => IntentEvent::TimedOut,
         (3, Kind::Pr) => return observe(i, Observation::Pr(PrLookup::NoMatch)).ok(),
@@ -1077,12 +1083,10 @@ fn swapping_in_another_candidate_after_preparing_is_not_credited() {
         candidate: oid(OID_EXT),
     };
     let pr_b = dispatched("op-pr-b", b)
-        .apply(&IntentEvent::AuthoritativeSuccess(
-            SuccessEvidence::PrCreated {
-                pr: OTHER_PR,
-                head: oid(OID_EXT),
-            },
-        ))
+        .apply(&IntentEvent::AuthoritativeSuccess(pr_created(
+            OTHER_PR,
+            oid(OID_EXT),
+        )))
         .unwrap();
     let intents_b = [applied(push_for(OID_EXT), "op-push-b"), pr_b];
     let mut candidate_b = candidate();

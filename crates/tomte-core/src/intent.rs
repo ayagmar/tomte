@@ -233,6 +233,11 @@ pub struct OwnerResolution {
 pub enum IntentState {
     /// Journaled, not dispatched.
     Pending,
+    /// Journaled as crossing the ordering point: the gate decision follows
+    /// with no durable write in between, and an admitted effect may already
+    /// be running. A fence refusal still settles it as not dispatched; a
+    /// restart cannot tell, so it makes the outcome unknown.
+    Crossing,
     /// Dispatched past the ordering point, awaiting an authoritative response.
     Executing(Reconcile),
     /// Outcome not known; reconcile or owner resolution required.
@@ -249,7 +254,7 @@ impl IntentState {
     /// Terminal states are immutable.
     pub fn is_terminal(&self) -> bool {
         match self {
-            Self::Pending | Self::Executing(_) | Self::OutcomeUnknown(_) => false,
+            Self::Pending | Self::Crossing | Self::Executing(_) | Self::OutcomeUnknown(_) => false,
             Self::ObservedApplied(_) | Self::ObservedNotApplied(_) | Self::ResolvedByOwner(_) => {
                 true
             }
@@ -259,7 +264,7 @@ impl IntentState {
     /// The settled outcome, if any.
     pub fn outcome(&self) -> Option<OwnerDecision> {
         match self {
-            Self::Pending | Self::Executing(_) | Self::OutcomeUnknown(_) => None,
+            Self::Pending | Self::Crossing | Self::Executing(_) | Self::OutcomeUnknown(_) => None,
             Self::ObservedApplied(_) => Some(OwnerDecision::Applied),
             Self::ObservedNotApplied(_) => Some(OwnerDecision::NotApplied),
             Self::ResolvedByOwner(resolution) => Some(resolution.decision),
@@ -280,6 +285,7 @@ impl IntentState {
                 ..
             }) => Some(observation),
             Self::Pending
+            | Self::Crossing
             | Self::Executing(Reconcile::Idle)
             | Self::OutcomeUnknown(_)
             | Self::ObservedApplied(_)
@@ -296,10 +302,16 @@ pub enum SuccessEvidence {
     LocalCasExitedOk,
     /// The push subprocess exited 0 and reported the branch updated.
     PushExitedOk,
-    /// The forge returned the created PR and its head object.
+    /// The forge returned the created PR with its identity and head object.
     PrCreated {
         /// The created PR.
         pr: PrNumber,
+        /// Its base repository as returned by the forge.
+        repo: Repo,
+        /// Its head branch as returned by the forge.
+        head_branch: BranchName,
+        /// Its base branch as returned by the forge.
+        base_branch: BranchName,
         /// Its head object as returned by the forge.
         head: Oid,
     },
@@ -362,6 +374,9 @@ pub enum IntentEvent {
     /// The dispatch gate's decision at the atomic ordering point
     /// (`DispatchAdmitted` when admitted).
     Dispatch(Admission),
+    /// The dispatcher is about to cross the ordering point. Journaled before
+    /// the gate, so that no durable write separates the gate from the effect.
+    CrossingJournaled,
     /// `AuthoritativeSuccess`.
     AuthoritativeSuccess(SuccessEvidence),
     /// `AuthoritativeRejection`.
@@ -523,6 +538,7 @@ impl Intent {
                 ..
             }) => Some(*pr),
             IntentState::Pending
+            | IntentState::Crossing
             | IntentState::Executing(_)
             | IntentState::OutcomeUnknown(_)
             | IntentState::ObservedApplied(_)
@@ -538,6 +554,7 @@ impl Intent {
         let last_probe = match event {
             IntentEvent::ObservationTaken { probe, .. } => *probe,
             IntentEvent::Dispatch(_)
+            | IntentEvent::CrossingJournaled
             | IntentEvent::AuthoritativeSuccess(_)
             | IntentEvent::AuthoritativeRejection(_)
             | IntentEvent::TimedOut
@@ -564,7 +581,28 @@ impl Intent {
                 ),
                 // Nothing crossed the ordering point; restart leaves it pending.
                 IntentEvent::DaemonRestarted => Ok(IntentState::Pending),
+                IntentEvent::CrossingJournaled => Ok(IntentState::Crossing),
                 IntentEvent::AuthoritativeSuccess(_)
+                | IntentEvent::AuthoritativeRejection(_)
+                | IntentEvent::TimedOut
+                | IntentEvent::AmbiguousError
+                | IntentEvent::ObservationTaken { .. }
+                | IntentEvent::ObservationCommitted
+                | IntentEvent::OwnerResolved { .. } => Err(IntentRefusal::NotValidInState),
+            },
+            IntentState::Crossing => match event {
+                IntentEvent::Dispatch(Admission::Admitted) => {
+                    Ok(IntentState::Executing(Reconcile::Idle))
+                }
+                IntentEvent::Dispatch(Admission::Refused(why)) => Ok(
+                    IntentState::ObservedNotApplied(NotAppliedBasis::FencedBeforeDispatch(*why)),
+                ),
+                // The gate may have admitted an effect that is still running.
+                IntentEvent::DaemonRestarted => {
+                    Ok(unknown(UnknownCause::DaemonRestarted, Reconcile::Idle))
+                }
+                IntentEvent::CrossingJournaled
+                | IntentEvent::AuthoritativeSuccess(_)
                 | IntentEvent::AuthoritativeRejection(_)
                 | IntentEvent::TimedOut
                 | IntentEvent::AmbiguousError
@@ -620,9 +658,9 @@ impl Intent {
                         )),
                     },
                 },
-                IntentEvent::Dispatch(_) | IntentEvent::OwnerResolved { .. } => {
-                    Err(IntentRefusal::NotValidInState)
-                }
+                IntentEvent::Dispatch(_)
+                | IntentEvent::CrossingJournaled
+                | IntentEvent::OwnerResolved { .. } => Err(IntentRefusal::NotValidInState),
             },
             IntentState::OutcomeUnknown(current) => match event {
                 // TLA `DaemonCrash`: the held observation is lost.
@@ -724,6 +762,7 @@ impl Intent {
                 // A late response after a timeout or restart is not trusted:
                 // reconcile through an observation instead.
                 IntentEvent::Dispatch(_)
+                | IntentEvent::CrossingJournaled
                 | IntentEvent::AuthoritativeSuccess(_)
                 | IntentEvent::AuthoritativeRejection(_)
                 | IntentEvent::TimedOut
@@ -760,8 +799,24 @@ impl Intent {
             (IntentTarget::RemotePush { .. }, SuccessEvidence::PushExitedOk) => {
                 Ok(AppliedBasis::PushReportedOk)
             }
-            (IntentTarget::PrCreate { candidate, .. }, SuccessEvidence::PrCreated { pr, head })
-                if head == candidate =>
+            (
+                IntentTarget::PrCreate {
+                    repo,
+                    head_branch,
+                    base_branch,
+                    candidate,
+                },
+                SuccessEvidence::PrCreated {
+                    pr,
+                    repo: found_repo,
+                    head_branch: found_head,
+                    base_branch: found_base,
+                    head,
+                },
+            ) if head == candidate
+                && found_repo == repo
+                && found_head == head_branch
+                && found_base == base_branch =>
             {
                 Ok(AppliedBasis::PrCreatedResponse(*pr))
             }

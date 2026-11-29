@@ -39,6 +39,7 @@ use crate::host::HostTools;
 use crate::manifest::ResourceLimits;
 use crate::reconcile::Deadlines;
 use crate::supervisor::{JournalEntry, LaunchSpec, Supervisor};
+use crate::trusted::CandidatePolicy;
 use crate::workspace;
 
 /// Pause between attempts to append a journal entry SQLite refused.
@@ -72,6 +73,9 @@ pub struct ForgeSettings {
     pub api_base: String,
     /// `--forge-token-file`: a file holding the API token, if any.
     pub token_file: Option<PathBuf>,
+    /// `--forbid-path` (repeatable, replacing the defaults),
+    /// `--max-changed-files`, `--max-diff-bytes`: the candidate rules.
+    pub policy: CandidatePolicy,
 }
 
 /// Budget for one forge request.
@@ -95,6 +99,7 @@ fn broker_config(home: &Path, git: &Path, forge: ForgeSettings) -> Result<Broker
                 .transpose()?,
             timeout: FORGE_TIMEOUT,
         },
+        policy: forge.policy,
         push_timeout: PUSH_TIMEOUT,
         quiescence_wait: Duration::from_secs(10),
     })
@@ -137,13 +142,16 @@ pub fn serve(config: DaemonConfig) -> Result<()> {
     thread::spawn(move || writer(engine, &entries));
     if let Some(broker) = broker {
         thread::spawn(move || match broker.reconcile_unresolved() {
-            Ok(intents) => {
-                for intent in intents {
-                    log(&format!(
-                        "reconciled {}: {}",
-                        intent.op_id(),
-                        intent.why().state
-                    ));
+            Ok(results) => {
+                for result in results {
+                    match result {
+                        Ok(intent) => log(&format!(
+                            "reconciled {}: {}",
+                            intent.op_id(),
+                            intent.why().state
+                        )),
+                        Err(err) => log(&format!("broker reconcile: {err}")),
+                    }
                 }
             }
             Err(err) => log(&format!("broker reconcile: {err}")),
@@ -340,7 +348,8 @@ fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
 /// `tomted serve` arguments: `--home H --repo R [--tool name=path]...
 /// [--scope-probe-deadline-ms N] [--reauthorization-deadline-ms N]
 /// [--remote URL --forge-repo OWNER/NAME [--base-branch B] [--forge-api URL]
-/// [--forge-token-file F]]`.
+/// [--forge-token-file F] [--forbid-path P]... [--max-changed-files N]
+/// [--max-diff-bytes N]]`.
 pub fn parse_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     helper: PathBuf,
@@ -352,6 +361,8 @@ pub fn parse_args(
     let (mut remote, mut forge_repo, mut token_file) = (None, None, None);
     let mut base_branch = "main".to_owned();
     let mut api_base = "https://api.github.com".to_owned();
+    let mut policy = CandidatePolicy::default();
+    let mut forbidden: Option<Vec<String>> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or("non-UTF-8 flag")?.to_owned();
@@ -372,6 +383,18 @@ pub fn parse_args(
             "--base-branch" => base_branch = utf8(value()?)?,
             "--forge-api" => api_base = utf8(value()?)?,
             "--forge-token-file" => token_file = Some(PathBuf::from(value()?)),
+            "--forbid-path" => forbidden.get_or_insert_default().push(utf8(value()?)?),
+            "--max-changed-files" | "--max-diff-bytes" => {
+                let n = value()?
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(format!("{flag} needs a number"))?;
+                if flag == "--max-changed-files" {
+                    policy.max_changed_files = n;
+                } else {
+                    policy.max_diff_bytes = n;
+                }
+            }
             "--tool" => {
                 let spec = value()?;
                 let spec = spec.to_str().ok_or("non-UTF-8 --tool")?;
@@ -389,6 +412,9 @@ pub fn parse_args(
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if let Some(forbidden) = forbidden {
+        policy.forbidden_paths = forbidden;
+    }
     let forge = match (remote, forge_repo) {
         (Some(remote), Some(repo)) => Some(ForgeSettings {
             remote,
@@ -396,6 +422,7 @@ pub fn parse_args(
             base_branch,
             api_base,
             token_file,
+            policy,
         }),
         (None, None) => None,
         (Some(_), None) | (None, Some(_)) => {
