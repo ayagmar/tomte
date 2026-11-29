@@ -105,6 +105,22 @@ for p in ("/usr/probe-write-test", "/etc/probe-write-test", "/probe-write-test")
     except OSError as e:
         out("system_readonly:" + p, True, err(e))
 
+# The broker directory is read-only: a Launch can connect to its socket but
+# cannot replace, redirect or remove anything there before a daemon restart.
+def broker_dir_mutation(name, fn):
+    try:
+        fn(); out("broker_dir_readonly:" + name, False, "succeeded")
+    except OSError as e:
+        out("broker_dir_readonly:" + name, True, err(e))
+
+broker_dir_mutation("create", lambda: open("/run/tomte/new", "w"))
+broker_dir_mutation("write_token", lambda: open("/run/tomte/token", "w"))
+broker_dir_mutation("unlink_socket", lambda: os.unlink("/run/tomte/broker.sock"))
+broker_dir_mutation("rename_socket", lambda: os.rename("/run/tomte/broker.sock", "/run/tomte/moved"))
+broker_dir_mutation("symlink", lambda: os.symlink("/work", "/run/tomte/link"))
+broker_dir_mutation("chmod_socket", lambda: os.chmod("/run/tomte/broker.sock", 0o777))
+out("broker_dir_intact", sorted(os.listdir("/run/tomte")) == ["broker.sock", "token"], sorted(os.listdir("/run/tomte")))
+
 if role == "B":
     # Resources Launch A must not reach.
     key = cfg["shm_key"]

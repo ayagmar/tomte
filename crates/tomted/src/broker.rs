@@ -4,7 +4,8 @@
 //! The socket lives in the Launch's private socket directory, which is bound
 //! into that Launch's sandbox only. Each call is one line,
 //! `<token-hex> <op-id> <verb>`, answered with one line: `ok <detail>`,
-//! `refused <reason>` or `error <detail>`. A call runs:
+//! `refused <reason>`, `error <detail>` or `unknown <detail>`. At most
+//! [`MAX_CONNECTIONS`] are served at once. A call runs:
 //!
 //! 1. an early token and fence check;
 //! 2. [`Dispatcher::prepare`], the pre-dispatch work (journaling, which may
@@ -23,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -40,6 +41,10 @@ pub const TOKEN_FILE: &str = "token";
 const MAX_LINE: u64 = 512;
 /// A client that sends nothing for this long is dropped.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections served at once per Launch. Their threads run in the daemon,
+/// outside the Launch's cgroup, so a Launch cannot open more; extra
+/// connections are answered `refused busy` and closed by the acceptor.
+pub const MAX_CONNECTIONS: usize = 4;
 
 /// One parsed broker call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,19 @@ pub struct BrokerCall {
     pub verb: String,
 }
 
+/// How a dispatched call ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatched {
+    /// The effect is authoritatively applied.
+    Applied(String),
+    /// The effect authoritatively did not happen.
+    Rejected(String),
+    /// Timeout, lost response or ambiguous error: the call stays listed as
+    /// an unknown outcome until an authoritative observer settles it
+    /// ([`FenceTable::settle`]).
+    Unknown(String),
+}
+
 /// Carries out broker calls. S1-09 supplies the Git and forge broker.
 pub trait Dispatcher: Send + Sync + fmt::Debug {
     /// Work before the ordering point. An error answers `error` and
@@ -59,7 +77,7 @@ pub trait Dispatcher: Send + Sync + fmt::Debug {
     fn prepare(&self, call: &BrokerCall) -> Result<(), String>;
     /// The external call; runs only after the call crossed the ordering
     /// point.
-    fn dispatch(&self, call: &BrokerCall) -> Result<String, String>;
+    fn dispatch(&self, call: &BrokerCall) -> Dispatched;
     /// The fence refused the call at the ordering point after `prepare`
     /// ran: nothing was dispatched.
     fn refused(&self, call: &BrokerCall, refusal: GateRefusal);
@@ -75,8 +93,8 @@ impl Dispatcher for NoBrokerOps {
         Err("no broker operations are available yet".into())
     }
 
-    fn dispatch(&self, _call: &BrokerCall) -> Result<String, String> {
-        Err("no broker operations are available yet".into())
+    fn dispatch(&self, _call: &BrokerCall) -> Dispatched {
+        Dispatched::Rejected("no broker operations are available yet".into())
     }
 
     fn refused(&self, _call: &BrokerCall, _refusal: GateRefusal) {}
@@ -107,15 +125,26 @@ impl Broker {
         fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
         let closing = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closing);
+        let active = Arc::new(AtomicUsize::new(0));
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(conn) = conn else { continue };
+                let Ok(mut conn) = conn else { continue };
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = conn.set_write_timeout(Some(Duration::from_millis(100)));
+                    let _ = conn.write_all(b"refused busy\n");
+                    continue;
+                }
+                let slot = Slot(Arc::clone(&active));
                 let (launch, fences, dispatcher) =
                     (launch.clone(), Arc::clone(&fences), Arc::clone(&dispatcher));
-                thread::spawn(move || serve(conn, &launch, &fences, dispatcher.as_ref()));
+                thread::spawn(move || {
+                    serve(conn, &launch, &fences, dispatcher.as_ref());
+                    drop(slot);
+                });
             }
         });
         Ok(Self { socket, closing })
@@ -124,6 +153,15 @@ impl Broker {
     /// The socket path on the host.
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+}
+
+/// One of [`MAX_CONNECTIONS`], released when its connection ends.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -203,11 +241,17 @@ fn answer(
             return format!("refused {}", refusal.as_str());
         }
     };
-    let result = dispatcher.dispatch(&call);
-    drop(crossed);
-    match result {
-        Ok(detail) => format!("ok {detail}"),
-        Err(err) => format!("error {err}"),
+    match dispatcher.dispatch(&call) {
+        Dispatched::Applied(detail) => {
+            crossed.settled();
+            format!("ok {detail}")
+        }
+        Dispatched::Rejected(detail) => {
+            crossed.settled();
+            format!("error {detail}")
+        }
+        // Dropping the ticket unsettled keeps the call listed as unknown.
+        Dispatched::Unknown(detail) => format!("unknown {detail}"),
     }
 }
 

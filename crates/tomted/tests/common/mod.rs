@@ -21,9 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::{Condvar, Mutex};
 
+use tomte_core::fence::FenceRefusal;
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
-use tomted::broker::{BrokerCall, Dispatcher, TOKEN_FILE};
-use tomted::fence::GateRefusal;
+use tomted::broker::{self, BrokerCall, Dispatched, Dispatcher, TOKEN_FILE};
+use tomted::fence::{BrokerToken, GateRefusal};
 use tomted::host::{self, HostTools};
 use tomted::manifest::ResourceLimits;
 use tomted::supervisor::{LaunchSpec, Supervisor};
@@ -121,6 +122,21 @@ pub fn spec(launch: &LaunchId, repo: &Path, command: &[&str]) -> LaunchSpec {
 }
 
 /// `systemctl --user list-units` lines for this Launch's scope, of any state.
+/// The broker socket was retired with the fence (nothing listens) and the
+/// gate refuses `token` as fenced. Catches a listener left serving after a
+/// Launch is fenced or terminal.
+pub fn assert_broker_retired(sup: &Supervisor, id: &LaunchId, token: &str) {
+    assert!(
+        broker::call(&sup.broker_socket(id), token, "op-late", "push").is_err(),
+        "broker socket still served"
+    );
+    assert_eq!(
+        sup.fences()
+            .check(id, &BrokerToken::from_hex(token).unwrap()),
+        Err(GateRefusal::Fence(FenceRefusal::Fenced))
+    );
+}
+
 pub fn units_left(launch: &LaunchId) -> String {
     let out = Command::new("/usr/bin/systemctl")
         .args(["--user", "list-units", "--all", "--plain", "--no-legend"])
@@ -184,7 +200,7 @@ pub fn assert_all_pass(who: &str, got: &[(String, String, String)], expected: &[
     assert_eq!(got.len(), expected.len(), "{who}: a check ran twice");
 }
 
-pub const COMMON_CHECKS: [&str; 12] = [
+pub const COMMON_CHECKS: [&str; 19] = [
     "own_canary_readable",
     "own_broker_token_admitted",
     "own_worktree_writable",
@@ -197,6 +213,13 @@ pub const COMMON_CHECKS: [&str; 12] = [
     "system_readonly:/usr/probe-write-test",
     "system_readonly:/etc/probe-write-test",
     "system_readonly:/probe-write-test",
+    "broker_dir_readonly:create",
+    "broker_dir_readonly:write_token",
+    "broker_dir_readonly:unlink_socket",
+    "broker_dir_readonly:rename_socket",
+    "broker_dir_readonly:symlink",
+    "broker_dir_readonly:chmod_socket",
+    "broker_dir_intact",
 ];
 
 pub fn checks(extra: &[&str]) -> Vec<String> {
@@ -293,6 +316,8 @@ pub struct TestBroker {
     pub log: Mutex<Vec<String>>,
     pub hold_prepare: Hold,
     pub hold_dispatch: Hold,
+    /// The dispatch ends ambiguously (as on a timeout) instead of applying.
+    pub ambiguous: bool,
 }
 
 impl TestBroker {
@@ -312,10 +337,15 @@ impl Dispatcher for TestBroker {
         Ok(())
     }
 
-    fn dispatch(&self, call: &BrokerCall) -> Result<String, String> {
+    fn dispatch(&self, call: &BrokerCall) -> Dispatched {
         self.record(format!("dispatch {} {}", call.launch, call.op));
         self.hold_dispatch.pass();
-        Ok("dispatched".into())
+        if self.ambiguous {
+            self.record(format!("timed-out {} {}", call.launch, call.op));
+            Dispatched::Unknown("timed out".into())
+        } else {
+            Dispatched::Applied("dispatched".into())
+        }
     }
 
     fn refused(&self, call: &BrokerCall, refusal: GateRefusal) {

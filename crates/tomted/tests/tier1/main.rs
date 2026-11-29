@@ -40,7 +40,6 @@ use common::*;
 use tomte_core::fence::FenceEntry;
 use tomte_core::launch::LaunchIncident;
 use tomte_core::launch::{ExitRecord, FailureReason, LaunchState};
-use tomted::broker;
 use tomted::host::HostTools;
 use tomted::supervisor::{LaunchError, ScopeCleanup, Supervisor, UnitState, unit_state};
 
@@ -293,11 +292,8 @@ fn scenario_5_two_simultaneous_launches_are_isolated() {
             format!("dispatch {b_id} own-op"),
         ])
     );
-    // B's token is revoked with B: refused on its own socket.
-    assert_eq!(
-        broker::call(&sup.broker_socket(&b_id), &b_token, "late-op", "probe").unwrap(),
-        "refused fenced"
-    );
+    // B's token is revoked with B, and its socket retired.
+    assert_broker_retired(&sup, &b_id, &b_token);
 }
 
 /// Round trip through the built-in PTY and `tomte attach`: input typed into
@@ -441,10 +437,7 @@ fn normal_exit_revokes_and_reaps_descendants() {
     );
     assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
     assert_eq!(units_left(&id), "");
-    assert_eq!(
-        broker::call(&sup.broker_socket(&id), &token, "op-late", "push").unwrap(),
-        "refused fenced"
-    );
+    assert_broker_retired(&sup, &id, &token);
 }
 
 /// Major regression: a descriptor the daemon inherited without close-on-exec

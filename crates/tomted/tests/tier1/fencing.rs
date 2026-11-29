@@ -2,12 +2,13 @@
 //! with a real Launch calling its own broker socket from inside the sandbox.
 
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use tomte_core::fence::FenceEntry;
-use tomte_core::ids::OpId;
+use tomte_core::ids::{LaunchId, OpId};
 use tomte_core::launch::{FailureReason, LaunchState};
-use tomted::broker;
+use tomted::fence::DispatchPhase;
 use tomted::supervisor::{ScopeStop, Supervisor};
 
 use crate::common::*;
@@ -84,18 +85,22 @@ fn scenario_10a_fence_wins_queued_call_is_refused() {
     );
 }
 
-/// Scenario 10b, dispatch wins: the call crossed the ordering point and is
-/// still in its external call when the stop lands. The stop still fences
-/// and reaps the scope, and reports the call separately as an unknown
-/// external outcome; once fenced, the same token is refused. Catches a stop
-/// that waits on the in-flight call, or reports it as settled.
+/// Scenario 10b, dispatch wins, and the call then ends ambiguously during
+/// teardown: it crossed the ordering point and is still in its external call
+/// when the stop lands, and times out while the scope is being reaped. The
+/// stop fences and reaps the scope, and reports the call separately as an
+/// unknown external outcome; it stays unknown (also to a second stop) until
+/// an authoritative settle. Catches a stop that waits on the in-flight call,
+/// takes its snapshot after the scope I/O, or treats a timed-out dispatch as
+/// settled.
 #[test]
-fn scenario_10b_dispatch_wins_stop_reports_outcome_unknown() {
+fn scenario_10b_dispatch_wins_ambiguous_outcome_stays_unknown() {
     require_tier1();
     let tmp = TempDir::new("s10b");
     let repo = fixture_repo(tmp.path());
     let broker = Arc::new(TestBroker {
         hold_dispatch: Hold::armed(),
+        ambiguous: true,
         ..TestBroker::default()
     });
     let sup = Supervisor::new(tools(), tmp.path().join("state"))
@@ -112,28 +117,88 @@ fn scenario_10b_dispatch_wins_stop_reports_outcome_unknown() {
     let token = token(&sup, &id);
     broker.hold_dispatch.wait_entered(HOLD_WAIT);
 
+    // Time the call out while the stop is reaping: once the scope is
+    // being stopped, before the report is built.
+    let releaser = {
+        let (broker, id) = (Arc::clone(&broker), id.clone());
+        thread::spawn(move || {
+            wait_for("scope stopping", HOLD_WAIT, || !scope_active(&id));
+            broker.hold_dispatch.release();
+        })
+    };
     let report = sup.stop(&id).unwrap();
+    releaser.join().unwrap();
     assert!(report.fenced, "{report:?}");
     assert_eq!(report.scope, ScopeStop::Reaped, "{report:?}");
     assert_eq!(report.outcomes_unknown, vec![OpId::new("op-b")]);
     assert_eq!(units_left(&id), "");
-    assert_eq!(
-        broker::call(&sup.broker_socket(&id), &token, "op-c", "push").unwrap(),
-        "refused fenced"
-    );
+    assert_broker_retired(&sup, &id, &token);
 
-    broker.hold_dispatch.release();
-    wait_for("in-flight call to finish", HOLD_WAIT, || {
-        sup.fences().in_flight(&id).is_empty()
+    wait_for("dispatch to time out", HOLD_WAIT, || {
+        broker.calls().contains(&format!("timed-out {id} op-b"))
     });
+    let unknown = sup.fences().in_flight(&id);
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!(unknown[0].phase, DispatchPhase::OutcomeUnknown);
     assert_eq!(
-        broker.calls(),
-        vec![format!("dispatch {id} op-b"), format!("prepare {id} op-b")]
+        sup.stop(&id).unwrap().outcomes_unknown,
+        vec![OpId::new("op-b")]
     );
+    assert!(sup.fences().settle(&id, &OpId::new("op-b")));
+    assert!(sup.stop(&id).unwrap().outcomes_unknown.is_empty());
+
     let out = launch.wait().unwrap();
     assert_eq!(
         out.launch.state(),
         LaunchState::Failed(FailureReason::Stopped)
     );
     assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
+}
+
+fn scope_active(id: &LaunchId) -> bool {
+    std::process::Command::new("/usr/bin/systemctl")
+        .args(["--user", "is-active", "--quiet"])
+        .arg(format!("tomte-launch-{id}-*.scope"))
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Major regression: a stop that lands while the spawn is between durable
+/// registration and scope creation (the launcher is running, no unit exists
+/// yet) waits for the launcher instead of reporting `already-gone`, and no
+/// scope can appear after the report. Catches a stop that trusts "unit
+/// absent" while a pending spawn is still creating the scope.
+#[test]
+fn stop_during_pending_spawn_waits_for_the_launcher() {
+    require_tier1();
+    let tmp = TempDir::new("spawn");
+    let repo = fixture_repo(tmp.path());
+    let ctl = tmp.path().join("ctl");
+    let mut tools = tools();
+    tools.setsid = crate::restart::pausing_setsid(&ctl);
+    let sup = Supervisor::new(tools, tmp.path().join("state")).unwrap();
+    let id = launch_id("Ps");
+    let prepared = sup
+        .prepare(spec(&id, &repo, &["/bin/sh", "-c", "exec sleep 600"]))
+        .unwrap();
+    let spawner = thread::spawn(move || prepared.spawn().map(|_| ()));
+    wait_for("paused launcher", HOLD_WAIT, || {
+        crate::restart::paused_pids(&ctl).len() == 1
+    });
+    let pid = crate::restart::paused_pids(&ctl).remove(0);
+
+    let report = sup.stop(&id).unwrap();
+    assert!(report.fenced, "{report:?}");
+    assert_eq!(report.scope, ScopeStop::Reaped, "{report:?}");
+    // The launcher is dead (a zombie at most) when the stop returns.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    assert!(
+        stat.is_empty() || stat.contains(") Z "),
+        "launcher still running: {stat}"
+    );
+    // A launcher that survived the stop would create the scope now.
+    std::fs::write(ctl.join("go"), "").unwrap();
+    assert!(spawner.join().unwrap().is_err());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(units_left(&id), "");
 }

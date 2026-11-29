@@ -5,9 +5,11 @@
 //! The mutex is the single ordering point. [`FenceTable::cross`] checks the
 //! token and the rule and records the dispatch as in flight in one critical
 //! section; [`FenceTable::fence`] records the fence in another. So every
-//! dispatch either crossed before the fence, and is still listed in
-//! [`FenceTable::in_flight`] until it finishes (its external outcome is
-//! unknown to a stop), or is refused. The lock is never held across I/O.
+//! dispatch either crossed before the fence, and is listed by
+//! [`FenceTable::in_flight`] until its outcome is authoritatively known, or
+//! is refused. A dispatch that ends ambiguously (timeout, lost response)
+//! stays listed as `OutcomeUnknown` until [`FenceTable::settle`]. The lock
+//! is never held across I/O.
 //!
 //! Tokens live only in memory. A fresh table, created on every daemon start,
 //! knows no token and no authorization, so every pre-restart token is denied.
@@ -25,8 +27,10 @@ use tomte_core::ids::{Generation, LaunchId, OpId};
 const TOKEN_BYTES: usize = 32;
 
 /// A Launch's bearer token for its broker socket: 32 bytes from the kernel
-/// CSPRNG, bound to one `(launch, generation)`. `Debug` never prints it.
-#[derive(Clone, PartialEq, Eq)]
+/// CSPRNG, bound to one `(launch, generation)`. It has no `PartialEq`: the
+/// only comparison is constant-time, inside the gate. `Debug` never prints
+/// it.
+#[derive(Clone)]
 pub struct BrokerToken([u8; TOKEN_BYTES]);
 
 impl BrokerToken {
@@ -65,13 +69,9 @@ impl BrokerToken {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Compares without an early exit, so timing does not reveal a prefix.
+    /// Compares in constant time, so timing does not reveal a prefix.
     fn matches(&self, other: &Self) -> bool {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+        constant_time_eq::constant_time_eq_32(&self.0, &other.0)
     }
 }
 
@@ -104,7 +104,18 @@ impl GateRefusal {
     }
 }
 
-/// A dispatch that crossed the ordering point and has not finished.
+/// Where a crossed dispatch stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchPhase {
+    /// The external call is running.
+    Dispatching,
+    /// The call ended without an authoritative outcome (timeout, lost
+    /// response, ambiguous error); kept until [`FenceTable::settle`].
+    OutcomeUnknown,
+}
+
+/// A dispatch that crossed the ordering point and whose outcome is not
+/// authoritatively known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InFlight {
     /// The Launch it was made for.
@@ -113,6 +124,8 @@ pub struct InFlight {
     pub generation: Generation,
     /// Its correlation key.
     pub op: OpId,
+    /// Where it stands.
+    pub phase: DispatchPhase,
 }
 
 #[derive(Debug, Default)]
@@ -195,7 +208,8 @@ impl FenceTable {
     }
 
     /// The ordering point, immediately before an external dispatch. An
-    /// admitted call stays in flight until the returned ticket drops.
+    /// admitted call stays listed until [`Crossed::settled`]; a ticket
+    /// dropped any other way leaves it `OutcomeUnknown`.
     pub fn cross(
         self: &Arc<Self>,
         launch: &LaunchId,
@@ -212,15 +226,28 @@ impl FenceTable {
                 launch: launch.clone(),
                 generation,
                 op,
+                phase: DispatchPhase::Dispatching,
             },
         );
         Ok(Crossed {
             table: Arc::clone(self),
             ticket,
+            settled: false,
         })
     }
 
-    /// Calls for `launch` that crossed and have not finished.
+    /// An authoritative observer settled `op`'s unknown outcome: it is no
+    /// longer reported. Returns whether an entry was removed.
+    pub fn settle(&self, launch: &LaunchId, op: &OpId) -> bool {
+        let mut inner = self.lock();
+        let before = inner.in_flight.len();
+        inner.in_flight.retain(|_, f| {
+            !(&f.launch == launch && &f.op == op && f.phase == DispatchPhase::OutcomeUnknown)
+        });
+        inner.in_flight.len() != before
+    }
+
+    /// Calls for `launch` that crossed and whose outcome is not known.
     pub fn in_flight(&self, launch: &LaunchId) -> Vec<InFlight> {
         in_flight_for(&self.lock(), launch)
     }
@@ -240,16 +267,31 @@ fn in_flight_for(inner: &Inner, launch: &LaunchId) -> Vec<InFlight> {
         .collect()
 }
 
-/// A dispatch past the ordering point. Dropping it marks it finished.
+/// A dispatch past the ordering point. [`Crossed::settled`] records an
+/// authoritative outcome; dropping it otherwise marks the outcome unknown.
 #[derive(Debug)]
 pub struct Crossed {
     table: Arc<FenceTable>,
     ticket: u64,
+    settled: bool,
+}
+
+impl Crossed {
+    /// The dispatcher knows the outcome authoritatively (applied, or
+    /// rejected before any effect): the call is no longer listed.
+    pub fn settled(mut self) {
+        self.settled = true;
+        self.table.lock().in_flight.remove(&self.ticket);
+    }
 }
 
 impl Drop for Crossed {
     fn drop(&mut self) {
-        self.table.lock().in_flight.remove(&self.ticket);
+        if !self.settled
+            && let Some(f) = self.table.lock().in_flight.get_mut(&self.ticket)
+        {
+            f.phase = DispatchPhase::OutcomeUnknown;
+        }
     }
 }
 
@@ -316,33 +358,57 @@ mod tests {
         assert_eq!(restarted.check(&launch, &old), Err(GateRefusal::BadToken));
     }
 
+    fn ops(list: Vec<InFlight>) -> Vec<(OpId, DispatchPhase)> {
+        list.into_iter().map(|f| (f.op, f.phase)).collect()
+    }
+
     /// Dispatch wins: a call past the ordering point when the fence lands
-    /// is reported by the fence, and leaves the set when it finishes.
-    /// Catches a stop report that cannot see an in-flight external call.
+    /// is reported by the fence, and leaves the set once settled. A call
+    /// that ended ambiguously before the fence is reported too, and stays
+    /// until an authoritative settle. Catches a stop report that cannot see
+    /// an in-flight or ambiguous external call.
     #[test]
-    fn fence_reports_the_call_still_in_flight() {
+    fn fence_reports_running_and_ambiguous_calls_until_settled() {
         let (table, launch, token) = authorized("D");
-        let done = table.cross(&launch, &token, OpId::new("done")).unwrap();
-        drop(done);
+        table
+            .cross(&launch, &token, OpId::new("done"))
+            .unwrap()
+            .settled();
+        drop(
+            table
+                .cross(&launch, &token, OpId::new("timed-out"))
+                .unwrap(),
+        );
         let running = table.cross(&launch, &token, OpId::new("running")).unwrap();
-        let unknown: Vec<OpId> = table
-            .fence(&launch, GEN)
-            .into_iter()
-            .map(|f| f.op)
-            .collect();
-        assert_eq!(unknown, vec![OpId::new("running")]);
+        assert_eq!(
+            ops(table.fence(&launch, GEN)),
+            [
+                (OpId::new("timed-out"), DispatchPhase::OutcomeUnknown),
+                (OpId::new("running"), DispatchPhase::Dispatching),
+            ]
+        );
         drop(running);
+        assert_eq!(
+            ops(table.in_flight(&launch)),
+            [
+                (OpId::new("timed-out"), DispatchPhase::OutcomeUnknown),
+                (OpId::new("running"), DispatchPhase::OutcomeUnknown),
+            ]
+        );
+        assert!(table.settle(&launch, &OpId::new("timed-out")));
+        assert!(table.settle(&launch, &OpId::new("running")));
         assert!(table.in_flight(&launch).is_empty());
     }
 
     #[test]
     fn token_hex_round_trips_and_rejects_garbage() {
         let token = BrokerToken::generate().unwrap();
-        assert_eq!(BrokerToken::from_hex(&token.to_hex()), Some(token.clone()));
-        assert_ne!(BrokerToken::generate().unwrap(), token);
-        assert_eq!(BrokerToken::from_hex("zz"), None);
-        assert_eq!(BrokerToken::from_hex(&"g".repeat(64)), None);
-        assert_eq!(BrokerToken::from_hex(&"+f".repeat(32)), None);
+        let parsed = BrokerToken::from_hex(&token.to_hex()).unwrap();
+        assert!(parsed.matches(&token));
+        assert!(!BrokerToken::generate().unwrap().matches(&token));
+        assert!(BrokerToken::from_hex("zz").is_none());
+        assert!(BrokerToken::from_hex(&"g".repeat(64)).is_none());
+        assert!(BrokerToken::from_hex(&"+f".repeat(32)).is_none());
     }
 
     /// Racing callers against one fence, over many interleavings: every
@@ -376,7 +442,7 @@ mod tests {
                                 }
                                 let still = table.in_flight(&launch).iter().any(|f| f.op == op);
                                 assert!(still, "admitted call missing from in-flight set");
-                                drop(crossed);
+                                crossed.settled();
                                 Some(op)
                             }
                             Err(refusal) => {

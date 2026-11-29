@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
 
 use crate::control::{
-    CONTROL_DIR, MAX_REQUEST, error_json, owner_socket, report_json, status_json, stop_socket,
+    CONTROL_DIR, MAX_REQUEST, StopAnswer, error_json, owner_socket, status_json, stop_socket,
 };
 use crate::engine::{Config, Engine};
 use crate::error::{Error, Result, io_at};
@@ -76,29 +76,63 @@ pub fn serve(config: DaemonConfig) -> Result<()> {
             .map_err(io_at(&home))?
             .with_journal(journal),
     );
-    for launch in &restarted {
-        sup.adopt(launch.clone()).map_err(io_at(&home))?;
-    }
     thread::spawn(move || writer(engine, &entries));
 
+    // The stop socket serves before any Launch is adopted or any file a
+    // Launch could have touched is rebound, so nothing below can keep it
+    // from coming up.
     let control_dir = home.join(CONTROL_DIR);
     workspace::private_dir(&control_dir).map_err(io_at(&control_dir))?;
     let stop = bind(&stop_socket(&home))?;
-    let owner = bind(&owner_socket(&home))?;
     {
-        let (sup, repo) = (Arc::clone(&sup), repo.clone());
-        thread::spawn(move || accept(&stop, &sup, &repo, stop_request));
+        let sup = Arc::clone(&sup);
+        thread::spawn(move || serve_stop(&stop, &sup));
     }
-    for launch in restarted {
+    for (launch, unit) in &restarted {
+        // The Launch is adopted (stoppable) even when its broker rebind fails.
+        if let Err(err) = sup.adopt(launch.clone(), unit.clone()) {
+            log(&format!(
+                "{}: broker socket not rebound: {err}",
+                launch.id()
+            ));
+        }
+    }
+    for (launch, _) in restarted {
+        if launch.state().is_terminal() {
+            continue;
+        }
         let sup = Arc::clone(&sup);
         thread::spawn(move || match sup.reconcile(launch.id(), deadlines) {
             Ok(state) => log(&format!("reconciled {}: {state:?}", launch.id())),
             Err(err) => log(&format!("reconcile {}: {err}", launch.id())),
         });
     }
+    let owner = bind(&owner_socket(&home))?;
     log(&format!("serving {}", home.display()));
-    accept(&owner, &sup, &repo, owner_request);
+    for conn in owner.incoming() {
+        let Ok(conn) = conn else { continue };
+        let (sup, repo) = (Arc::clone(&sup), repo.clone());
+        // A start waits for the sandbox to come up, so each runs apart.
+        thread::spawn(move || {
+            let _ = answer(conn, |line| owner_request(line, &sup, &repo));
+        });
+    }
     Ok(())
+}
+
+/// How long the stop loop waits on one client's request line or answer.
+const STOP_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The stop socket's loop, on its own thread from startup: one request at a
+/// time, served on this thread, so the stop path never needs a new thread
+/// or anything another component holds.
+fn serve_stop(listener: &UnixListener, sup: &Supervisor) {
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        let _ = conn.set_read_timeout(Some(STOP_CLIENT_TIMEOUT));
+        let _ = conn.set_write_timeout(Some(STOP_CLIENT_TIMEOUT));
+        let _ = answer(conn, |line| stop_request(line, sup));
+    }
 }
 
 /// Binds an owner socket (`0600`), replacing the file a killed daemon left:
@@ -113,38 +147,23 @@ fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-type Handler = fn(&str, &Supervisor, &Path) -> Value;
-
-fn accept(listener: &UnixListener, sup: &Arc<Supervisor>, repo: &Path, handler: Handler) {
-    for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
-        let (sup, repo) = (Arc::clone(sup), repo.to_path_buf());
-        thread::spawn(move || {
-            let _ = answer(conn, &sup, &repo, handler);
-        });
-    }
-}
-
-fn answer(conn: UnixStream, sup: &Supervisor, repo: &Path, handler: Handler) -> io::Result<()> {
+fn answer(conn: UnixStream, handler: impl FnOnce(&str) -> Value) -> io::Result<()> {
     let mut writer = conn.try_clone()?;
     let mut line = String::new();
     BufReader::new(conn.take(MAX_REQUEST)).read_line(&mut line)?;
-    let reply = handler(line.trim_end(), sup, repo);
+    let reply = handler(line.trim_end());
     writer.write_all(format!("{reply}\n").as_bytes())
 }
 
 /// The stop socket: memory and `systemctl` only, never the engine.
-fn stop_request(line: &str, sup: &Supervisor, _repo: &Path) -> Value {
+fn stop_request(line: &str, sup: &Supervisor) -> Value {
     let mut words = line.split_ascii_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("stop"), Some(id), None) => match sup.stop(&LaunchId::new(id)) {
-            Ok(report) => json!({ "reports": [report_json(&report)] }),
+            Ok(report) => StopAnswer::reports([&report]).to_json(),
             Err(err) => error_json(err),
         },
-        (Some("stop-all"), None, None) => {
-            let reports: Vec<Value> = sup.stop_all().iter().map(report_json).collect();
-            json!({ "reports": reports })
-        }
+        (Some("stop-all"), None, None) => StopAnswer::reports(&sup.stop_all()).to_json(),
         (Some("status"), None, None) => {
             let launches: Vec<Value> = sup.launches().iter().map(status_json).collect();
             json!({ "launches": launches })

@@ -31,6 +31,8 @@ use tomte_core::intent::{
 };
 use tomte_core::launch::{Launch, LaunchEvent};
 
+use crate::supervisor::may_have_scope;
+
 use crate::codec::ref_value_out;
 use crate::error::{Error, Result, io_at};
 use crate::git::Git;
@@ -627,15 +629,21 @@ impl Engine {
     }
 
     /// The restart step for Launches: every non-terminal Launch receives
-    /// `DaemonRestarted`, durably, and is returned for the supervisor to
-    /// adopt and probe.
-    pub fn restart_launches(&mut self) -> Result<Vec<Launch>> {
-        let open = self.store.open_launches()?;
-        let mut restarted = Vec::with_capacity(open.len());
-        for launch in open {
-            let after = self.record_launch_event(launch.id(), LaunchEvent::DaemonRestarted)?;
-            if !after.state().is_terminal() {
-                restarted.push(after);
+    /// `DaemonRestarted`, durably. Each Launch that may still have a scope
+    /// (non-terminal, or `Failed(ReapUnconfirmed)`, including one a crash
+    /// during `Reaping` just produced) is returned with its recorded scope
+    /// unit for the supervisor to adopt.
+    pub fn restart_launches(&mut self) -> Result<Vec<(Launch, String)>> {
+        let stoppable = self.store.stoppable_launches()?;
+        let mut restarted = Vec::with_capacity(stoppable.len());
+        for (launch, unit) in stoppable {
+            let after = if launch.state().is_terminal() {
+                launch
+            } else {
+                self.record_launch_event(launch.id(), LaunchEvent::DaemonRestarted)?
+            };
+            if may_have_scope(after.state()) {
+                restarted.push((after, unit));
             }
         }
         Ok(restarted)

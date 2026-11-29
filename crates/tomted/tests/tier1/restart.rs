@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tomte_core::ids::LaunchId;
 use tomted::broker::{self, BROKER_SOCKET, TOKEN_FILE};
 use tomted::control;
+use tomted::supervisor::state_home_tag;
 
 use crate::common::*;
 
@@ -118,20 +119,21 @@ impl Drop for Scopes {
         for id in &self.0 {
             let _ = Command::new("/usr/bin/systemctl")
                 .args(["--user", "stop"])
-                .arg(format!("tomte-launch-{id}.scope"))
+                .arg(format!("tomte-launch-{id}-*.scope"))
                 .status();
         }
     }
 }
 
-fn unit(id: &LaunchId) -> String {
-    format!("tomte-launch-{id}.scope")
+/// The scope unit `id` gets under the state home `home`.
+fn unit(home: &Path, id: &LaunchId) -> String {
+    format!("tomte-launch-{id}-{}.scope", state_home_tag(home).unwrap())
 }
 
 fn scope_active(id: &LaunchId) -> bool {
     Command::new("/usr/bin/systemctl")
         .args(["--user", "is-active", "--quiet"])
-        .arg(unit(id))
+        .arg(format!("tomte-launch-{id}-*.scope"))
         .status()
         .unwrap()
         .success()
@@ -145,6 +147,7 @@ fn read_token(home: &Path, id: &LaunchId) -> String {
     fs::read_to_string(sock_dir(home, id).join(TOKEN_FILE)).unwrap()
 }
 
+/// The broker's answer, or `unbound` once its socket was retired.
 fn broker_call(home: &Path, id: &LaunchId, token: &str) -> String {
     broker::call(
         &sock_dir(home, id).join(BROKER_SOCKET),
@@ -152,7 +155,7 @@ fn broker_call(home: &Path, id: &LaunchId, token: &str) -> String {
         "op-after",
         "push",
     )
-    .unwrap()
+    .unwrap_or_else(|_| "unbound".into())
 }
 
 fn events(home: &Path, id: &LaunchId) -> Vec<String> {
@@ -178,7 +181,7 @@ fn db_state(home: &Path, id: &LaunchId) -> String {
 
 /// A `systemctl` that reports `unit` as `activating` forever, so the
 /// restarted daemon can neither verify it live nor gone.
-fn hiding_systemctl(dir: &Path, hidden: &LaunchId) -> PathBuf {
+fn hiding_systemctl(dir: &Path, home: &Path, hidden: &LaunchId) -> PathBuf {
     let path = dir.join("systemctl-hiding");
     fs::write(
         &path,
@@ -186,7 +189,7 @@ fn hiding_systemctl(dir: &Path, hidden: &LaunchId) -> PathBuf {
             "#!/bin/sh\ncase \"$*\" in *show*{unit}*) \
              printf 'LoadState=loaded\\nActiveState=activating\\n'; exit 0;; esac\n\
              exec /usr/bin/systemctl \"$@\"\n",
-            unit = unit(hidden)
+            unit = unit(home, hidden)
         ),
     )
     .unwrap();
@@ -196,7 +199,7 @@ fn hiding_systemctl(dir: &Path, hidden: &LaunchId) -> PathBuf {
 
 /// A `setsid` that records its pid in `ctl` and waits for `ctl/go`, so the
 /// daemon has registered the Launch in SQLite but no scope exists yet.
-fn pausing_setsid(ctl: &Path) -> PathBuf {
+pub(crate) fn pausing_setsid(ctl: &Path) -> PathBuf {
     fs::create_dir_all(ctl).unwrap();
     let path = ctl.join("setsid");
     fs::write(
@@ -214,7 +217,7 @@ fn pausing_setsid(ctl: &Path) -> PathBuf {
     path
 }
 
-fn paused_pids(ctl: &Path) -> Vec<String> {
+pub(crate) fn paused_pids(ctl: &Path) -> Vec<String> {
     fs::read_dir(ctl)
         .unwrap()
         .filter_map(|e| {
@@ -273,7 +276,7 @@ fn scenario_8a_restart_between_registration_and_spawn() {
     // The scope came up under its deterministic name while tomted was down.
     let mut stand_in = Command::new("/usr/bin/systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
-        .arg(unit(&live))
+        .arg(unit(&home, &live))
         .args(["--", "/usr/bin/sleep", "600"])
         .spawn()
         .unwrap();
@@ -284,7 +287,7 @@ fn scenario_8a_restart_between_registration_and_spawn() {
         &repo,
         &[
             "--tool".into(),
-            tool("systemctl", &hiding_systemctl(tmp.path(), &hidden)),
+            tool("systemctl", &hiding_systemctl(tmp.path(), &home, &hidden)),
             "--scope-probe-deadline-ms".into(),
             "4000".into(),
             "--reauthorization-deadline-ms".into(),
@@ -378,7 +381,7 @@ fn scenario_8b_restart_during_steady_state() {
     }
     let stopped = Command::new("/usr/bin/systemctl")
         .args(["--user", "stop"])
-        .arg(unit(&gone))
+        .arg(unit(&home, &gone))
         .status()
         .unwrap();
     assert!(stopped.success());
@@ -389,7 +392,7 @@ fn scenario_8b_restart_during_steady_state() {
         &repo,
         &[
             "--tool".into(),
-            tool("systemctl", &hiding_systemctl(tmp.path(), &hidden)),
+            tool("systemctl", &hiding_systemctl(tmp.path(), &home, &hidden)),
             "--scope-probe-deadline-ms".into(),
             "8000".into(),
             "--reauthorization-deadline-ms".into(),
@@ -407,9 +410,10 @@ fn scenario_8b_restart_during_steady_state() {
     );
     assert_eq!(daemon.state(&hidden), "Unreachable(RestartWhileRunning)");
     // Every pre-restart token is denied: the gone Launch is fenced by its
-    // revoke, the other two were never authorized by this daemon.
+    // revoke, which retired its socket; the other two were never authorized
+    // by this daemon.
     let expected = [
-        "refused fenced",
+        "unbound",
         "refused not-authorized",
         "refused not-authorized",
     ];
@@ -497,7 +501,7 @@ fn scenario_11_stop_with_wedged_sqlite_then_restart() {
         started.elapsed()
     );
     assert!(!scope_active(&id));
-    assert_eq!(broker_call(&home, &id, &token), "refused fenced");
+    assert_eq!(broker_call(&home, &id, &token), "unbound");
     assert_eq!(daemon.launch(&id)["fence"], format!("fenced:{}", GEN.0));
     // Give the writer time to try; it cannot get past the lock.
     thread::sleep(Duration::from_secs(1));
@@ -518,9 +522,73 @@ fn scenario_11_stop_with_wedged_sqlite_then_restart() {
     let daemon = Daemon::start(&home, &repo, &[]);
     daemon.wait_state(&id, "ExitedReportPending(ScopeGone)");
     assert_eq!(daemon.launch(&id)["fence"], format!("fenced:{}", GEN.0));
-    assert_eq!(broker_call(&home, &id, &token), "refused fenced");
+    assert_eq!(broker_call(&home, &id, &token), "unbound");
     assert_eq!(
         events(&home, &id),
         ["ScopeSpawned", "DaemonRestarted", "ScopeConfirmedGone"]
     );
+}
+
+/// Major regression: `tomted` is killed while a stop is reaping a scope that
+/// ignores SIGTERM. The restart replays `Reaping` + `DaemonRestarted` as the
+/// terminal `Failed(ReapUnconfirmed)`; the Launch must stay known to the
+/// stop path, its unit recorded, and `tomte stop` must still confirm the
+/// scope gone. Catches a restart that drops terminal Launches whose scope
+/// was never confirmed gone, leaving `tomte stop` to answer "unknown launch".
+#[test]
+fn reap_unconfirmed_launch_is_stoppable_after_restart() {
+    require_tier1();
+    let tmp = TempDir::new("s5r");
+    let repo = fixture_repo(tmp.path());
+    let home = tmp.path().join("home");
+    let id = launch_id("R");
+    let _scopes = Scopes(vec![id.clone()]);
+
+    let daemon = Daemon::start(&home, &repo, &[]);
+    daemon.start_launch(
+        &id,
+        "trap '' HUP TERM; touch /work/up; while :; do sleep 1; done",
+    );
+    let up = home.join("launches").join(id.as_str()).join("work/up");
+    wait_for("launch up", SETTLE, || up.exists());
+    let unit = daemon.launch(&id)["scope_unit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(unit, self::unit(&home, &id));
+    // The stop blocks in the SIGTERM grace; tomted dies under it.
+    let mut stop = Command::new(tomte_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["stop", id.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("StopRequested durable", SETTLE, || {
+        events(&home, &id).iter().any(|e| e == "StopRequested")
+    });
+    daemon.kill();
+    let _ = stop.wait();
+
+    let daemon = Daemon::start(&home, &repo, &[]);
+    assert_eq!(daemon.state(&id), "Failed(ReapUnconfirmed)");
+    assert_eq!(daemon.launch(&id)["scope_unit"], unit.as_str());
+    let out = Command::new(tomte_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["stop", id.as_str(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = &answer["reports"][0];
+    assert_eq!(report["launch"], id.as_str(), "{answer}");
+    assert_eq!(report["fenced"], true, "{answer}");
+    assert!(
+        report["scope"] == "reaped" || report["scope"] == "already-gone",
+        "{answer}"
+    );
+    assert!(!scope_active(&id));
+    assert_eq!(units_left(&id), "");
 }

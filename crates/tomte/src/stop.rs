@@ -5,8 +5,8 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use serde_json::Value;
-use tomted::control;
+use tomted::control::{self, StopAnswer, StopReportWire};
+use tomted::supervisor::ScopeStop;
 
 /// Sends the stop and prints what was fenced, what stopped and which
 /// external outcomes stay unknown. Exits 0 only when every Launch is fenced
@@ -22,7 +22,7 @@ pub fn run(home: &Path, launch: Option<&str>, json: bool) -> ExitCode {
         Err(err) => {
             eprintln!(
                 "tomte: stop: cannot reach tomted at {}: {err}\n\
-                 tomte: if tomted is dead, stop a scope with `systemctl --user stop tomte-launch-<id>.scope`",
+                 tomte: if tomted is dead, stop a scope with `systemctl --user stop 'tomte-launch-<id>-*.scope'`",
                 socket.display()
             );
             return ExitCode::FAILURE;
@@ -31,44 +31,28 @@ pub fn run(home: &Path, launch: Option<&str>, json: bool) -> ExitCode {
     if json {
         println!("{answer}");
     }
-    if let Some(err) = answer.get("error").and_then(Value::as_str) {
-        eprintln!("tomte: stop: {err}");
-        return ExitCode::FAILURE;
-    }
-    let reports = answer
-        .get("reports")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let reports = match serde_json::from_value::<StopAnswer>(answer) {
+        Ok(StopAnswer::Reports { reports }) => reports,
+        Ok(StopAnswer::Error { error }) => {
+            eprintln!("tomte: stop: {error}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("tomte: stop: unreadable answer from tomted: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut clean = true;
+    if let Some(id) = launch
+        && !(reports.len() == 1 && reports.iter().all(|r| r.launch == id))
+    {
+        eprintln!("tomte: stop: tomted did not report on launch {id}");
+        clean = false;
+    }
     for report in &reports {
-        let field = |name: &str| report.get(name).cloned().unwrap_or(Value::Null);
-        let id = field("launch");
-        let id = id.as_str().unwrap_or("?");
-        let fenced = field("fenced").as_bool() == Some(true);
-        let scope = field("scope");
-        let scope = scope.as_str().unwrap_or("unknown");
-        let unknown: Vec<String> = field("outcomes_unknown")
-            .as_array()
-            .map(|ops| {
-                ops.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        clean &= fenced && scope != "unconfirmed";
+        clean &= report.clean();
         if !json {
-            println!("{id}: fenced: {}", if fenced { "yes" } else { "NO" });
-            println!("{id}: scope: {scope}");
-            println!(
-                "{id}: external outcomes unknown: {}",
-                if unknown.is_empty() {
-                    "none".to_owned()
-                } else {
-                    unknown.join(", ")
-                }
-            );
+            print_report(report);
         }
     }
     if clean {
@@ -76,4 +60,21 @@ pub fn run(home: &Path, launch: Option<&str>, json: bool) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn print_report(report: &StopReportWire) {
+    let id = &report.launch;
+    println!("{id}: fenced: {}", if report.fenced { "yes" } else { "NO" });
+    let scope = match report.scope {
+        ScopeStop::Reaped => "reaped",
+        ScopeStop::AlreadyGone => "already-gone",
+        ScopeStop::Unconfirmed => "UNCONFIRMED",
+    };
+    println!("{id}: scope: {scope}");
+    let unknown = if report.outcomes_unknown.is_empty() {
+        "none".to_owned()
+    } else {
+        report.outcomes_unknown.join(", ")
+    };
+    println!("{id}: external outcomes unknown: {unknown}");
 }

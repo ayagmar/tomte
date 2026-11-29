@@ -4,7 +4,7 @@
 
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
-use tomte_core::launch::{Launch, LaunchEvent, LaunchState};
+use tomte_core::launch::{FailureReason, Launch, LaunchEvent, LaunchState};
 
 use super::{Store, int, uint};
 use crate::error::{Error, Result};
@@ -26,6 +26,15 @@ impl Store {
                 launch.state()
             )));
         }
+        // Refused, not clamped: a clamped generation would replay as another.
+        let generation = i64::try_from(launch.generation().0).map_err(|_| {
+            Error::Invalid(format!(
+                "launch {} generation {} is above {}",
+                launch.id(),
+                launch.generation().0,
+                i64::MAX
+            ))
+        })?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -36,7 +45,7 @@ impl Store {
             params![
                 launch.id().as_str(),
                 launch.attempt().as_str(),
-                int(launch.generation().0),
+                generation,
                 scope_unit,
                 manifest,
                 state_label(launch.state()),
@@ -91,19 +100,30 @@ impl Store {
         Ok(load_launch(&self.conn, id)?.map(|(launch, _)| launch))
     }
 
-    /// Every registered Launch not in a terminal state, oldest first.
-    pub fn open_launches(&self) -> Result<Vec<Launch>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT launch_id FROM launches WHERE terminal = 0 ORDER BY rowid")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+    /// Every registered Launch that may still have a scope, with the scope
+    /// unit recorded at registration, oldest first: non-terminal, or
+    /// `Failed(ReapUnconfirmed)` (terminal, but its scope was never
+    /// confirmed gone).
+    pub fn stoppable_launches(&self) -> Result<Vec<(Launch, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT launch_id, scope_unit FROM launches
+             WHERE terminal = 0 OR state = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(
+                [state_label(LaunchState::Failed(
+                    FailureReason::ReapUnconfirmed,
+                ))],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        ids.into_iter()
-            .map(|id| {
+        rows.into_iter()
+            .map(|(id, unit)| {
                 let id = LaunchId::new(id);
-                self.launch(&id)?
-                    .ok_or_else(|| Error::NotFound(format!("launch {id}")))
+                let launch = self
+                    .launch(&id)?
+                    .ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
+                Ok((launch, unit))
             })
             .collect()
     }
@@ -126,11 +146,10 @@ fn load_launch(conn: &Connection, id: &LaunchId) -> Result<Option<(Launch, u64)>
     let Some((attempt, generation)) = row else {
         return Ok(None);
     };
-    let mut launch = Launch::registered(
-        id.clone(),
-        AttemptId::new(attempt),
-        Generation(uint(generation)),
-    );
+    let generation = u64::try_from(generation)
+        .map_err(|_| corrupt(format!("negative generation {generation}")))?;
+    let mut launch =
+        Launch::registered(id.clone(), AttemptId::new(attempt), Generation(generation));
     let mut stmt =
         conn.prepare("SELECT seq, event FROM launch_events WHERE launch_id = ?1 ORDER BY seq")?;
     let rows = stmt.query_map([id.as_str()], |r| {
@@ -249,7 +268,10 @@ mod tests {
         drop(store);
         let mut store = Store::open(&dir.path().join("t.db")).unwrap();
         assert_eq!(store.launch(a.id()).unwrap(), Some(a_mem));
-        assert_eq!(store.open_launches().unwrap(), vec![b.clone()]);
+        assert_eq!(
+            store.stoppable_launches().unwrap(),
+            vec![(b.clone(), "tomte-launch-B.scope".to_owned())]
+        );
         let restarted = store
             .record_launch_event(b.id(), LaunchEvent::DaemonRestarted, 3)
             .unwrap();
@@ -272,6 +294,49 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Admission(_)), "{err}");
         assert_eq!(store.launch(a.id()).unwrap(), Some(a));
+    }
+
+    /// Catches a generation silently clamped to `i64::MAX`, which would
+    /// replay as a different generation than the one fenced: the largest
+    /// storable value round-trips exactly, the next one is refused.
+    #[test]
+    fn generation_round_trips_at_the_boundary_and_is_refused_above_it() {
+        let (_dir, mut store) = store();
+        let max = Launch::registered(
+            LaunchId::new("M"),
+            AttemptId::new("att"),
+            Generation(i64::MAX as u64),
+        );
+        store.register_launch(&max, "um", "[]", 1).unwrap();
+        assert_eq!(store.launch(max.id()).unwrap(), Some(max));
+        for g in [i64::MAX as u64 + 1, u64::MAX] {
+            let over = Launch::registered(LaunchId::new("O"), AttemptId::new("att"), Generation(g));
+            assert!(store.register_launch(&over, "uo", "[]", 1).is_err(), "{g}");
+            assert_eq!(store.launch(over.id()).unwrap(), None);
+        }
+    }
+
+    /// A Launch whose reap was never confirmed stays stoppable after a
+    /// restart although it is terminal. Catches a restart that drops it.
+    #[test]
+    fn reap_unconfirmed_launch_stays_stoppable() {
+        let (_dir, mut store) = store();
+        let a = launch("A");
+        store.register_launch(&a, "ua", "[]", 1).unwrap();
+        for event in [
+            LaunchEvent::ScopeSpawned,
+            LaunchEvent::StopRequested,
+            LaunchEvent::DaemonRestarted,
+        ] {
+            store.record_launch_event(a.id(), event, 2).unwrap();
+        }
+        let stoppable = store.stoppable_launches().unwrap();
+        assert_eq!(stoppable.len(), 1);
+        assert_eq!(
+            stoppable[0].0.state(),
+            LaunchState::Failed(FailureReason::ReapUnconfirmed)
+        );
+        assert_eq!(stoppable[0].1, "ua");
     }
 
     #[test]

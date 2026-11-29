@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tomte_core::fence::FenceEntry;
 
@@ -56,25 +57,81 @@ pub fn request(socket: &Path, line: &str) -> io::Result<Value> {
     serde_json::from_str(&answer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// The wire name of a scope stop result.
-pub fn scope_stop_name(scope: ScopeStop) -> &'static str {
-    match scope {
-        ScopeStop::Reaped => "reaped",
-        ScopeStop::AlreadyGone => "already-gone",
-        ScopeStop::Unconfirmed => "unconfirmed",
+/// One stop report on the wire, as the daemon sends it and `tomte stop`
+/// reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopReportWire {
+    /// The Launch.
+    pub launch: String,
+    /// Its generation.
+    pub generation: u64,
+    /// The fence table holds `Fenced` for it.
+    pub fenced: bool,
+    /// The scope result.
+    pub scope: ScopeStop,
+    /// Op ids whose external outcome is unknown.
+    pub outcomes_unknown: Vec<String>,
+    /// The Launch state when the stop returned.
+    pub state: String,
+}
+
+impl StopReportWire {
+    /// Fenced, and the scope confirmed gone (`reaped` or `already-gone`).
+    pub fn clean(&self) -> bool {
+        let gone = match self.scope {
+            ScopeStop::Reaped | ScopeStop::AlreadyGone => true,
+            ScopeStop::Unconfirmed => false,
+        };
+        self.fenced && gone
     }
 }
 
-/// A stop report on the wire.
-pub fn report_json(report: &StopReport) -> Value {
-    json!({
-        "launch": report.launch.as_str(),
-        "generation": report.generation.0,
-        "fenced": report.fenced,
-        "scope": scope_stop_name(report.scope),
-        "outcomes_unknown": report.outcomes_unknown.iter().map(|op| op.as_str()).collect::<Vec<_>>(),
-        "state": state_label(report.state),
-    })
+impl From<&StopReport> for StopReportWire {
+    fn from(report: &StopReport) -> Self {
+        Self {
+            launch: report.launch.as_str().to_owned(),
+            generation: report.generation.0,
+            fenced: report.fenced,
+            scope: report.scope,
+            outcomes_unknown: report
+                .outcomes_unknown
+                .iter()
+                .map(|op| op.as_str().to_owned())
+                .collect(),
+            state: state_label(report.state),
+        }
+    }
+}
+
+/// The stop socket's answer to `stop <id>` and `stop-all`: reports, or an
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StopAnswer {
+    /// One report per Launch stopped.
+    Reports {
+        /// The reports.
+        reports: Vec<StopReportWire>,
+    },
+    /// The request failed.
+    Error {
+        /// Why.
+        error: String,
+    },
+}
+
+impl StopAnswer {
+    /// The answer for `reports`.
+    pub fn reports<'a>(reports: impl IntoIterator<Item = &'a StopReport>) -> Self {
+        Self::Reports {
+            reports: reports.into_iter().map(StopReportWire::from).collect(),
+        }
+    }
+
+    /// As one JSON value.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(error_json)
+    }
 }
 
 /// A Launch status on the wire.
@@ -83,6 +140,7 @@ pub fn status_json(status: &LaunchStatus) -> Value {
         "launch": status.launch.id().as_str(),
         "generation": status.launch.generation().0,
         "state": state_label(status.launch.state()),
+        "scope_unit": status.scope_unit,
         "fence": match status.fence {
             None => "none".to_owned(),
             Some(FenceEntry::Authorized(g)) => format!("authorized:{}", g.0),
