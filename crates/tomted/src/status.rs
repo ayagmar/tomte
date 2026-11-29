@@ -151,15 +151,38 @@ pub fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
     Ok(report)
 }
 
-/// Whether an Attempt in `state` still owns its task: a new Attempt on the
-/// same task is refused until it is `Parked`, `Succeeded` or `Exhausted`.
-pub fn holds_task(state: &AttemptState) -> bool {
-    match state {
+/// Why this Attempt still owns its task, if it does. A new Attempt on the
+/// task is refused while any earlier one may still act or still has a PR,
+/// judged on durable facts, not only the derived state: a Launch whose scope
+/// is live or never confirmed gone, an unresolved intent, or a PR that is
+/// open (its Change not terminal, or created with no Change recorded yet).
+pub fn task_hold(report: &AttemptReport) -> Option<String> {
+    let view = report.view();
+    if let Some(l) = report.launches.iter().find(|l| {
+        !l.state().is_terminal() || l.state() == LaunchState::Failed(FailureReason::ReapUnconfirmed)
+    }) {
+        return Some(format!("launch {} is {}", l.id(), state_label(l.state())));
+    }
+    if let Some(i) = view.unresolved_intents().first() {
+        return Some(format!("intent {} is unresolved", i.op_id()));
+    }
+    for s in &report.submissions {
+        let pr_open = match &s.change {
+            Some(change) => !change.state().is_terminal(),
+            None => s.pr.as_ref().is_some_and(|i| i.applied_pr().is_some()),
+        };
+        if pr_open {
+            return Some(format!("its PR for {} is open", s.submission.candidate));
+        }
+    }
+    match report.attempt.state() {
         AttemptState::Active
         | AttemptState::DrainingLaunch(_)
         | AttemptState::AwaitingReconciliation
-        | AttemptState::PreparedForHuman(_) => true,
-        AttemptState::Parked(_) | AttemptState::Succeeded | AttemptState::Exhausted => false,
+        | AttemptState::PreparedForHuman(_) => {
+            Some(format!("it is {}", report.attempt.why(&view).state))
+        }
+        AttemptState::Parked(_) | AttemptState::Succeeded | AttemptState::Exhausted => None,
     }
 }
 
@@ -437,20 +460,27 @@ mod tests {
         ])
     }
 
-    fn derived(launches: &[Launch], intents: &[Intent], setup_failed: bool) -> AttemptState {
-        let change = Change::drafting();
-        let view = AttemptView {
-            launches,
-            intents,
-            change: &change,
+    /// The report `attempt_report` would build from these facts (no
+    /// submissions).
+    fn report(launches: &[Launch], intents: &[Intent], setup_failed: bool) -> AttemptReport {
+        let mut report = AttemptReport {
+            id: AttemptId::new("att-1").unwrap(),
+            launches: launches.to_vec(),
+            submissions: Vec::new(),
+            attempt: Attempt::new(AttemptId::new("att-1").unwrap()),
+            setup_failed: setup_failed.then(|| "spawn failed".to_owned()),
+            intents: intents.to_vec(),
+            change: Change::drafting(),
         };
-        derive(
-            Attempt::new(AttemptId::new("att-1").unwrap()),
-            &view,
-            setup_failed,
-        )
-        .state()
-        .clone()
+        report.attempt = derive(report.attempt.clone(), &report.view(), setup_failed);
+        report
+    }
+
+    fn derived(launches: &[Launch], intents: &[Intent], setup_failed: bool) -> AttemptState {
+        report(launches, intents, setup_failed)
+            .attempt
+            .state()
+            .clone()
     }
 
     /// Catches an Attempt that ended without a PR staying `Active`, which
@@ -461,7 +491,8 @@ mod tests {
         assert_eq!(derived(&[], &[], true), AttemptState::Exhausted);
         // The agent exited without submitting.
         assert_eq!(derived(&[completed()], &[], false), AttemptState::Exhausted);
-        assert!(!holds_task(&AttemptState::Exhausted));
+        assert_eq!(task_hold(&report(&[], &[], true)), None);
+        assert_eq!(task_hold(&report(&[completed()], &[], false)), None);
     }
 
     /// Catches an Attempt being released while it may still act: a Launch
@@ -470,8 +501,13 @@ mod tests {
     #[test]
     fn live_or_unresolved_attempts_keep_their_task() {
         let running = launch(&[LaunchEvent::ScopeSpawned]);
-        assert_eq!(derived(&[running], &[], false), AttemptState::Active);
+        assert_eq!(
+            derived(std::slice::from_ref(&running), &[], false),
+            AttemptState::Active
+        );
+        assert!(task_hold(&report(&[running], &[], false)).is_some_and(|w| w.contains("launch")));
         assert_eq!(derived(&[], &[], false), AttemptState::Active);
+        assert!(task_hold(&report(&[], &[], false)).is_some());
         let push = IntentTarget::RemotePush {
             remote: Remote::new("origin").unwrap(),
             repo: Repo::new("acme/widgets").unwrap(),
@@ -484,15 +520,17 @@ mod tests {
             .unwrap()
             .apply(&IntentEvent::TimedOut)
             .unwrap();
-        let state = derived(&[completed()], &[timed_out], false);
-        assert_eq!(state, AttemptState::AwaitingReconciliation);
-        for state in [AttemptState::Active, state] {
-            assert!(holds_task(&state));
-        }
+        let unresolved = report(&[completed()], &[timed_out], false);
+        assert_eq!(
+            unresolved.attempt.state(),
+            &AttemptState::AwaitingReconciliation
+        );
+        assert!(task_hold(&unresolved).is_some_and(|w| w.contains("unresolved")));
     }
 
     /// Catches a Launch whose scope may still be running (reap unconfirmed)
-    /// being reported as an ordinary exhausted Attempt.
+    /// being reported as an ordinary exhausted Attempt, or its task being
+    /// released to a new Attempt that would run beside it.
     #[test]
     fn unconfirmed_reap_parks_the_attempt_as_an_incident() {
         let stuck = launch(&[
@@ -504,8 +542,11 @@ mod tests {
             stuck.state(),
             LaunchState::Failed(FailureReason::ReapUnconfirmed)
         );
-        let state = derived(&[stuck], &[], false);
-        assert_eq!(state, AttemptState::Parked(ParkReason::Incident));
-        assert!(!holds_task(&state));
+        let parked = report(&[stuck], &[], false);
+        assert_eq!(
+            parked.attempt.state(),
+            &AttemptState::Parked(ParkReason::Incident)
+        );
+        assert!(task_hold(&parked).is_some_and(|w| w.contains("ReapUnconfirmed")));
     }
 }

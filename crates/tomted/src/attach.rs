@@ -19,6 +19,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -62,6 +63,7 @@ pub struct OutputTap {
     held: Vec<u8>,
     dropped: u64,
     tail: Arc<Mutex<Vec<TapItem>>>,
+    backlog: Arc<AtomicU64>,
 }
 
 /// The receiving half: the queue, then, once the queue has closed, the
@@ -71,6 +73,7 @@ pub struct TapReceiver {
     /// PTY output and drop markers, in output order.
     pub items: mpsc::Receiver<TapItem>,
     tail: Arc<Mutex<Vec<TapItem>>>,
+    backlog: Arc<AtomicU64>,
 }
 
 impl TapReceiver {
@@ -79,20 +82,33 @@ impl TapReceiver {
     pub fn take_tail(&self) -> Vec<TapItem> {
         std::mem::take(&mut *self.tail.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    /// Bytes the tap holds back or has counted as dropped and not queued
+    /// yet: output that is neither in [`Self::items`] nor in the tail while
+    /// the tap is still open.
+    pub fn backlog(&self) -> u64 {
+        self.backlog.load(Ordering::SeqCst)
+    }
 }
 
 /// A bounded tap of `capacity` items.
 pub fn output_tap(capacity: usize) -> (OutputTap, TapReceiver) {
     let (tx, items) = mpsc::sync_channel(capacity);
     let tail = Arc::new(Mutex::new(Vec::new()));
+    let backlog = Arc::new(AtomicU64::new(0));
     (
         OutputTap {
             tx,
             held: Vec::new(),
             dropped: 0,
             tail: Arc::clone(&tail),
+            backlog: Arc::clone(&backlog),
         },
-        TapReceiver { items, tail },
+        TapReceiver {
+            items,
+            tail,
+            backlog,
+        },
     )
 }
 
@@ -100,6 +116,14 @@ impl OutputTap {
     /// Offers a chunk without blocking. Returns `false` once the receiver
     /// is gone.
     fn offer(&mut self, chunk: &[u8]) -> bool {
+        let open = self.offer_inner(chunk);
+        let held = u64::try_from(self.held.len()).unwrap_or(u64::MAX);
+        self.backlog
+            .store(held.saturating_add(self.dropped), Ordering::SeqCst);
+        open
+    }
+
+    fn offer_inner(&mut self, chunk: &[u8]) -> bool {
         if !self.flush() {
             return false;
         }
@@ -160,6 +184,8 @@ impl Drop for OutputTap {
         if self.dropped > 0 {
             tail.push(TapItem::Dropped(self.dropped));
         }
+        drop(tail);
+        self.backlog.store(0, Ordering::SeqCst);
     }
 }
 
@@ -340,6 +366,7 @@ mod tests {
         }
         // "cd" and `big` are held; "efg" and "hi" no longer fit: dropped.
         assert_eq!(taps.items.try_recv(), Ok(TapItem::Chunk(b"ab".to_vec())));
+        assert_eq!(taps.backlog(), (TAP_HOLD_BYTES + 5) as u64);
         assert!(tap.offer(b"jk"));
         let mut held = b"cd".to_vec();
         held.extend_from_slice(&big);

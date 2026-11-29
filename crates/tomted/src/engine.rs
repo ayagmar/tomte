@@ -323,9 +323,9 @@ impl Engine {
         self.store.intent_for(target)
     }
 
-    /// Starts an Attempt on an active task. Refused while the task's
-    /// latest Attempt still holds it (`status::holds_task`): one open
-    /// Attempt, and so at most one open PR, per task.
+    /// Starts an Attempt on an active task. Refused while any earlier
+    /// Attempt on it still holds it (`status::task_hold`): at most one
+    /// Attempt that can act, and at most one open PR, per task.
     pub fn begin_attempt(&mut self, task: &str) -> Result<(AttemptId, TaskView)> {
         let view = self.show(task)?;
         if let Some(reason) = &view.spec.tombstone {
@@ -334,15 +334,12 @@ impl Engine {
                 view.spec.task_id
             )));
         }
-        if let Some(latest) = self.store.attempts(&view.spec.task_id)?.into_iter().next() {
-            let report = crate::status::attempt_report(&self.store, latest)?;
-            if crate::status::holds_task(report.attempt.state()) {
+        for earlier in self.store.attempts(&view.spec.task_id)? {
+            let report = crate::status::attempt_report(&self.store, earlier)?;
+            if let Some(why) = crate::status::task_hold(&report) {
                 return Err(Error::Invalid(format!(
-                    "{} already has attempt {} in {}; see `tomte why {}`",
-                    view.spec.task_id,
-                    report.id,
-                    report.attempt.why(&report.view()).state,
-                    view.spec.task_id
+                    "{} already has attempt {} ({why}); see `tomte why {}`",
+                    view.spec.task_id, report.id, view.spec.task_id
                 )));
             }
         }
@@ -416,14 +413,22 @@ impl Engine {
         Ok(sealed)
     }
 
-    /// Seals every terminal `try` Launch that has no Launch capsule yet
-    /// (one whose session was cut off). Returns the Launches sealed.
-    pub fn seal_unsealed(&mut self) -> Result<Vec<LaunchId>> {
-        let launches = self.store.unsealed_attempt_launches()?;
+    /// Seals what a cut-off `try` session left unsealed: each terminal
+    /// `try` Launch without a Launch capsule and each settled push or PR
+    /// intent of their submissions without an intent capsule, independently.
+    /// Returns the subjects sealed; a second call seals nothing.
+    pub fn seal_unsealed(&mut self) -> Result<Vec<String>> {
+        let (launches, ops) = self.store.unsealed_try_subjects()?;
+        let mut sealed = Vec::new();
         for launch in &launches {
-            self.seal_launch(launch)?;
+            self.seal_capsule(&crate::capsule::Subject::launch(launch))?;
+            sealed.push(format!("launch:{launch}"));
         }
-        Ok(launches)
+        for op in &ops {
+            self.seal_capsule(&crate::capsule::Subject::intent(op))?;
+            sealed.push(format!("intent:{op}"));
+        }
+        Ok(sealed)
     }
 
     /// Open Changes, by their submission's push op.

@@ -211,6 +211,15 @@ impl Daemon {
             thread::spawn(move || serve_stop(&stop, &sup));
         }
         let writer_log = WriterLog::new(journal);
+        // Before `start` returns, so before any new Attempt can be admitted
+        // (owner socket or in-process try): an Attempt with no Launch now
+        // can only be one a crash cut off.
+        let orphans = writer_log.ask(|e| e.close_orphan_attempts())?;
+        if orphans > 0 {
+            log(&format!(
+                "{orphans} attempt(s) ended before their Launch registered"
+            ));
+        }
         let mut settling = Vec::new();
         for launch in adopted {
             if launch.state().is_terminal() {
@@ -285,24 +294,18 @@ impl Daemon {
 }
 
 /// Finishes what `try` sessions cut off by a crash left undone, once restart
-/// reconciliation has settled: an Attempt with no Launch is marked failed;
-/// adopted `try` Launches that exited get `ReportConsumed`; the broker's
-/// unresolved intents are reconciled; every submission with push and PR
-/// applied gets its Change tracked; every terminal `try` Launch without a
-/// capsule is sealed. Each step is idempotent and repeats at every start.
+/// reconciliation has settled (orphan Attempts were already closed in
+/// [`Daemon::start`]): adopted `try` Launches that exited get
+/// `ReportConsumed`; the broker's unresolved intents are reconciled; every
+/// submission with push and PR applied gets its Change tracked; each missing
+/// Launch or settled-intent capsule is sealed. Each step is idempotent and
+/// repeats at every start.
 fn recover_sessions(
     sup: &Supervisor,
     broker: Option<&GitBroker>,
     writer: &WriterLog,
     settling: Vec<thread::JoinHandle<LaunchId>>,
 ) {
-    match writer.ask(|e| e.close_orphan_attempts()) {
-        Ok(0) => {}
-        Ok(n) => log(&format!(
-            "{n} attempt(s) ended before their Launch registered"
-        )),
-        Err(err) => log(&format!("attempt recovery: {err}")),
-    }
     for handle in settling {
         let Ok(launch) = handle.join() else { continue };
         let id = launch.clone();
@@ -340,9 +343,9 @@ fn recover_sessions(
         }
     }
     match writer.ask(|e| e.seal_unsealed()) {
-        Ok(launches) => {
-            for launch in launches {
-                log(&format!("sealed the capsule of {launch}"));
+        Ok(subjects) => {
+            for subject in subjects {
+                log(&format!("sealed the capsule of {subject}"));
             }
         }
         Err(err) => log(&format!("capsule recovery: {err}")),
@@ -365,6 +368,10 @@ fn sweep_credentials(home: &Path) {
         }
     }
 }
+
+/// Messages queued for a `try` client before it is disconnected as too
+/// slow.
+const TRY_CLIENT_QUEUE: usize = 1024;
 
 /// How long the stop loop waits on one client's request line or answer.
 const STOP_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -445,22 +452,40 @@ fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
                 return writer.write_all(format!("{}\n", reply.to_json()).as_bytes());
             }
         };
-        // A client that is gone or too slow does not hold the Launch or its
-        // record: after one failed or timed-out write it gets nothing more.
+        // The recorder never writes to the client: messages go through a
+        // bounded queue to a writer thread. A client that is gone, or so
+        // slow that the queue fills, is disconnected and gets nothing more;
+        // the Launch and its record go on.
         let _ = writer.set_write_timeout(Some(STOP_CLIENT_TIMEOUT));
-        let mut connected = true;
+        let control = writer.try_clone()?;
+        let (queue, lines) = mpsc::sync_channel::<String>(TRY_CLIENT_QUEUE);
+        let forward = thread::spawn(move || {
+            for line in lines {
+                if writer.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        });
+        let mut queue = Some(queue);
         let mut send = |message: TryMessage| {
-            if connected {
-                connected = writer
-                    .write_all(format!("{}\n", message.to_json()).as_bytes())
-                    .is_ok();
+            let line = format!("{}\n", message.to_json());
+            if let Some(q) = &queue
+                && q.try_send(line).is_err()
+            {
+                queue = None;
+                let _ = control.shutdown(std::net::Shutdown::Both);
             }
         };
         let last = match daemon.try_task(&request.task, &mut send) {
             Ok(outcome) => TryMessage::Outcome(outcome),
             Err(err) => TryMessage::Error(err.to_string()),
         };
-        send(last);
+        // Recording is over: the last message may wait for room.
+        if let Some(q) = queue.take() {
+            let _ = q.send(format!("{}\n", last.to_json()));
+        }
+        let _ = forward.join();
         return Ok(());
     }
     let reply = owner_request(line, &daemon.sup, &daemon.repo);

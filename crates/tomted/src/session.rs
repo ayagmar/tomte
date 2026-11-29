@@ -93,8 +93,9 @@ impl Daemon {
             recorder.items(taps.take_tail(), send);
         } else {
             // The drain deadline passed with the PTY still open (a process
-            // outside the reaped scope holds it): output still queued is
-            // not recorded, only counted as a gap.
+            // outside the reaped scope holds it): output still queued, or
+            // held back by the tap, is not recorded, only counted as a gap.
+            let backlog = taps.backlog();
             let unrecorded = taps
                 .items
                 .try_iter()
@@ -102,7 +103,7 @@ impl Daemon {
                     TapItem::Chunk(chunk) => u64::try_from(chunk.len()).unwrap_or(u64::MAX),
                     TapItem::Dropped(n) => n,
                 })
-                .fold(0u64, u64::saturating_add);
+                .fold(backlog, u64::saturating_add);
             if unrecorded > 0 {
                 recorder.items(vec![TapItem::Dropped(unrecorded)], send);
             }

@@ -76,9 +76,10 @@ impl Store {
         )?)
     }
 
-    /// Launches owned by an Attempt that are terminal and have no sealed
-    /// Launch capsule yet.
-    pub fn unsealed_attempt_launches(&self) -> Result<Vec<LaunchId>> {
+    /// What a cut-off `try` session left unsealed, each subject on its own:
+    /// terminal `try` Launches without a Launch capsule, and settled push
+    /// and PR intents of their submissions without an intent capsule.
+    pub fn unsealed_try_subjects(&self) -> Result<(Vec<LaunchId>, Vec<OpId>)> {
         let mut stmt = self.conn.prepare(
             "SELECT l.launch_id FROM launches l JOIN attempts a ON a.attempt_id = l.attempt_id
              WHERE l.terminal = 1
@@ -86,10 +87,31 @@ impl Store {
                                WHERE c.subject = 'launch:' || l.launch_id)
              ORDER BY l.rowid",
         )?;
-        let ids = stmt
+        let launches = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        ids.into_iter().map(|id| Ok(LaunchId::new(id)?)).collect()
+        let mut stmt = self.conn.prepare(
+            "SELECT i.op_id FROM launches l
+             JOIN attempts a ON a.attempt_id = l.attempt_id
+             JOIN submissions s ON s.launch_id = l.launch_id
+             JOIN intents i ON i.op_id IN (s.push_op, s.pr_op)
+             WHERE l.terminal = 1 AND i.terminal = 1
+               AND NOT EXISTS (SELECT 1 FROM replay_capsules c
+                               WHERE c.subject = 'intent:' || i.op_id)
+             ORDER BY i.rowid",
+        )?;
+        let ops = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((
+            launches
+                .into_iter()
+                .map(|id| Ok(LaunchId::new(id)?))
+                .collect::<Result<_>>()?,
+            ops.into_iter()
+                .map(|id| Ok(OpId::new(id)?))
+                .collect::<Result<_>>()?,
+        ))
     }
 
     /// Whether `launch` belongs to a recorded Attempt (a `try` Launch).

@@ -355,8 +355,9 @@ fn s1_closure_init_try_status_why_and_human_merge() {
     // The task has an open PR: a second Attempt is refused.
     let again = c.run(&["try", &first]);
     assert!(!again.status.success(), "{again:?}");
+    let refused = String::from_utf8_lossy(&again.stderr);
     assert!(
-        String::from_utf8_lossy(&again.stderr).contains("already has attempt"),
+        refused.contains("already has attempt") && refused.contains("PR"),
         "{again:?}"
     );
 
@@ -374,9 +375,16 @@ fn s1_closure_init_try_status_why_and_human_merge() {
             .unwrap();
         db.execute("DELETE FROM changes WHERE push_op = ?1", [push])
             .unwrap();
-        db.execute("DELETE FROM replay_capsules", []).unwrap();
+        // Partly sealed: the Launch capsule made it, the intent capsules
+        // did not. Recovery must not skip them for that.
+        db.execute(
+            "DELETE FROM replay_capsules WHERE subject LIKE 'intent:%'",
+            [],
+        )
+        .unwrap();
         fs::write(&key, "sk-ant-mock-key").unwrap();
     }
+    assert_eq!(capsules(&c, &launch, &sub), [1, 0, 0]);
     let cut_off = c.attempt(&first);
     assert_eq!(cut_off["state"], "Active", "{cut_off}");
     assert_eq!(cut_off["submissions"][0]["change"], Value::Null);
@@ -411,6 +419,8 @@ fn s1_closure_init_try_status_why_and_human_merge() {
     // read while it holds the writer lock, and its observer sees the merge.
     let second = c.add_task("Second feature");
     let serving = c.serve();
+    // Recovery at this second start finds nothing left to seal.
+    assert_eq!(capsules(&c, &launch, &sub), [1, 1, 1]);
     let tried = c.ok(&["try", &second]);
     assert!(tried.contains("mock claude in /work"), "{tried}");
     assert_tried(&c, &second, 2);

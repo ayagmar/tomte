@@ -77,12 +77,14 @@ full the tap holds output back, up to 1 MiB; beyond that it drops output and
 queues a drop marker, recorded as a `backpressure` gap
 ([recording.md](recording.md)), with no text stitched across the hole. The
 recorder joins queued chunks into writes of up to 64 KiB. Output still queued
-when the drain deadline passes with the PTY open (a process outside the
-reaped scope holds it) is counted into the same kind of gap. Each attached terminal has its own bounded queue
+or held by the tap when the drain deadline passes with the PTY open (a
+process outside the reaped scope holds it) is counted into the same kind of
+gap. Each attached terminal has its own bounded queue
 and is disconnected when it falls behind (it can attach again and gets the
-replay). Excerpts are recorded before they are sent to the `try` client,
-and a client that fails or times out one write gets nothing more, so a slow
-or vanished client holds neither the Launch nor its record.
+replay). The recorder never writes to the `try` client: messages go through a
+bounded queue (1024 messages) to a writer thread, and a client that is gone
+or lets the queue fill is disconnected and gets nothing more, so a slow or
+vanished client holds neither the Launch nor its record.
 
 `tomte try` sends `try {"task": ..}` to `control/owner.sock` when a daemon
 serves the home and streams its JSON lines (`started`, `excerpt`, then
@@ -114,15 +116,19 @@ skipping each refused event:
    only for its Change to be recorded: `Exhausted`.
 
 It is labelled "derived": it says where the facts put the Attempt now, not
-how it got there. A task gets a new Attempt only when its latest is
-`Parked`, `Succeeded` or `Exhausted`, so a task has at most one Attempt that
+how it got there. A task gets a new Attempt only when no earlier Attempt on
+it holds it, judged on durable facts: none has a Launch that is live or
+`Failed(ReapUnconfirmed)`, an unresolved intent, or an open PR (a Change not
+terminal, or a created PR with no Change recorded yet), and each is
+`Parked`, `Succeeded` or `Exhausted`. So a task has at most one Attempt that
 can still act and at most one open PR.
 
 ## Recovery at daemon start
 
 A `try` session cut off by a crash is finished by the next daemon start
 (`tomte serve`, or the in-process daemon of the next `tomte try`), each step
-idempotent:
+idempotent. Steps 1 and 2 complete before the daemon admits any new
+Attempt:
 
 1. runtime credential files are removed from every Launch's socket
    directory (no `try` runs yet; a surviving Launch has lost its terminal
@@ -133,8 +139,9 @@ idempotent:
    gets `ReportConsumed`;
 4. the broker's unresolved intents are reconciled, then every submission
    with push and PR applied and no Change gets `PrCreated`;
-5. every terminal `try` Launch without a capsule is sealed with its
-   submissions' settled intents.
+5. each missing capsule is sealed on its own: every terminal `try` Launch
+   without a Launch capsule, and every settled push or PR intent of their
+   submissions without an intent capsule.
 
 ## Landing observer
 
