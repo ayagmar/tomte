@@ -19,6 +19,7 @@
     clippy::indexing_slicing
 )]
 
+mod broker;
 #[path = "../common/mod.rs"]
 mod common;
 mod fencing;

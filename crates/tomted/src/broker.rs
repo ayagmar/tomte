@@ -8,14 +8,14 @@
 //! [`MAX_CONNECTIONS`] are served at once. A call runs:
 //!
 //! 1. an early token and fence check;
-//! 2. [`Dispatcher::prepare`], the pre-dispatch work (journaling, which may
-//!    wait on SQLite);
-//! 3. [`FenceTable::cross`], the atomic ordering point;
-//! 4. [`Dispatcher::dispatch`], only for a call that crossed.
+//! 2. [`Dispatcher::serve`], which does its pre-dispatch work (validation,
+//!    journaling, which may wait on SQLite) and then crosses the atomic
+//!    ordering point, [`Gate::cross`], immediately before **each** external
+//!    effect. Only a [`Crossed`] ticket lets an effect run.
 //!
-//! A fence that lands before step 3 refuses the call there and nothing is
-//! dispatched; a fence after it leaves the call in flight, reported as an
-//! unknown external outcome by the stop.
+//! A fence that lands before a crossing refuses the effect there and nothing
+//! is dispatched; a fence after it leaves the effect in flight, reported as
+//! an unknown external outcome by the stop.
 
 use std::fmt;
 use std::fs::{self, Permissions};
@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use tomte_core::ids::{LaunchId, OpId};
 
-use crate::fence::{BrokerToken, FenceTable, GateRefusal};
+use crate::fence::{BrokerToken, Crossed, FenceTable, GateRefusal};
 
 /// The broker socket's file name inside the Launch's socket directory.
 pub const BROKER_SOCKET: &str = "broker.sock";
@@ -57,47 +57,74 @@ pub struct BrokerCall {
     pub verb: String,
 }
 
-/// How a dispatched call ended.
+/// The answer to one broker call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Dispatched {
-    /// The effect is authoritatively applied.
-    Applied(String),
-    /// The effect authoritatively did not happen.
-    Rejected(String),
-    /// Timeout, lost response or ambiguous error: the call stays listed as
-    /// an unknown outcome until an authoritative observer settles it
+pub enum Reply {
+    /// Every effect the call asked for is authoritatively applied.
+    Ok(String),
+    /// The fence refused an effect at the ordering point; that effect was
+    /// not dispatched.
+    Refused(GateRefusal),
+    /// The call failed, or an effect was authoritatively rejected.
+    Error(String),
+    /// Timeout, lost response or ambiguous error: an effect's outcome is
+    /// unknown until an authoritative observer settles it
     /// ([`FenceTable::settle`]).
     Unknown(String),
 }
 
-/// Carries out broker calls. S1-09 supplies the Git and forge broker.
-pub trait Dispatcher: Send + Sync + fmt::Debug {
-    /// Work before the ordering point. An error answers `error` and
-    /// dispatches nothing.
-    fn prepare(&self, call: &BrokerCall) -> Result<(), String>;
-    /// The external call; runs only after the call crossed the ordering
-    /// point.
-    fn dispatch(&self, call: &BrokerCall) -> Dispatched;
-    /// The fence refused the call at the ordering point after `prepare`
-    /// ran: nothing was dispatched.
-    fn refused(&self, call: &BrokerCall, refusal: GateRefusal);
+impl Reply {
+    /// The reply line, kept to one line whatever the detail holds.
+    fn line(&self) -> String {
+        let line = match self {
+            Self::Ok(detail) => format!("ok {detail}"),
+            Self::Refused(refusal) => format!("refused {}", refusal.as_str()),
+            Self::Error(detail) => format!("error {detail}"),
+            Self::Unknown(detail) => format!("unknown {detail}"),
+        };
+        line.replace(['\n', '\r'], " ")
+    }
 }
 
-/// The dispatcher until S1-09: every call is answered `error` before the
-/// ordering point.
+/// The ordering point for one call's effects: the calling Launch and the
+/// token it presented, checked again on every crossing.
+#[derive(Debug)]
+pub struct Gate<'a> {
+    launch: &'a LaunchId,
+    token: &'a BrokerToken,
+    fences: &'a Arc<FenceTable>,
+}
+
+impl Gate<'_> {
+    /// The Launch the call came from.
+    pub fn launch(&self) -> &LaunchId {
+        self.launch
+    }
+
+    /// [`FenceTable::cross`] for the effect correlated by `op`: refused once
+    /// the Launch is fenced, else listed in flight until the ticket settles.
+    pub fn cross(&self, op: OpId) -> Result<Crossed, GateRefusal> {
+        self.fences.cross(self.launch, self.token, op)
+    }
+}
+
+/// Carries out broker calls. Each external effect crosses the gate first and
+/// settles its ticket only on an authoritative outcome (an effect that ends
+/// ambiguously drops it, leaving the effect listed as unknown).
+pub trait Dispatcher: Send + Sync + fmt::Debug {
+    /// Serves one call that passed the early token check.
+    fn serve(&self, call: &BrokerCall, gate: &Gate<'_>) -> Reply;
+}
+
+/// A dispatcher with no operations: every call is answered `error` before
+/// any ordering point.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoBrokerOps;
 
 impl Dispatcher for NoBrokerOps {
-    fn prepare(&self, _call: &BrokerCall) -> Result<(), String> {
-        Err("no broker operations are available yet".into())
+    fn serve(&self, _call: &BrokerCall, _gate: &Gate<'_>) -> Reply {
+        Reply::Error("no broker operations are configured".into())
     }
-
-    fn dispatch(&self, _call: &BrokerCall) -> Dispatched {
-        Dispatched::Rejected("no broker operations are available yet".into())
-    }
-
-    fn refused(&self, _call: &BrokerCall, _refusal: GateRefusal) {}
 }
 
 /// A bound broker socket. Dropping it stops accepting and removes the
@@ -234,28 +261,12 @@ fn answer(
         op,
         verb: verb.to_owned(),
     };
-    if let Err(err) = dispatcher.prepare(&call) {
-        return format!("error {err}");
-    }
-    let crossed = match fences.cross(launch, &token, call.op.clone()) {
-        Ok(crossed) => crossed,
-        Err(refusal) => {
-            dispatcher.refused(&call, refusal);
-            return format!("refused {}", refusal.as_str());
-        }
+    let gate = Gate {
+        launch,
+        token: &token,
+        fences,
     };
-    match dispatcher.dispatch(&call) {
-        Dispatched::Applied(detail) => {
-            crossed.settled();
-            format!("ok {detail}")
-        }
-        Dispatched::Rejected(detail) => {
-            crossed.settled();
-            format!("error {detail}")
-        }
-        // Dropping the ticket unsettled keeps the call listed as unknown.
-        Dispatched::Unknown(detail) => format!("unknown {detail}"),
-    }
+    dispatcher.serve(&call, &gate).line()
 }
 
 /// Sends one call to a broker socket and returns the reply line. For the

@@ -34,7 +34,9 @@ refused, for open and for restore alike, after waiting up to
 |---|---|
 | `tomte.db` | SQLite database (WAL) |
 | `tomted.lock` | Single-writer lock |
-| `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
+| `ops/<op_id>.lock` | Quiescence lock of one Git CAS or broker push child |
+| `broker/trusted.git` | The broker's daemon-owned bare repository ([broker.md](broker.md)) |
+| `broker/staging/<op_id>.git` | Object copy of one submission, removed after the import |
 | `restore-in-progress` | JSON restore marker, present only during a restore |
 | `launches/<id>/` | A Launch's private workspace (`work/`) and socket directory (`sock/`: broker socket, token) |
 | `attach/<id>.sock` | Owner attach socket of a running Launch |
@@ -222,5 +224,7 @@ with no database, or an unreadable marker, is refused.
   op lock; the engine spawns `git` directly and expects no descendant to
   outlive it.
 - Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
-- Only `GitRef` intents are dispatched and reconciled; push and PR intents
-  arrive with S1-09.
+- The engine dispatches and reconciles `GitRef` intents; `RemotePush` and
+  `PrCreate` intents are dispatched and reconciled by the broker
+  ([broker.md](broker.md)). Engine recovery still settles a `Pending`
+  broker intent as fenced and moves an `Executing` one to `OutcomeUnknown`.

@@ -622,6 +622,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Journals a new broker intent (`RemotePush`, `PrCreate`) and its first
+    /// events, after the per-key admission rule. Refused under disk pressure,
+    /// like any new mutation.
+    pub fn journal_intent(&mut self, intent: Intent, events: &[IntentEvent]) -> Result<Intent> {
+        self.require_admitted(WriteKind::Mutation)?;
+        self.store.journal(intent, events, now_ms())
+    }
+
+    /// Appends `event` to the journaled intent `op`; a refused event writes
+    /// nothing.
+    pub fn record_intent(&mut self, op: &OpId, event: &IntentEvent) -> Result<Intent> {
+        self.record(op, event)
+    }
+
+    /// One intent, replayed from the journal.
+    pub fn intent(&self, op: &OpId) -> Result<Option<Intent>> {
+        self.store.intent(op)
+    }
+
+    /// Every unresolved intent, oldest first.
+    pub fn unresolved_intents(&self) -> Result<Vec<Intent>> {
+        self.store.unresolved()
+    }
+
+    /// The most recent intent on `key`.
+    pub fn latest_intent(&self, key: &SerialKey) -> Result<Option<Intent>> {
+        self.store.latest_for(key)
+    }
+
     /// The state home.
     pub fn home(&self) -> &Path {
         &self.config.home

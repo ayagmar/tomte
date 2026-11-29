@@ -34,6 +34,7 @@ close_fds = "0.3.2"
 # Constant-time broker token comparison: an optimization barrier no first-party
 # safe code can guarantee (the crate keeps its own documented unsafe); no runtime deps.
 constant_time_eq = "0.6.2"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [lints]
 workspace = true

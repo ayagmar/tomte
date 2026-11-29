@@ -15,6 +15,8 @@ Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derive
 **Rust check:** `crates/tomte-core/tests/intent.rs` drives the Rust machine from a simulated world running every TLA action in any order and asserts the TLA safety invariants after each step.
 **Persistence:** `tomted` journals events, not states, and rebuilds each intent by replaying them through `Intent::apply` ([store.md](store.md)). At startup a durable `Pending` intent receives `Dispatch(Refused(NotAuthorized))` (a restarted fence admits nothing), and `Executing`/`OutcomeUnknown` intents receive `DaemonRestarted`.
 
+**Dispatch and reconciliation:** `GitRef` intents by the engine ([store.md](store.md)); `RemotePush` and `PrCreate` intents by the broker, each crossing the fence's ordering point on its own ([broker.md](broker.md)).
+
 **Targets:** `GitRef` (local CAS: `ref_name`, `expected_old`, `expected_new`), `RemotePush` (`remote`, `repo`, `branch`, `expected_remote_old`, `candidate`; `repo` is the forge repository behind `remote`, resolved by `tomted` from trusted configuration, never from agent output), `PrCreate` (`repo`, `head_branch`, `base_branch`, `candidate`; discovered by the `<!-- tomte:intent=<op_id> -->` marker).
 
 **Per-ref rule (`check_journal_admission`):** At most one non-terminal `Intent` per serialization key (local ref; remote + branch; repo + PR head branch). Terminal intents are immutable; any authorized retry creates a new `Intent` with `supersedes_op_id`, which must name a terminal intent for the same key. Op ids are unique. A no-op target is refused (`NoOpTarget`): a `GitRef` with `expected_old == expected_new`, or a `RemotePush` with `expected_remote_old == candidate`. Recovery could not tell applied from not applied for either.
@@ -258,6 +260,8 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 - `Drafting` + any event other than `PrCreated` → **refused**
 - `StaleSuperseded` + `CandidateReplaced(new_candidate)` → `OpenPrepared` is S2+ rework ([parking](../parking.md)); S1 has no such event.
 - Any terminal state refuses all further transitions.
+
+The Forge Observer is `tomted::forge::observe_change`: one poll of the PR, returned as `LandingObserved` (head at merge time), `ForgeObservedClosed`, `ForgeObservedHeadMoved`, or nothing ([broker.md](broker.md)).
 
 ---
 

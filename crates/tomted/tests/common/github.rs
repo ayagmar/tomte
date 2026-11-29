@@ -1,0 +1,420 @@
+//! A local stand-in for the GitHub pulls API, and the broker fixture shared
+//! by the broker scenarios. PR heads are read live from the fixture's bare
+//! remote while a PR is open and frozen when it is merged, as on GitHub.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tomte_core::ids::{BranchName, LaunchId, Oid, OpId, RefValue, Remote, Repo};
+use tomte_core::intent::{Intent, IntentEvent, SerialKey};
+use tomted::Engine;
+use tomted::forge::ForgeConfig;
+use tomted::gitbroker::{BrokerConfig, IntentLog};
+
+use super::Hold;
+
+pub const REPO: &str = "acme/widgets";
+
+/// How the mock answers the next PR creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    /// Create the PR and answer 201.
+    Normal,
+    /// Create the PR, then never answer in time (the response is lost).
+    CreateThenStall,
+    /// Create two PRs with the same body (as a replayed request would), then
+    /// stall: the lookup is ambiguous.
+    CreateTwiceThenStall,
+    /// Stall without creating anything.
+    StallWithoutCreate,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockPr {
+    pub number: u64,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub body: String,
+    pub open: bool,
+    /// The head frozen at merge time.
+    pub merged_head: Option<String>,
+}
+
+#[derive(Debug)]
+struct State {
+    prs: Vec<MockPr>,
+    posts: u32,
+    mode: CreateMode,
+}
+
+/// The mock server. It runs until the test process ends.
+#[derive(Debug, Clone)]
+pub struct MockGitHub {
+    url: String,
+    remote: PathBuf,
+    state: Arc<Mutex<State>>,
+}
+
+const STALL: Duration = Duration::from_secs(10);
+const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
+
+impl MockGitHub {
+    pub fn start(remote: &Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            remote: remote.to_owned(),
+            state: Arc::new(Mutex::new(State {
+                prs: Vec::new(),
+                posts: 0,
+                mode: CreateMode::Normal,
+            })),
+        };
+        let server = mock.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { continue };
+                let server = server.clone();
+                thread::spawn(move || server.serve(conn));
+            }
+        });
+        mock
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn set_mode(&self, mode: CreateMode) {
+        self.state.lock().unwrap().mode = mode;
+    }
+
+    /// PR creation requests received.
+    pub fn posts(&self) -> u32 {
+        self.state.lock().unwrap().posts
+    }
+
+    pub fn prs(&self) -> Vec<MockPr> {
+        self.state.lock().unwrap().prs.clone()
+    }
+
+    /// A human merges PR `number` at its current head.
+    pub fn merge(&self, number: u64) {
+        let mut state = self.state.lock().unwrap();
+        let pr = state.prs.iter_mut().find(|p| p.number == number).unwrap();
+        let head = branch_head(&self.remote, &pr.head_ref).unwrap();
+        pr.open = false;
+        pr.merged_head = Some(head);
+    }
+
+    fn serve(&self, conn: TcpStream) {
+        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+        let mut length = 0usize;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let mut words = request_line.split_whitespace();
+        let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let base = format!("/repos/{REPO}/pulls");
+        let (status, reply) = match (method, path.strip_prefix(&base)) {
+            ("POST", Some("")) => match self.create(&body) {
+                Some(answer) => answer,
+                None => return,
+            },
+            ("GET", Some("")) => (200, self.list(&parse_query(query))),
+            ("GET", Some(number)) => match number
+                .strip_prefix('/')
+                .and_then(|n| n.parse::<u64>().ok())
+                .and_then(|n| self.one(n))
+            {
+                Some(pr) => (200, pr),
+                None => (404, json!({"message": "Not Found"})),
+            },
+            _ => (404, json!({"message": "Not Found"})),
+        };
+        let text = reply.to_string();
+        let mut conn = conn;
+        let _ = write!(
+            conn,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        );
+    }
+
+    /// `None` means the response is lost (the connection stalls, then closes).
+    fn create(&self, body: &[u8]) -> Option<(u16, Value)> {
+        let request: Value = serde_json::from_slice(body).unwrap();
+        let field = |k: &str| request[k].as_str().unwrap_or_default().to_owned();
+        let (head, base, text) = (field("head"), field("base"), field("body"));
+        let mode = {
+            let mut state = self.state.lock().unwrap();
+            state.posts += 1;
+            state.mode
+        };
+        if branch_head(&self.remote, &head).is_none() {
+            return Some((422, json!({"message": "Validation Failed"})));
+        }
+        let copies = match mode {
+            CreateMode::Normal | CreateMode::CreateThenStall => 1,
+            CreateMode::CreateTwiceThenStall => 2,
+            CreateMode::StallWithoutCreate => 0,
+        };
+        let mut created = None;
+        for _ in 0..copies {
+            let mut state = self.state.lock().unwrap();
+            let number = state.prs.len() as u64 + 1;
+            state.prs.push(MockPr {
+                number,
+                head_ref: head.clone(),
+                base_ref: base.clone(),
+                body: text.clone(),
+                open: true,
+                merged_head: None,
+            });
+            created = Some(number);
+        }
+        if mode == CreateMode::Normal {
+            return Some((201, self.one(created.unwrap()).unwrap()));
+        }
+        thread::sleep(STALL);
+        None
+    }
+
+    fn list(&self, query: &BTreeMap<String, String>) -> Value {
+        let owner = REPO.split('/').next().unwrap();
+        let prs = self.prs();
+        Value::Array(
+            prs.iter()
+                .filter(|p| {
+                    query.get("head") == Some(&format!("{owner}:{}", p.head_ref))
+                        && query.get("base") == Some(&p.base_ref)
+                })
+                .filter_map(|p| self.one(p.number))
+                .collect(),
+        )
+    }
+
+    fn one(&self, number: u64) -> Option<Value> {
+        let pr = self.prs().into_iter().find(|p| p.number == number)?;
+        let head = match &pr.merged_head {
+            Some(head) => head.clone(),
+            None => branch_head(&self.remote, &pr.head_ref)?,
+        };
+        let merged = pr.merged_head.is_some();
+        Some(json!({
+            "number": pr.number,
+            "state": if pr.open { "open" } else { "closed" },
+            "merged": merged,
+            "merged_at": if merged { json!("2026-11-29T00:00:00Z") } else { Value::Null },
+            "merge_commit_sha": if merged { json!(MERGE_SHA) } else { Value::Null },
+            "title": "t",
+            "body": pr.body,
+            "head": {"ref": pr.head_ref, "sha": head},
+            "base": {"ref": pr.base_ref, "repo": {"full_name": REPO}},
+        }))
+    }
+}
+
+fn parse_query(query: &str) -> BTreeMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect()
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// The branch's object in the bare repository, if it exists.
+pub fn branch_head(bare: &Path, branch: &str) -> Option<String> {
+    let out = Command::new("/usr/bin/git")
+        .arg("--git-dir")
+        .arg(bare)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// A bare clone of `repo`: the remote the broker pushes to.
+pub fn bare_remote(dir: &Path, repo: &Path) -> PathBuf {
+    let remote = dir.join("remote.git");
+    super::git(
+        dir,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            repo.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    remote
+}
+
+/// Installs an executable hook in the bare remote.
+pub fn remote_hook(remote: &Path, name: &str, script: &str) {
+    let path = remote.join("hooks").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Broker settings for the fixture.
+pub fn broker_config(
+    home: &Path,
+    remote: &Path,
+    github: &MockGitHub,
+    push_timeout: Duration,
+    forge_timeout: Duration,
+) -> BrokerConfig {
+    BrokerConfig {
+        home: home.to_owned(),
+        git: "/usr/bin/git".into(),
+        remote: Remote::new(remote.to_str().unwrap()).unwrap(),
+        base_branch: BranchName::new("main").unwrap(),
+        forge: ForgeConfig {
+            api_base: github.url().to_owned(),
+            repo: Repo::new(REPO).unwrap(),
+            token: None,
+            timeout: forge_timeout,
+        },
+        push_timeout,
+        quiescence_wait: Duration::from_secs(5),
+    }
+}
+
+/// Commits `content` as `file` in the clone `work` and returns the commit.
+pub fn commit(work: &Path, file: &str, content: &str) -> Oid {
+    std::fs::write(work.join(file), content).unwrap();
+    super::git(work, &["add", file]);
+    super::git(work, &["commit", "--quiet", "-m", file]);
+    let out = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(work)
+        .args(["rev-parse", "HEAD"])
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    Oid::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap()
+}
+
+/// The `op=` values of a broker reply such as `ok push=op-.. pr=op-..`.
+pub fn reply_op(reply: &str, key: &str) -> OpId {
+    let prefix = format!("{key}=");
+    let value = reply
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {key}= in {reply:?}"));
+    OpId::new(value).unwrap()
+}
+
+pub fn remote_ref(remote: &Path, launch: &LaunchId) -> RefValue {
+    match branch_head(remote, &format!("tomte/{launch}")) {
+        Some(oid) => RefValue::At(Oid::parse(&oid).unwrap()),
+        None => RefValue::Absent,
+    }
+}
+
+/// The journal of the fixture: an engine, optionally holding `journal`
+/// calls the way a wedged SQLite writer would.
+#[derive(Debug)]
+pub struct HeldLog {
+    pub engine: Mutex<Engine>,
+    pub hold: Hold,
+}
+
+impl HeldLog {
+    pub fn new(engine: Engine, hold: Hold) -> Self {
+        Self {
+            engine: Mutex::new(engine),
+            hold,
+        }
+    }
+
+    pub fn get(&self, op: &OpId) -> Intent {
+        self.engine.intent(op).unwrap().unwrap()
+    }
+
+    pub fn latest(&self, key: &SerialKey) -> Option<Intent> {
+        IntentLog::latest(&self.engine, key).unwrap()
+    }
+}
+
+impl IntentLog for HeldLog {
+    fn journal(&self, intent: Intent, events: &[IntentEvent]) -> tomted::Result<Intent> {
+        self.hold.pass();
+        self.engine.journal(intent, events)
+    }
+
+    fn record(&self, op: &OpId, event: &IntentEvent) -> tomted::Result<Intent> {
+        self.engine.record(op, event)
+    }
+
+    fn intent(&self, op: &OpId) -> tomted::Result<Option<Intent>> {
+        self.engine.intent(op)
+    }
+
+    fn unresolved(&self) -> tomted::Result<Vec<Intent>> {
+        self.engine.unresolved()
+    }
+
+    fn latest(&self, key: &SerialKey) -> tomted::Result<Option<Intent>> {
+        IntentLog::latest(&self.engine, key)
+    }
+}

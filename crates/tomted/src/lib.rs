@@ -19,6 +19,12 @@
 //! - [`reconcile`]: restart probing of registered Launches by scope name.
 //! - [`daemon`] and [`control`]: `tomted serve` and its owner sockets.
 //!
+//! The trusted Git broker and forge intents (S1-09, ADR-0002 §3):
+//! - [`trusted`]: the daemon-owned bare repository and candidate import.
+//! - [`gitbroker`]: the broker dispatcher, journaled push and PR intents,
+//!   lost-response reconciliation.
+//! - [`forge`]: the GitHub client and the human-merge observer.
+//!
 //! Data minimization (S1-06, ADR-0001 §5):
 //! - [`recorder`]: sanitized excerpts, opt-in raw records, the storage guard.
 //! - [`capsule`]: the versioned replay capsule format.
@@ -34,7 +40,9 @@ pub mod daemon;
 pub mod engine;
 pub mod error;
 pub mod fence;
+pub mod forge;
 pub mod git;
+pub mod gitbroker;
 pub mod host;
 pub mod ids;
 pub mod manifest;
@@ -45,6 +53,7 @@ pub mod sandbox;
 pub mod store;
 pub mod supervisor;
 pub mod task;
+pub mod trusted;
 pub mod workspace;
 
 mod attach;
