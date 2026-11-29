@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use std::os::unix::process::ExitStatusExt;
 
 use tomte_core::fence::{FenceEntry, FenceRefusal, FenceTable as FenceRule};
-use tomte_core::ids::{AttemptId, Generation, LaunchId, OpId};
+use tomte_core::ids::{AttemptId, Generation, LaunchId, OpId, Quiescence};
 use tomte_core::launch::{
     ATTACH_DIR, FailureReason, Launch, LaunchEffect, LaunchEvent, LaunchIncident, LaunchRefusal,
     LaunchState, REAP_KILL_ESCALATION, REAP_TERM_GRACE, SETUP_TIMEOUT, attach_socket_file,
@@ -52,6 +52,8 @@ use crate::manifest::{
     IsolationManifest, LaunchDirs, ManifestError, ResourceLimits, validate_launch_id,
 };
 use crate::pty;
+use crate::quiescence;
+use crate::reconcile::{ScopeProbe, probe_scope};
 use crate::sandbox::READY;
 use crate::workspace;
 use rustix::pipe::{PipeFlags, pipe_with};
@@ -124,6 +126,13 @@ pub enum LaunchError {
     UnknownLaunch(LaunchId),
     /// The generation does not fit the store's signed 64-bit column.
     GenerationOutOfRange(Generation),
+    /// A recorded scope unit is not this state home's name for the Launch.
+    ForeignUnit {
+        /// The recorded unit.
+        unit: String,
+        /// This home's unit for the Launch.
+        expected: String,
+    },
     /// Host I/O failed.
     Io(io::Error),
 }
@@ -146,6 +155,11 @@ impl fmt::Display for LaunchError {
             Self::GenerationOutOfRange(g) => {
                 write!(f, "generation {} is above {}", g.0, i64::MAX)
             }
+            Self::ForeignUnit { unit, expected } => write!(
+                f,
+                "recorded scope unit {unit} is not this state home's ({expected}); \
+                 historical, never probed or stopped"
+            ),
             Self::Io(err) => err.fmt(f),
         }
     }
@@ -398,12 +412,13 @@ impl Supervisor {
 
     fn new_cell(&self, launch: Launch, unit: String) -> Arc<Cell> {
         Arc::new(Cell {
+            launcher_lock: self.launch_dirs(launch.id()).root.join(LAUNCHER_LOCK),
             unit,
             systemctl: self.tools.systemctl.clone(),
             fences: Arc::clone(&self.fences),
             tracked: Mutex::new(Tracked {
                 launch,
-                launcher: Launcher::None,
+                launcher: Launcher::NotSpawned,
                 incidents: Vec::new(),
                 journal: self.journal.clone(),
             }),
@@ -475,25 +490,20 @@ impl Supervisor {
     /// Takes over a Launch replayed from SQLite after a restart, with the
     /// scope unit recorded at its registration. A non-terminal Launch is
     /// already past `DaemonRestarted`; a `Failed(ReapUnconfirmed)` one may
-    /// still have a live scope. Either stays stoppable. No token is issued,
-    /// so a rebound broker socket refuses every call.
+    /// still have a live scope. Either becomes stoppable. Memory only: no
+    /// token is issued and no broker socket is bound, removed or changed,
+    /// since a recovered Launch can never dispatch again.
     ///
-    /// The Launch is registered before its broker socket is bound, so a
-    /// failed rebind (returned as the error) never makes it unstoppable.
-    pub fn adopt(&self, launch: Launch, unit: String) -> io::Result<()> {
-        let id = launch.id().clone();
-        let serve_broker = !launch.state().is_terminal();
-        let cell = self.new_cell(launch, unit);
-        lock(&self.registry).insert(id.clone(), Arc::clone(&cell));
-        let sock_dir = self.launch_dirs(&id).sock;
-        if serve_broker && sock_dir.is_dir() {
-            *lock(&cell.broker) = Some(Broker::bind(
-                sock_dir.join(BROKER_SOCKET),
-                id,
-                Arc::clone(&self.fences),
-                Arc::clone(&self.dispatcher),
-            )?);
+    /// A recorded unit that is not this state home's name for the Launch
+    /// (a database restored from another home) is historical: the Launch is
+    /// refused and its unit is never probed or signalled.
+    pub fn adopt(&self, launch: Launch, unit: String) -> Result<(), LaunchError> {
+        let expected = self.scope_unit(launch.id());
+        if unit != expected {
+            return Err(LaunchError::ForeignUnit { unit, expected });
         }
+        let id = launch.id().clone();
+        lock(&self.registry).insert(id, self.new_cell(launch, unit));
         Ok(())
     }
 
@@ -541,10 +551,17 @@ pub fn may_have_scope(state: LaunchState) -> bool {
     }
 }
 
+/// The launcher lock file inside the Launch root (never mounted into the
+/// sandbox).
+pub const LAUNCHER_LOCK: &str = "launcher.lock";
+
 /// One Launch's shared record.
 #[derive(Debug)]
 pub(crate) struct Cell {
     pub(crate) unit: String,
+    /// Held (`flock`) by the launcher and everything it starts until the
+    /// sandbox closes inherited descriptors, also across a daemon restart.
+    launcher_lock: PathBuf,
     pub(crate) systemctl: PathBuf,
     fences: Arc<FenceTable>,
     tracked: Mutex<Tracked>,
@@ -555,13 +572,19 @@ pub(crate) struct Cell {
 /// `systemd-run` → `bwrap`). Moves from `None` to `Spawned` only under the
 /// cell lock and only while the Launch is `Preparing`, so once a stop has
 /// moved the Launch on, no launcher can start.
+///
+/// `NotSpawned → Running → Exited`; the pidfd is closed on `Exited`, so a
+/// long-running daemon keeps no descriptor per finished Launch. A launcher
+/// from before a restart is seen only through [`LAUNCHER_LOCK`].
 #[derive(Debug)]
 enum Launcher {
-    /// None was started: not yet, never (stopped first), or the Launch was
-    /// adopted after a restart.
-    None,
-    /// Started; observed through its pidfd.
-    Spawned(OwnedFd),
+    /// None was started by this daemon: not yet, never (stopped first), or
+    /// the Launch was adopted after a restart.
+    NotSpawned,
+    /// Started and not yet seen to exit; observed through its pidfd.
+    Running(OwnedFd),
+    /// Seen to exit (or reaped); the pidfd is closed.
+    Exited,
 }
 
 /// The Launch record and what its effects need. Guarded by the cell's
@@ -682,16 +705,21 @@ impl Cell {
     fn spawn_launcher(
         &self,
         cmd: &mut Command,
-        inherit: OwnedFd,
+        ready: OwnedFd,
         broker: Broker,
     ) -> Result<Child, LaunchError> {
         let mut tracked = lock(&self.tracked);
         if tracked.launch.state() != LaunchState::Preparing {
             return Err(LaunchError::Refused(LaunchRefusal::Terminal));
         }
-        let mut child = cmd::spawn_inheriting(cmd::user_manager(cmd), inherit)?;
+        // The daemon's copy is closed by the spawn: only the launcher side
+        // holds the lock from here.
+        let held = quiescence::acquire_file(&self.launcher_lock)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut child =
+            cmd::spawn_inheriting(cmd::user_manager(cmd), [ready, OwnedFd::from(held)])?;
         match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
-            Ok(pidfd) => tracked.launcher = Launcher::Spawned(pidfd),
+            Ok(pidfd) => tracked.launcher = Launcher::Running(pidfd),
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -702,28 +730,59 @@ impl Cell {
         Ok(child)
     }
 
-    /// Whether the launcher has exited (or never started). Uses `WNOWAIT`,
-    /// leaving the exit status for the owner of the `Child`.
-    fn launcher_quiescent(&self) -> bool {
-        let tracked = lock(&self.tracked);
-        match &tracked.launcher {
-            Launcher::None => true,
-            Launcher::Spawned(pidfd) => match waitid(
-                WaitId::PidFd(pidfd.as_fd()),
-                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-            ) {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                // Already reaped by the `Child` owner.
-                Err(err) => err == rustix::io::Errno::CHILD,
-            },
+    /// Whether no launcher can still create the scope: the launcher this
+    /// daemon spawned has exited (checked with `WNOWAIT`, leaving the exit
+    /// status to the `Child` owner), and nothing holds [`LAUNCHER_LOCK`],
+    /// which also covers a launcher from before a restart.
+    pub(crate) fn launcher_quiescent(&self) -> bool {
+        {
+            let mut tracked = lock(&self.tracked);
+            let exited = match &tracked.launcher {
+                Launcher::NotSpawned | Launcher::Exited => true,
+                Launcher::Running(pidfd) => match waitid(
+                    WaitId::PidFd(pidfd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    // Already reaped by the `Child` owner.
+                    Err(err) => err == rustix::io::Errno::CHILD,
+                },
+            };
+            if !exited {
+                return false;
+            }
+            if let Launcher::Running(_) = tracked.launcher {
+                tracked.launcher = Launcher::Exited;
+            }
         }
+        // An unreadable lock counts as held: unconfirmed, never gone.
+        matches!(
+            quiescence::probe_file(&self.launcher_lock, Duration::ZERO),
+            Ok(Quiescence::Confirmed)
+        )
+    }
+
+    /// The `Child` owner reaped the launcher: close its pidfd.
+    fn launcher_reaped(&self) {
+        lock(&self.tracked).launcher = Launcher::Exited;
     }
 
     /// SIGKILLs a launcher that has not created the scope yet.
     fn kill_launcher(&self) {
-        if let Launcher::Spawned(pidfd) = &lock(&self.tracked).launcher {
+        if let Launcher::Running(pidfd) = &lock(&self.tracked).launcher {
             let _ = pidfd_send_signal(pidfd, Signal::KILL);
+        }
+    }
+
+    /// Probes the scope by its unit. A unit that is not loaded while a
+    /// launcher may still create it is unidentifiable, not gone.
+    pub(crate) fn probe(&self) -> ScopeProbe {
+        match probe_scope(&self.systemctl, &self.unit) {
+            ScopeProbe::Gone if !self.launcher_quiescent() => {
+                ScopeProbe::Unidentifiable("launcher still running".into())
+            }
+            probe @ (ScopeProbe::Live | ScopeProbe::Gone | ScopeProbe::Unidentifiable(_)) => probe,
         }
     }
 
@@ -1084,6 +1143,7 @@ impl RunningLaunch {
     /// stop's and the outcome is `Failed(Stopped)`.
     pub fn wait(mut self) -> Result<LaunchOutcome, LaunchError> {
         let status = self.child.wait()?;
+        self.cell.launcher_reaped();
         let code = exit_code(status);
         self.cell
             .step_from(LaunchState::Running, LaunchEvent::ProcessExited(code))?;
@@ -1103,11 +1163,16 @@ impl RunningLaunch {
         let deadline = Instant::now() + REAP_KILL_ESCALATION;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(exit_code(status)),
+                Ok(Some(status)) => {
+                    self.cell.launcher_reaped();
+                    return Some(exit_code(status));
+                }
                 Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
                 Ok(None) | Err(_) => {
                     let _ = self.child.kill();
-                    return self.child.wait().ok().map(exit_code);
+                    let status = self.child.wait().ok()?;
+                    self.cell.launcher_reaped();
+                    return Some(exit_code(status));
                 }
             }
         }

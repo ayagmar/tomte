@@ -9,7 +9,10 @@
 //!   to `AwaitingReauthorization`. Liveness is not authorization: the old
 //!   token stays denied, and without an owner reauthorization the scope is
 //!   fenced and stopped at the reauthorization deadline;
-//! - **verified gone** (unit not loaded): `ScopeConfirmedGone`;
+//! - **verified gone** (unit not loaded, and no launcher holds the
+//!   Launch's launcher lock): `ScopeConfirmedGone`. A launcher from before
+//!   the restart that still holds it could yet create the scope, so that
+//!   probe is unidentifiable;
 //! - **unidentifiable** (any other answer, or `systemctl` failing): the
 //!   Launch stays `Unreachable` and is probed again; nothing is signalled or
 //!   adopted. Only the probe deadline ends it, as `Failed(ReapUnconfirmed)`
@@ -87,7 +90,7 @@ impl Supervisor {
         loop {
             let state = cell.launch().state();
             let event = match state {
-                LaunchState::Unreachable(_) => match probe_scope(&cell.systemctl, &cell.unit) {
+                LaunchState::Unreachable(_) => match cell.probe() {
                     ScopeProbe::Live => Some(LaunchEvent::ScopeConfirmedLive),
                     ScopeProbe::Gone => Some(LaunchEvent::ScopeConfirmedGone),
                     ScopeProbe::Unidentifiable(_) => (started.elapsed() >= deadlines.scope_probe)
@@ -95,18 +98,20 @@ impl Supervisor {
                 },
                 LaunchState::AwaitingReauthorization(_) => {
                     let since = *live_since.get_or_insert_with(Instant::now);
-                    match probe_scope(&cell.systemctl, &cell.unit) {
+                    match cell.probe() {
                         ScopeProbe::Gone => Some(LaunchEvent::ScopeConfirmedGone),
                         ScopeProbe::Live | ScopeProbe::Unidentifiable(_) => (since.elapsed()
                             >= deadlines.reauthorization)
                             .then_some(LaunchEvent::ReauthorizationDeadlineExpired),
                     }
                 }
-                LaunchState::Reaping(_) => Some(if wait_unit_gone(&cell.systemctl, &cell.unit) {
-                    LaunchEvent::ScopeReaped
-                } else {
-                    LaunchEvent::ReapDeadlineExpired
-                }),
+                LaunchState::Reaping(_) => Some(
+                    if wait_unit_gone(&cell.systemctl, &cell.unit) && cell.launcher_quiescent() {
+                        LaunchEvent::ScopeReaped
+                    } else {
+                        LaunchEvent::ReapDeadlineExpired
+                    },
+                ),
                 LaunchState::Preparing
                 | LaunchState::Running
                 | LaunchState::ExitedReportPending(_)

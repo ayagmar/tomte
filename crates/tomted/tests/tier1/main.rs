@@ -423,6 +423,7 @@ fn normal_exit_revokes_and_reaps_descendants() {
     let repo = fixture_repo(tmp.path());
     let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
     let id = launch_id("E");
+    let fds = open_fds();
     let launch = sup
         .prepare(spec(&id, &repo, &["/bin/sh", "-c", "sleep 300 & exit 3"]))
         .unwrap()
@@ -438,6 +439,15 @@ fn normal_exit_revokes_and_reaps_descendants() {
     assert_eq!(sup.fence_table().entry(&id), Some(FenceEntry::Fenced(GEN)));
     assert_eq!(units_left(&id), "");
     assert_broker_retired(&sup, &id, &token);
+    // The finished Launch stays in the registry but holds no descriptor
+    // (pidfd, broker listener, PTY) in the daemon.
+    wait_for("descriptors released", Duration::from_secs(10), || {
+        open_fds() == fds
+    });
+}
+
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 /// Major regression: a descriptor the daemon inherited without close-on-exec

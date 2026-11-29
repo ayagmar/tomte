@@ -78,26 +78,25 @@ pub fn serve(config: DaemonConfig) -> Result<()> {
     );
     thread::spawn(move || writer(engine, &entries));
 
-    // The stop socket serves before any Launch is adopted or any file a
-    // Launch could have touched is rebound, so nothing below can keep it
-    // from coming up.
+    // The stop socket is bound before anything a Launch could have touched;
+    // restart never rebinds broker sockets. Adoption is memory only, so it
+    // cannot fail on anything a Launch controls, and it completes before the
+    // stop loop serves: `stop-all` never misses an adopted Launch.
     let control_dir = home.join(CONTROL_DIR);
     workspace::private_dir(&control_dir).map_err(io_at(&control_dir))?;
     let stop = bind(&stop_socket(&home))?;
+    let mut adopted = Vec::new();
+    for (launch, unit) in restarted {
+        match sup.adopt(launch.clone(), unit) {
+            Ok(()) => adopted.push(launch),
+            Err(err) => log(&format!("{}: not adopted: {err}", launch.id())),
+        }
+    }
     {
         let sup = Arc::clone(&sup);
         thread::spawn(move || serve_stop(&stop, &sup));
     }
-    for (launch, unit) in &restarted {
-        // The Launch is adopted (stoppable) even when its broker rebind fails.
-        if let Err(err) = sup.adopt(launch.clone(), unit.clone()) {
-            log(&format!(
-                "{}: broker socket not rebound: {err}",
-                launch.id()
-            ));
-        }
-    }
-    for (launch, _) in restarted {
+    for launch in adopted {
         if launch.state().is_terminal() {
             continue;
         }

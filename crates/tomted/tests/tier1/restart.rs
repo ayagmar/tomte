@@ -217,6 +217,17 @@ pub(crate) fn pausing_setsid(ctl: &Path) -> PathBuf {
     path
 }
 
+/// The paused launcher spawning `id` (its argv names the Launch's unit).
+fn launcher_of(ctl: &Path, id: &LaunchId) -> String {
+    paused_pids(ctl)
+        .into_iter()
+        .find(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|argv| String::from_utf8_lossy(&argv).contains(id.as_str()))
+        })
+        .unwrap_or_else(|| panic!("no paused launcher for {id}"))
+}
+
 pub(crate) fn paused_pids(ctl: &Path) -> Vec<String> {
     fs::read_dir(ctl)
         .unwrap()
@@ -232,8 +243,10 @@ fn tool(name: &str, path: &Path) -> String {
 }
 
 /// Scenario 8a: `tomted` is killed after the Launch registration committed
-/// and before its scope exists. On restart the three restart outcomes stay
-/// distinct: a scope that never appeared is verified gone (`Failed(Crash)`);
+/// and before its scope exists. On restart the restart outcomes stay
+/// distinct: a scope that never appeared is verified gone (`Failed(Crash)`),
+/// but only once its launcher is gone too (one survives the daemon here and
+/// keeps its Launch `Unreachable` until it exits);
 /// a scope that did appear under the deterministic name (the window between
 /// the helper's readiness and `ScopeSpawned`) is verified live but awaits
 /// reauthorization with its token denied; an unidentifiable one stays
@@ -248,30 +261,44 @@ fn scenario_8a_restart_between_registration_and_spawn() {
     let repo = fixture_repo(tmp.path());
     let home = tmp.path().join("home");
     let ctl = tmp.path().join("ctl");
-    let (gone, live, hidden) = (launch_id("Ag"), launch_id("Al"), launch_id("Au"));
-    let _scopes = Scopes(vec![gone.clone(), live.clone(), hidden.clone()]);
+    let (gone, live, hidden, pending) = (
+        launch_id("Ag"),
+        launch_id("Al"),
+        launch_id("Au"),
+        launch_id("Ap"),
+    );
+    let _scopes = Scopes(vec![
+        gone.clone(),
+        live.clone(),
+        hidden.clone(),
+        pending.clone(),
+    ]);
 
     let daemon = Daemon::start(
         &home,
         &repo,
         &["--tool".into(), tool("setsid", &pausing_setsid(&ctl))],
     );
-    for id in [&gone, &live, &hidden] {
+    for id in [&gone, &live, &hidden, &pending] {
         let (home, id) = (home.clone(), id.clone());
         // Blocks in the paused spawn; dies with the daemon.
         thread::spawn(move || start_request(&home, &id, LONG_RUNNING));
     }
-    wait_for("three paused spawns", SETTLE, || {
-        paused_pids(&ctl).len() == 3
+    wait_for("four paused spawns", SETTLE, || {
+        paused_pids(&ctl).len() == 4
     });
-    for id in [&gone, &live, &hidden] {
+    for id in [&gone, &live, &hidden, &pending] {
         assert_eq!(db_state(&home, id), "Preparing");
         assert!(events(&home, id).is_empty());
     }
     let live_token = read_token(&home, &live);
     daemon.kill();
+    // The pending Launch's launcher outlives the daemon; the others die.
+    let survivor = launcher_of(&ctl, &pending);
     for pid in paused_pids(&ctl) {
-        let _ = Command::new("kill").args(["-9", &pid]).status();
+        if pid != survivor {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
     }
     // The scope came up under its deterministic name while tomted was down.
     let mut stand_in = Command::new("/usr/bin/systemd-run")
@@ -289,7 +316,7 @@ fn scenario_8a_restart_between_registration_and_spawn() {
             "--tool".into(),
             tool("systemctl", &hiding_systemctl(tmp.path(), &home, &hidden)),
             "--scope-probe-deadline-ms".into(),
-            "4000".into(),
+            "6000".into(),
             "--reauthorization-deadline-ms".into(),
             "600000".into(),
         ],
@@ -297,11 +324,15 @@ fn scenario_8a_restart_between_registration_and_spawn() {
     daemon.wait_state(&gone, "Failed(Crash)");
     daemon.wait_state(&live, "AwaitingReauthorization(RestartWhilePreparing)");
     assert_eq!(daemon.state(&hidden), "Unreachable(RestartWhilePreparing)");
+    // No unit, but its launcher could still create one: not gone.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(daemon.state(&pending), "Unreachable(RestartWhilePreparing)");
+    let _ = Command::new("kill").args(["-9", &survivor]).status();
+    daemon.wait_state(&pending, "Failed(Crash)");
+    assert_eq!(units_left(&pending), "");
+    // Never authorized by this daemon, and restart rebinds no broker socket.
     assert_eq!(daemon.launch(&live)["fence"], "none");
-    assert_eq!(
-        broker_call(&home, &live, &live_token),
-        "refused not-authorized"
-    );
+    assert_eq!(broker_call(&home, &live, &live_token), "unbound");
     assert!(
         scope_active(&live),
         "a live scope was signalled before any stop"
@@ -409,20 +440,11 @@ fn scenario_8b_restart_during_steady_state() {
         started.elapsed()
     );
     assert_eq!(daemon.state(&hidden), "Unreachable(RestartWhileRunning)");
-    // Every pre-restart token is denied: the gone Launch is fenced by its
-    // revoke, which retired its socket; the other two were never authorized
-    // by this daemon.
-    let expected = [
-        "unbound",
-        "refused not-authorized",
-        "refused not-authorized",
-    ];
-    for ((id, token), want) in [&gone, &live, &hidden]
-        .into_iter()
-        .zip(&tokens)
-        .zip(expected)
-    {
-        assert_eq!(broker_call(&home, id, token), want, "{id}");
+    // Every pre-restart token is denied: restart rebinds no broker socket,
+    // and no Launch is authorized by this daemon.
+    for (id, token) in [&gone, &live, &hidden].into_iter().zip(&tokens) {
+        assert_eq!(broker_call(&home, id, token), "unbound", "{id}");
+        assert_ne!(daemon.launch(id)["fence"], format!("authorized:{}", GEN.0));
     }
 
     daemon.wait_state(&hidden, "Failed(ReapUnconfirmed)");

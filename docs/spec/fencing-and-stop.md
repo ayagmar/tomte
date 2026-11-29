@@ -69,7 +69,10 @@ ones `refused busy` and closes them without a thread. A socket is retired
 Each Launch's scope unit is `tomte-launch-<id>-<home>.scope`, where
 `<home>` is 16 hex digits of an FNV-1a hash of the canonical state home, so
 two daemons on one host never share or stop each other's units. The unit is
-recorded at registration and the recorded name is used after a restart.
+recorded at registration. After a restart a recorded unit is used only if it
+is exactly this home's name for the Launch; any other (a database restored
+from another home) is historical: the Launch is not adopted, and the unit is
+never probed or stopped.
 
 `Supervisor::stop` runs from any thread, using memory and `systemctl` only:
 
@@ -79,11 +82,13 @@ recorded at registration and the recorded name is used after a restart.
    unconditionally instead, also before any scope I/O. The broker socket is
    retired;
 2. `systemctl --user stop <unit>` (SIGTERM, 10 s, SIGKILL), repeated until
-   the unit is gone **and** the launcher process is quiescent. A Launch is
-   in the stop registry from durable registration on, before its launcher
-   starts; the launcher starts only while the Launch is still `Preparing`,
-   under the same lock. A launcher still running with no unit yet is
-   SIGKILLed through its pidfd, so no scope can appear after the report;
+   the unit is gone **and** the launcher is quiescent. A Launch is in the
+   stop registry from durable registration on, before its launcher starts;
+   the launcher starts only while the Launch is still `Preparing`, under the
+   same lock. Quiescent means the launcher this daemon spawned has exited
+   (pidfd, `WNOWAIT`) and nothing holds the Launch's launcher lock (below).
+   A launcher still running with no unit yet is SIGKILLed through its pidfd,
+   so no scope can appear after the report;
 3. add calls that ended ambiguously meanwhile to the snapshot.
 
 The report lists, separately: `fenced` (the table holds `Fenced`), `scope`
@@ -92,15 +97,26 @@ existed; `unconfirmed`), and `outcomes_unknown` (op ids of calls that crossed
 before the fence without an authoritative outcome). The applied events are
 queued for the journal and never awaited.
 
-`tomted serve` binds `<home>/control/stop.sock` and starts its loop before it
-adopts any Launch or rebinds any broker socket. The loop serves one request
+The supervisor tracks each launcher as `NotSpawned → Running(pidfd) →
+Exited`; the pidfd is closed as soon as the exit is seen or the launcher
+reaped, so finished Launches keep no descriptor in a long-running daemon.
+Before spawning, the supervisor creates `<launch>/launcher.lock` (outside
+the sandbox mounts), takes an exclusive `flock` on it and hands that open
+file to the launcher, closing its own copy (as S1-05 does for Git
+children). The lock stays held by `setsid`, `systemd-run` and `bwrap` until
+the sandbox closes inherited descriptors, by which time the unit exists, and
+it survives a daemon restart.
+
+`tomted serve` binds `<home>/control/stop.sock` before anything else a
+Launch could have touched, adopts the restarted Launches (memory only), then
+starts the stop loop, so `stop-all` never misses an adopted Launch. The loop serves one request
 at a time on its own thread (5 s read and write timeouts per client), with
 no thread per request: `stop <id>`, `stop-all`, `status`. `tomte stop <id>`
 or `tomte stop --all` reads the typed answer (`control::StopAnswer`), prints
 the three parts and exits non-zero unless every Launch is fenced with scope
 `reaped` or `already-gone`, and, for `stop <id>`, exactly one report for
-that id came back. With `tomted` dead, `systemctl --user stop
-'tomte-launch-<id>-*.scope'` stops a scope directly.
+that id came back. When `tomted` cannot be reached, `tomte stop` prints the
+exact unit to stop with `systemctl --user stop`.
 
 ## Journal and registration
 
@@ -120,9 +136,9 @@ through `Launch::apply`, like intents.
 ## Restart
 
 At startup every non-terminal Launch receives `DaemonRestarted`, durably,
-and is adopted with no token; its broker socket is rebound and refuses
-everything. A Launch is adopted (stoppable) before its socket is rebound,
-and a failed rebind is logged, never fatal. A `Failed(ReapUnconfirmed)`
+and is adopted with no token. Restart never binds, removes or changes a
+broker socket: a recovered Launch can never dispatch again, and an owner
+stop needs no broker. A `Failed(ReapUnconfirmed)`
 Launch, including one a crash during `Reaping` just produced, is adopted
 too, with no broker socket and no reconciler, so `tomte stop` can still reach
 its scope. One reconciler thread per Launch then probes the scope by its
@@ -131,8 +147,8 @@ deterministic name, every 250 ms:
 | Probe result | Event | Outcome |
 |---|---|---|
 | `ActiveState=active` | `ScopeConfirmedLive` | `AwaitingReauthorization`: old token denied; fenced and stopped at the reauthorization deadline (30 s) as `Failed(NotReauthorized)`, or by an owner stop |
-| unit not loaded | `ScopeConfirmedGone` | `Failed(Crash)` if it was `Preparing`; `ExitedReportPending(ScopeGone)` and fenced if it was `Running` |
-| anything else, or `systemctl` failing | none, probe again | stays `Unreachable`, nothing signalled; at the probe deadline (30 s) `Failed(ReapUnconfirmed)` with a `ScopeUnconfirmed` incident |
+| unit not loaded, launcher lock free | `ScopeConfirmedGone` | `Failed(Crash)` if it was `Preparing`; `ExitedReportPending(ScopeGone)` and fenced if it was `Running` |
+| anything else, `systemctl` failing, or unit not loaded while a launcher from before the restart still holds the launcher lock | none, probe again | stays `Unreachable`, nothing signalled; at the probe deadline (30 s) `Failed(ReapUnconfirmed)` with a `ScopeUnconfirmed` incident |
 
 No PID is ever adopted or signalled; only the deterministic unit is probed
 or stopped. `tomted serve --scope-probe-deadline-ms` and
