@@ -14,19 +14,19 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use tomte_core::ids::{Oid, Quiescence, RefName};
+use tomte_core::ids::{Oid, RefName};
 
-use crate::engine::{Config, DB_FILE, Engine, RESTORE_MARKER, claim_repo, take_locks};
+use crate::engine::{
+    Config, DB_FILE, Engine, RESTORE_FETCH_LOCK, RESTORE_MARKER, claim_repo, take_locks,
+};
 use crate::error::{Error, Result, io_at};
-use crate::quiescence::{probe_file, try_acquire_file};
+use crate::quiescence::try_acquire_file;
 use crate::store::Store;
 
 const MANIFEST: &str = "backup.json";
 const BUNDLE: &str = "refs.bundle";
 const FORMAT: u32 = 1;
 const REF_ROOT: &str = "refs/tomte/";
-/// Inherited by restore's `git fetch` child, as the op locks are by a CAS.
-const FETCH_LOCK: &str = "restore-fetch.lock";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,8 +144,9 @@ impl Engine {
         let locks = take_locks(&config)?;
         let db = config.home.join(DB_FILE);
         let marker_path = config.home.join(RESTORE_MARKER);
-        let fetch_lock = config.home.join(FETCH_LOCK);
         let common = locks.git.common_dir()?;
+        // `take_locks` already refused while a previous fetch child holds it.
+        let fetch_lock = common.join(RESTORE_FETCH_LOCK);
         let source_db = src.join(&manifest.database);
         let identity = RestoreMarker {
             format: FORMAT,
@@ -175,12 +176,6 @@ impl Engine {
                     "restore marker says the database is installed, but {} is missing",
                     db.display()
                 )));
-            }
-            if probe_file(&fetch_lock, config.quiescence_wait)? == Quiescence::NotConfirmed {
-                return Err(Error::Backup(
-                    "the interrupted restore's git fetch is still running; retry when it exits"
-                        .into(),
-                ));
             }
         } else if db.exists() {
             return Err(Error::Backup(format!(
@@ -241,7 +236,7 @@ impl Engine {
             && let Some(bundle) = &bundle
         {
             // Never wait here: a holder is a fetch child that outlived its
-            // restore, and fetching beside it is what the probe above refuses.
+            // restore, which `take_locks` refuses; this only closes the race.
             let lock = try_acquire_file(&fetch_lock)?.ok_or_else(|| {
                 Error::Backup(
                     "the interrupted restore's git fetch is still running; retry when it exits"

@@ -20,6 +20,12 @@ A repository belongs to one state home. The engine also locks
 any sweep, so two journals never cover the same refs. Linked worktrees share
 the common directory. `tomte restore` takes the repository over.
 
+`<git-common-dir>/tomte-restore-fetch.lock` is the quiescence lock of a
+restore's `git fetch` child (below). Because it belongs to the repository,
+while a fetch child that outlived its restore holds it, every state home is
+refused, for open and for restore alike, after waiting up to
+`--quiescence-wait-ms`.
+
 ## State home
 
 | Path | Content |
@@ -28,7 +34,6 @@ the common directory. `tomte restore` takes the repository over.
 | `tomted.lock` | Single-writer lock |
 | `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
 | `restore-in-progress` | JSON restore marker, present only during a restore |
-| `restore-fetch.lock` | Quiescence lock of restore's `git fetch` child |
 
 The home is created with mode `0700`. The database records the repository's
 common Git directory and refuses to open against another repository. That
@@ -171,16 +176,16 @@ repository for the home and writes the marker `restore-in-progress`:
   "repo": "<target common Git directory>", "phase": "fetching" }
 ```
 
-It then fetches the bundle with a locked `restore-fetch.lock` as the fetch
-child's stdin (as for a CAS), checks the refs again, renames the database
+It then fetches the bundle with the locked `tomte-restore-fetch.lock` as the
+fetch child's stdin (as for a CAS), checks the refs again, renames the database
 into place, sets `phase` to `installed`, rebinds the database, opens the
 engine (which reconciles), checks every task projection against its ref and
 only then removes the marker.
 
 While the marker exists a normal open is refused. Rerunning the restore
 resumes from any step, but only with the same backup (both blob ids) into
-the same repository, only once the previous fetch child has released its
-lock (waiting up to `--quiescence-wait-ms`), and only if every
+the same repository, only once the previous fetch child has released the
+repository's fetch lock, and only if every
 `refs/tomte/*` ref present is at its backed-up value. An `installed` marker
 with no database, or an unreadable marker, is refused.
 

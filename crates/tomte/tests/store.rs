@@ -308,7 +308,15 @@ impl Drop for Fixture {
     /// no test leaves a process behind.
     fn drop(&mut self) {
         let _ = fs::remove_file(self.ctl.join("mode"));
-        if let Ok(pid) = fs::read_to_string(self.ctl.join("pid")) {
+        // Signal the recorded pid only while it is still this fixture's
+        // wrapper: once that child exits, the pid may belong to anyone.
+        let wrapper = self.root.join("bin/git");
+        if let Ok(pid) = fs::read_to_string(self.ctl.join("pid"))
+            && let Ok(cmdline) = fs::read(format!("/proc/{}/cmdline", pid.trim()))
+            && cmdline
+                .split(|b| *b == 0)
+                .any(|arg| arg == wrapper.as_os_str().as_encoded_bytes())
+        {
             kill_pid(pid.trim());
         }
     }
@@ -818,26 +826,34 @@ fn restore_resume_waits_for_a_surviving_fetch_child() {
     // through so a broken guard fails here instead of hanging.
     g.clear_mode();
 
-    let out = g
-        .tomte()
-        .args([
-            "--quiescence-wait-ms",
-            "100",
-            "restore",
-            dest.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("fetch is still running"),
-        "{out:?}"
-    );
-    let stderr = g.fails(&["task", "show", &a]);
-    assert!(stderr.contains("interrupted restore"), "{stderr}");
+    // The fetch lock is the repository's, so it refuses every state home:
+    // this one resuming or opening, and another one restoring or opening.
+    let other_home = g.root.join("other-state");
+    let attempts: [(&std::path::Path, Vec<&str>); 4] = [
+        (&g.home, vec!["restore", dest.to_str().unwrap()]),
+        (&g.home, vec!["task", "show", &a]),
+        (&other_home, vec!["restore", dest.to_str().unwrap()]),
+        (&other_home, vec!["task", "show", &a]),
+    ];
+    for (home, args) in attempts {
+        let out = g
+            .tomte_with_home(home)
+            .args(["--quiescence-wait-ms", "100"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("git fetch into"),
+            "{args:?}: {out:?}"
+        );
+    }
+    assert!(!other_home.join("tomte.db").exists());
 
     g.release_child();
     wait_gone(&paused.pid);
+    let stderr = g.fails(&["task", "show", &a]);
+    assert!(stderr.contains("interrupted restore"), "{stderr}");
     g.ok(&["restore", dest.to_str().unwrap()]);
     assert_eq!(g.show_json(&a), f.show_json(&a));
     assert!(!g.home.join("restore-in-progress").exists());

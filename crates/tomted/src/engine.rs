@@ -34,7 +34,7 @@ use crate::codec::ref_value_out;
 use crate::error::{Error, Result, io_at};
 use crate::git::Git;
 use crate::ids::{self, now_ms};
-use crate::quiescence::OpLocks;
+use crate::quiescence::{OpLocks, probe_file};
 use crate::store::{self, DivergenceRecord, Store};
 use crate::task::{self, TASK_PREFIX, TaskOp, TaskSpec, task_ref};
 
@@ -48,6 +48,10 @@ const META_REPO: &str = "repo_git_dir";
 /// Present while a restore is installing refs and the database.
 pub(crate) const RESTORE_MARKER: &str = "restore-in-progress";
 const REPO_LOCK_FILE: &str = "tomte.lock";
+/// Inherited by restore's `git fetch` child, as an op lock is by a CAS. It
+/// lives beside the repository lock, so it guards the repository for every
+/// state home.
+pub(crate) const RESTORE_FETCH_LOCK: &str = "tomte-restore-fetch.lock";
 const REPO_OWNER_FILE: &str = "tomte-owner";
 
 /// Engine settings.
@@ -612,6 +616,17 @@ pub(crate) fn take_locks(config: &Config) -> Result<Locks> {
     let git = Git::open(&config.repo)?;
     let common = git.common_dir()?;
     let repo = try_lock_file(&common.join(REPO_LOCK_FILE), &common)?;
+    // A restore's fetch child that outlived its process may still be writing
+    // `refs/tomte/*`; no home may open or restore this repository until it
+    // has exited.
+    if probe_file(&common.join(RESTORE_FETCH_LOCK), config.quiescence_wait)?
+        == Quiescence::NotConfirmed
+    {
+        return Err(Error::Backup(format!(
+            "a restore's git fetch into {} is still running; retry when it exits",
+            common.display()
+        )));
+    }
     Ok(Locks { writer, repo, git })
 }
 
