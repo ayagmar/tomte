@@ -199,13 +199,17 @@ impl Engine {
     /// Refuses whole-store operations while a mutation child from before the
     /// restart may still move a ref.
     pub(crate) fn require_quiescent(&self, what: &str) -> Result<()> {
-        match self.recovery.iter().find(|n| n.awaiting_local_child) {
-            Some(note) => Err(Error::Invalid(format!(
-                "cannot {what} while the git child of {} is still running; retry when `tomte why {}` no longer waits for it",
-                note.op, note.op
-            ))),
-            None => Ok(()),
+        for intent in self.store.unresolved()? {
+            let op = intent.op_id();
+            if intent.target().has_local_child()
+                && self.locks.probe(op, Duration::ZERO)? == Quiescence::NotConfirmed
+            {
+                return Err(Error::Invalid(format!(
+                    "cannot {what} while the git child of {op} is still running; retry when `tomte why {op}` no longer waits for it"
+                )));
+            }
         }
+        Ok(())
     }
 
     /// Creates a task: one journaled CAS from absent to its `create` commit.
@@ -326,10 +330,18 @@ impl Engine {
     /// projected tasks without a ref. Refs with an unresolved intent are
     /// skipped: their projection is settled by reconciliation.
     pub fn projection_mismatches(&self) -> Result<Vec<String>> {
-        let mut mismatches = Vec::new();
         let refs = self.git.list_refs(TASK_PREFIX)?;
+        self.mismatches_against(&refs)
+    }
+
+    /// [`Self::projection_mismatches`] against an already captured ref set.
+    pub(crate) fn mismatches_against(&self, refs: &[(RefName, Oid)]) -> Result<Vec<String>> {
+        let mut mismatches = Vec::new();
         let projected = self.store.task_heads()?;
-        for (name, oid) in &refs {
+        for (name, oid) in refs {
+            if !name.as_str().starts_with(TASK_PREFIX) {
+                continue;
+            }
             let task_id = name.as_str().strip_prefix(TASK_PREFIX).unwrap_or_default();
             let unresolved = self
                 .store
@@ -593,7 +605,7 @@ pub(crate) fn take_locks(config: &Config) -> Result<Locks> {
 /// Binds the repository to one state home, recorded in its common Git
 /// directory, so two homes never journal the same refs. `rebind` (restore)
 /// takes the repository over.
-fn claim_repo(common: &Path, home: &Path, rebind: bool) -> Result<()> {
+pub(crate) fn claim_repo(common: &Path, home: &Path, rebind: bool) -> Result<()> {
     let home = fs::canonicalize(home).map_err(io_at(home))?;
     let marker = common.join(REPO_OWNER_FILE);
     match fs::read(&marker) {

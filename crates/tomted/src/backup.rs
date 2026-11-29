@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use tomte_core::ids::{Oid, RefName};
 
-use crate::engine::{Config, DB_FILE, Engine, RESTORE_MARKER, take_locks};
+use crate::engine::{Config, DB_FILE, Engine, RESTORE_MARKER, claim_repo, take_locks};
 use crate::error::{Error, Result, io_at};
 use crate::store::Store;
 
@@ -56,7 +56,10 @@ impl Engine {
     pub fn backup(&self, dest: &Path) -> Result<BackupSummary> {
         let dest = std::path::absolute(dest).map_err(io_at(dest))?;
         self.require_quiescent("back up")?;
-        let mismatches = self.projection_mismatches()?;
+        // One ref snapshot: the projection is checked against it, the bundle
+        // must carry exactly it, and the refs must still equal it afterwards.
+        let refs = self.git.list_refs(REF_ROOT)?;
+        let mismatches = self.mismatches_against(&refs)?;
         if !mismatches.is_empty() {
             return Err(Error::Backup(format!(
                 "task projection does not match the refs ({}); run `tomte tasks reindex` first",
@@ -72,8 +75,16 @@ impl Engine {
         fs::create_dir_all(&dest).map_err(io_at(&dest))?;
         self.store.checkpoint()?;
         self.store.backup_to(&dest.join(DB_FILE))?;
-        let refs = self.git.list_refs(REF_ROOT)?;
+        let changed = || {
+            Error::Backup(format!(
+                "refs changed while backing up; {} is incomplete, remove it and retry",
+                dest.display()
+            ))
+        };
         let bundle = if refs.is_empty() {
+            if !self.git.list_refs(REF_ROOT)?.is_empty() {
+                return Err(changed());
+            }
             None
         } else {
             let names: Vec<_> = refs.iter().map(|(name, _)| name.clone()).collect();
@@ -82,10 +93,7 @@ impl Engine {
             // The bundle names refs, not objects: check it captured exactly
             // the values the manifest records.
             if self.git.bundle_heads(&path)? != refs || self.git.list_refs(REF_ROOT)? != refs {
-                return Err(Error::Backup(format!(
-                    "refs changed while backing up; {} is incomplete, remove it and retry",
-                    dest.display()
-                )));
+                return Err(changed());
             }
             Some(BUNDLE.to_owned())
         };
@@ -132,14 +140,14 @@ impl Engine {
 
         let locks = take_locks(&config)?;
         let db = config.home.join(DB_FILE);
-        if db.exists() {
+        let marker = config.home.join(RESTORE_MARKER);
+        let resuming = marker.exists();
+        if db.exists() && !resuming {
             return Err(Error::Backup(format!(
                 "state home {} already has a database",
                 config.home.display()
             )));
         }
-        let marker = config.home.join(RESTORE_MARKER);
-        let resuming = marker.exists();
 
         // Validate the bundle and the database before touching the targets.
         let bundle = manifest.bundle.as_ref().map(|b| src.join(b));
@@ -161,11 +169,13 @@ impl Engine {
             ));
         }
         let staged = config.home.join(format!("{DB_FILE}.restoring"));
-        let source_db = src.join(&manifest.database);
-        fs::copy(&source_db, &staged).map_err(io_at(&source_db))?;
-        // Opening checks the schema version and applies the durability
-        // settings; a newer or corrupt database fails here.
-        drop(Store::open(&staged)?);
+        if !db.exists() {
+            let source_db = src.join(&manifest.database);
+            fs::copy(&source_db, &staged).map_err(io_at(&source_db))?;
+            // Opening checks the schema version and applies the durability
+            // settings; a newer or corrupt database fails here.
+            drop(Store::open(&staged)?);
+        }
 
         let present: Vec<_> = locks
             .git
@@ -173,16 +183,22 @@ impl Engine {
             .iter()
             .map(manifest_ref)
             .collect();
-        if !present.is_empty() && !(resuming && present == expected) {
+        // A resumed restore may find some refs already fetched, each at its
+        // backed-up value; anything else is not ours to overwrite.
+        let partial = present.iter().all(|r| expected.contains(r));
+        if !present.is_empty() && !(resuming && partial) {
             return Err(Error::Backup(format!(
                 "repository {} already has {REF_ROOT}* refs",
                 config.repo.display()
             )));
         }
+        // Claim the repository before its refs change, so no other home can
+        // open it while the restore is incomplete.
+        claim_repo(&locks.git.common_dir()?, &config.home, true)?;
         File::create(&marker)
             .and_then(|f| f.sync_all())
             .map_err(io_at(&marker))?;
-        if present.is_empty()
+        if present != expected
             && let Some(bundle) = &bundle
         {
             locks.git.bundle_fetch(bundle)?;
@@ -198,9 +214,12 @@ impl Engine {
                 "restored refs do not match the backup manifest".into(),
             ));
         }
-        fs::rename(&staged, &db).map_err(io_at(&db))?;
-        fs::remove_file(&marker).map_err(io_at(&marker))?;
+        if !db.exists() {
+            fs::rename(&staged, &db).map_err(io_at(&db))?;
+        }
 
+        // Rebinding and reconciling run with the marker still present, so a
+        // crash here is resumed by rerunning the restore.
         let engine = Self::open_locked(config, locks, true)?;
         let mismatches = engine.projection_mismatches()?;
         if !mismatches.is_empty() {
@@ -209,6 +228,7 @@ impl Engine {
                 mismatches.join("; ")
             )));
         }
+        fs::remove_file(&marker).map_err(io_at(&marker))?;
         Ok((
             engine,
             BackupSummary {

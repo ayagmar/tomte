@@ -603,3 +603,49 @@ fn int(value: u64) -> i64 {
 fn uint(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use tomte_core::fence::Admission;
+    use tomte_core::ids::{Oid, RefName, RefValue};
+    use tomte_core::intent::IntentTarget;
+
+    use super::*;
+
+    fn intent(op: &str, new: char) -> Intent {
+        Intent::new(
+            OpId::new(op),
+            IntentTarget::GitRef {
+                ref_name: RefName::new("refs/tomte/tasks/tm-0000000000000001"),
+                expected_old: RefValue::Absent,
+                expected_new: Oid::parse(&new.to_string().repeat(40)).unwrap(),
+            },
+            None,
+        )
+    }
+
+    /// Catches per-ref serialization depending on the CLI's early check: the
+    /// store refuses a second unresolved intent on the same ref and writes
+    /// nothing for it, and the partial unique index refuses it even when the
+    /// core admission check is bypassed.
+    #[test]
+    fn one_unresolved_intent_per_ref_is_enforced_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+        let dispatch = [IntentEvent::Dispatch(Admission::Admitted)];
+        store.journal(intent("op-a", 'a'), &dispatch, 1).unwrap();
+
+        let refused = store.journal(intent("op-b", 'b'), &dispatch, 2);
+        assert!(matches!(refused, Err(Error::RefBusy { ref op, .. }) if op.as_str() == "op-a"));
+        assert!(store.intent(&OpId::new("op-b")).unwrap().is_none());
+        assert_eq!(event_count(&store.conn, &OpId::new("op-b")).unwrap(), 0);
+
+        let key = serial_key_text(&intent("op-c", 'c').target().serial_key());
+        let raw = store.conn.execute(
+            "INSERT INTO intents (op_id, serial_key, target, state, terminal, created_at)
+             VALUES ('op-c', ?1, '{}', 'Executing', 0, 3)",
+            [key],
+        );
+        assert!(raw.is_err(), "the partial unique index must refuse it");
+    }
+}

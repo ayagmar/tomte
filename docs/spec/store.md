@@ -130,15 +130,17 @@ intent, are then removed.
 
 `tomte tasks reindex` folds every `refs/tomte/tasks/*` ref first and then
 replaces all `task_specs` rows in one transaction, so a ref that fails to fold
-leaves the old projection in place. It is refused while recovery found a
-surviving CAS child, and when the task refs changed during the fold. Intents, events, divergences and aliases
-are not touched; a task without an alias gets the next one.
+leaves the old projection in place. It is refused while any unresolved
+intent's op lock is still held, and when the task refs changed during the
+fold. Intents, events, divergences and aliases are not touched; a task
+without an alias gets the next one.
 
 ## Backup and restore
 
 `tomte backup <dir>` (the directory must not exist; relative paths are
-resolved against the working directory) is refused while recovery found a
-surviving CAS child, or while a task projection does not match its ref. It
+resolved against the working directory) is refused while any unresolved
+intent's op lock is still held, or while a task projection does not match
+its ref. It
 writes, under the writer locks:
 
 | File | Content |
@@ -147,19 +149,20 @@ writes, under the writer locks:
 | `refs.bundle` | `git bundle` of every `refs/tomte/*` ref (tasks and staging pins); omitted when there are none |
 | `backup.json` | `{"format":1,"tomte_version":…,"database":…,"bundle":…,"refs":[{"name","oid"}]}` |
 
-Backup fails if the bundle's heads, or the refs after bundling, differ from
-the manifest.
+The refs are listed once; the projection is checked against that snapshot,
+and the backup fails if the bundle's heads, or the refs after bundling, differ
+from it.
 
 `tomte restore <dir>` requires a state home without a database and a
 repository without `refs/tomte/*`. Before writing anything it checks the
 bundle's heads against the manifest and opens a staged copy of the database
-(`tomte.db.restoring`), which rejects a newer schema. It then writes
-`restore-in-progress`, fetches the bundle atomically, checks the refs again,
-renames the database into place and removes the marker. While the marker
-exists a normal open is refused; rerunning the restore resumes when the
-repository holds exactly the backed-up refs. Finally it rebinds the database
-and the repository ownership, opens the engine (which reconciles) and fails
-unless every task projection matches its ref.
+(`tomte.db.restoring`), which rejects a newer schema. It then claims the
+repository for the home, writes `restore-in-progress`, fetches the bundle,
+checks the refs again, renames the database into place, rebinds it, opens
+the engine (which reconciles), checks every task projection against its ref
+and only then removes the marker. While the marker exists a normal open is
+refused; rerunning the restore resumes from any step, provided every
+`refs/tomte/*` ref present is at its backed-up value.
 
 ## Not in S1-05
 
@@ -167,6 +170,16 @@ unless every task projection matches its ref.
   `<ref>.lock` behind. Recovery still settles correctly from the ref, but
   later CAS attempts on that ref fail until the owner removes the stale lock.
   Tomte does not detect or remove Git lock files yet.
+- `update-ref --no-deref` writes the named ref, but its old-value check does
+  not assert the ref is direct: an owner who turns a task ref into a symbolic
+  ref resolving to the expected old commit, between journaling and the CAS,
+  has the symbolic ref replaced.
+- A ref observation reads the ref's value, not its objects: a task ref
+  pointing at a missing object is observed at that value. Reindex and
+  folding still fail on the unreadable history.
+- The CAS exit status is trusted as `LocalCasExitedOk` without checking the
+  op lock; the engine spawns `git` directly and expects no descendant to
+  outlive it.
 - Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
 - Only `GitRef` intents are dispatched and reconciled; push and PR intents
   arrive with S1-09.
