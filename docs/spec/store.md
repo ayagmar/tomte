@@ -75,7 +75,7 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `launch_events` | SQLite | Every accepted Launch event, in order |
 | `excerpts`, `raw_records`, `recording_gaps`, `replay_capsules` | SQLite | Recording classes 2 and 3, gap markers and sealed capsules (schema version 3, [recording.md](recording.md)) |
 | `submissions` | SQLite | One row per broker submission, written with its push intent in one transaction: Launch, candidate, tree, target ref and target base, forge API origin, and the PR intent once journaled (linked compare-and-set) (schema version 4, [broker.md](broker.md)) |
-| `attempts` | SQLite | The task each Attempt works on; the Attempt's state is derived on read (schema version 5, [runtime.md](runtime.md)) |
+| `attempts` | SQLite | The task each Attempt works on, and why it ended before its Launch registered, if it did; the Attempt's state is derived on read (schema version 5, [runtime.md](runtime.md)) |
 | `changes`, `change_events` | SQLite | The Change of each submission, event-sourced, with derived `state`/`terminal` labels (schema version 5) |
 
 The journal is event-sourced. Loading an intent replays its events through

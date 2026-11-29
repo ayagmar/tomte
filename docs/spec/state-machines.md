@@ -209,7 +209,7 @@ A failure refuses `CandidateSubmitted` (`CandidateNotBound(error)`). The bound c
 
 Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbound`, `LandedDifferentHead`, `PrClosedUnmerged`, `HeadMovedExternally`, `OwnerRequestedRework`.
 
-**Persistence (S1-10):** the Attempt's state is not stored. `crates/tomted/src/status.rs` derives it on read by driving this machine from `Active` against its durable Launches, intents and Change with `IntentAmbiguous`, `CandidateSubmitted`, `IntentsSettled`, `ChangeObserved`, `ChangeObserved`, skipping refused events ([runtime.md](runtime.md)).
+**Persistence (S1-10):** the Attempt's state is not stored. `crates/tomted/src/status.rs` derives it on read by driving this machine from `Active` against its durable Launches, intents, Change and recorded setup failure, skipping refused events: `IncidentRaised` when a Launch ended `Failed(ReapUnconfirmed)`; then `IntentAmbiguous`, `CandidateSubmitted`, `IntentsSettled`, `ChangeObserved`, `ChangeObserved`; then, S1 budgeting one Launch per Attempt, `BudgetExhausted` when it is still `Active` with every Launch terminal (or setup failed before one registered), every intent settled and no prepared candidate waiting only for its Change. A task gets a new Attempt only once its latest is `Parked`, `Succeeded` or `Exhausted` ([runtime.md](runtime.md)).
 
 ### Transitions
 
@@ -245,7 +245,7 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 **TLA+ Obligation (S5):** `LandingAuthorization.tla`
 
 - `CandidateEvaluated` is an **immutable value**: `(repo, pr_number, pr_head_oid, tree_oid, target_ref, target_base_oid, metadata_hash)`. It never mutates.
-- **Persistence (S1-10):** one Change per broker submission, event-sourced in `changes`/`change_events` and replayed through `Change::apply`; `PrCreated` is appended when a `try` Launch settles with push and PR applied, and the observer appends forge events.
+- **Persistence (S1-10):** one Change per broker submission, event-sourced in `changes`/`change_events` and replayed through `Change::apply`; `PrCreated` is appended, idempotently, when a `try` Launch settles with push and PR applied and again at every daemon start for any such submission without a Change; the observer appends forge events.
 - `LandingObserved` is a **separate event**: `(repo, pr_number, target_ref, merged_pr_head_oid, landed_sha, observed_at)`. *(Note: for squash/merge commits, `landed_sha` ≠ `merged_pr_head_oid`; Tomte checks `merged_pr_head_oid == candidate.pr_head_oid` to know whether the evaluated candidate actually landed!)* `observed_at` is read by `tomted` and passed in.
 
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |

@@ -86,7 +86,7 @@ any other drop starts a row at its own position.
 | Column | Meaning |
 |---|---|
 | `class` | `excerpt` or `raw` |
-| `reason` | `launch_cap`, `project_cap`, `raw_disabled`, `disk_pressure` or `expired` |
+| `reason` | `launch_cap`, `project_cap`, `raw_disabled`, `disk_pressure`, `expired` or `backpressure` (schema version 5: PTY output the recorder's bounded queue could not take, or still queued at the Launch's drain deadline) |
 | `after_seq` | The last record stored before the gap began (0 for none); a record with this seq that was truncated lost its tail |
 | `through_seq` | `expired` only: excerpts `1..=through_seq` were pruned |
 | `dropped_bytes`, `dropped_chunks` | Totals, added to on every drop |

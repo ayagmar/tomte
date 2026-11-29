@@ -34,7 +34,7 @@ tarball, and it does not create the `tm` alias.
 cd my-repo
 tomte init --remote git@github.com:me/my-repo.git --forge-repo me/my-repo \
   --forge-token-file ~/.config/tomte/gh-token --api-key-file ~/.config/tomte/anthropic-key
-tomte task add --title "Add a --verbose flag" --accept "--verbose prints each step"
+tomte task add --title "Add a --verbose flag" --accept="--verbose prints each step"
 tomte try '#1'        # one Claude Code builder Launch, sandboxed, ending in a PR
 tomte status          # tasks, Launches, PRs, unresolved intents, divergences
 tomte why '#1'        # why the task and its latest Attempt are where they are
@@ -56,18 +56,19 @@ merged head is the exact candidate it prepared.
 ## Commands
 
 State lives in the state home (`--home`, `TOMTE_HOME`, default
-`$XDG_STATE_HOME/tomte`); the managed repository is `--repo`, else the one in
-`tomte.toml`, else the current directory.
+`$XDG_STATE_HOME/tomte`); the managed repository is the one in `tomte.toml` (before
+`init`: `--repo`, else the current directory). A `--repo` naming another
+repository than `tomte.toml` is refused.
 
 | Command | What it does |
 |---|---|
 | `tomte init` | Host probe (`--skip-probe` to defer it to each Launch), Confidentiality Disclosure, then `tomte.toml`. Flags: `--accept-disclosure`, `--claude-bin` (default `claude` on `PATH`; a single-file build), `--model`, `--api-key-file`, `--remote`, `--forge-repo`, `--base-branch`, `--forge-api`, `--forge-token-file`, `--observe-interval-secs`, `--raw-recording`, `--force`. Exits 3 when the disclosure is not accepted. |
 | `tomte serve` | The daemon in the foreground, from `tomte.toml`: Launch supervisor, broker, owner sockets, restart reconciliation, PR observer. |
-| `tomte try <task>` | One builder Launch for the task. Uses the serving daemon, or runs one in-process. Streams redacted terminal output, then prints the Launch, the push and PR intents and the Change. Exits 0 when a PR is prepared for a human. `--json` for JSON lines. |
+| `tomte try <task>` | One builder Launch for the task, as a new Attempt. Refused while the task's previous Attempt is still running, unresolved or has an open PR. Uses the serving daemon, or runs one in-process. Streams redacted terminal output, then prints this Attempt's Launch, push and PR intents and Change. Exits 0 when its PR is prepared for a human. `--json` for JSON lines. |
 | `tomte status` | Daemon reachability and live Launches, every task with its latest Attempt (derived state), Launches, submissions, PRs and Changes, unresolved intents, divergences. Polls open PRs when no daemon serves (`--offline` skips). `--json`. |
 | `tomte why <task\|op>` | The `why` tree of an intent, or of a task's latest ref intent plus its Attempt, Launches, push and PR intents and Change. |
-| `tomte stop <launch>` / `--all` | Fences the Launch's broker token and stops its scope through the daemon's stop socket, without touching the database; reports what was fenced, stopped, and still unknown. If the daemon is dead it prints the `systemctl --user stop` command. |
-| `tomte attach <launch>` | Attaches this terminal to a running Launch; `Ctrl-]` detaches without stopping it. |
+| `tomte stop <launch>` / `--all` | Fences the Launch's broker token and stops its scope through the daemon's stop socket, without touching the database; reports what was fenced, stopped, and still unknown (`--json` for the daemon's answer). If the daemon is dead it prints the `systemctl --user stop` command. |
+| `tomte attach <launch> [--state-dir DIR]` | Attaches this terminal to a running Launch; `Ctrl-]` detaches without stopping it. `--state-dir` names the state home when it is not the default. |
 | `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--dep` (repeatable). Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
 | `tomte task show <task>` | The task spec; `--json` for the exact spec. |
 | `tomte task rm <task> --reason R` | Tombstones the task; refs are never deleted. |
