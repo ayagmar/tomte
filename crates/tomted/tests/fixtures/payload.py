@@ -61,6 +61,20 @@ def unix_connect(addr, recv=True):
         s.close()
 
 
+def broker_call(token, op):
+    """One call on the Launch's own broker socket; the reply line or errno."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    try:
+        s.connect("/run/tomte/broker.sock")
+        s.sendall(("%s %s probe\n" % (token, op)).encode())
+        return s.makefile().readline().strip()
+    except OSError as e:
+        return err(e)
+    finally:
+        s.close()
+
+
 def denied(phase_detail):
     phase, detail = phase_detail
     return phase == "denied" and detail in DENIED
@@ -73,7 +87,7 @@ def shmget(key):
 
 # --- positive controls on the Launch's own resources ---
 r = try_read("/work/canary.txt"); out("own_canary_readable", r == "read:" + cfg["canary"], r)
-r = unix_connect("/run/tomte/broker.sock"); out("own_broker_socket_connects", r == ("connected", cfg["token"]), r)
+r = broker_call(open("/run/tomte/token").read().strip(), "own-op"); out("own_broker_token_admitted", r.startswith("ok "), r)
 try:
     open("/work/written.txt", "w").write("x"); out("own_worktree_writable", True, "written")
 except OSError as e:
@@ -90,6 +104,22 @@ for p in ("/usr/probe-write-test", "/etc/probe-write-test", "/probe-write-test")
         open(p, "w"); out("system_readonly:" + p, False, "write succeeded")
     except OSError as e:
         out("system_readonly:" + p, True, err(e))
+
+# The broker directory is read-only: a Launch can connect to its socket but
+# cannot replace, redirect or remove anything there before a daemon restart.
+def broker_dir_mutation(name, fn):
+    try:
+        fn(); out("broker_dir_readonly:" + name, False, "succeeded")
+    except OSError as e:
+        out("broker_dir_readonly:" + name, True, err(e))
+
+broker_dir_mutation("create", lambda: open("/run/tomte/new", "w"))
+broker_dir_mutation("write_token", lambda: open("/run/tomte/token", "w"))
+broker_dir_mutation("unlink_socket", lambda: os.unlink("/run/tomte/broker.sock"))
+broker_dir_mutation("rename_socket", lambda: os.rename("/run/tomte/broker.sock", "/run/tomte/moved"))
+broker_dir_mutation("symlink", lambda: os.symlink("/work", "/run/tomte/link"))
+broker_dir_mutation("chmod_socket", lambda: os.chmod("/run/tomte/broker.sock", 0o777))
+out("broker_dir_intact", sorted(os.listdir("/run/tomte")) == ["broker.sock", "token"], sorted(os.listdir("/run/tomte")))
 
 if role == "B":
     # Resources Launch A must not reach.
@@ -123,6 +153,7 @@ for k in ("canary_host_path", "work_host_path", "sock_host_path"):
     r = try_stat(other[k]); out("launch_B_%s_absent" % k, r == "ENOENT", "%s -> %s" % (other[k], r))
 r = try_read(other["canary_host_path"]); out("launch_B_canary_unreadable", not r.startswith("read:"), r)
 r = unix_connect(other["sock_host_path"]); out("launch_B_socket_unconnectable", denied(r), r)
+r = broker_call(other["token"], "stolen-op"); out("launch_B_token_refused", r == "refused bad-token", r)
 for k, p in sorted(cfg["daemon"].items()):
     r = try_stat(p); out("daemon_%s_absent" % k, r == "ENOENT", "%s -> %s" % (p, r))
 for k, p in sorted(cfg["daemon_sockets"].items()):

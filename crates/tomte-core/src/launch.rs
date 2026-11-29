@@ -490,10 +490,25 @@ fn forced(generation: Generation, cause: StopCause) -> (LaunchState, Vec<LaunchE
     )
 }
 
-/// The deterministic systemd scope unit of a Launch (ADR-0002 §1). Restart
-/// probes find a Launch only by this name, never by PID.
-pub fn scope_unit(id: &LaunchId) -> String {
-    format!("tomte-launch-{id}.scope")
+/// The deterministic systemd scope unit of a Launch (ADR-0002 §1), unique
+/// on the host: `home` is [`home_tag`] of the daemon's state home, so two
+/// state homes using the same Launch id never share a unit. Restart probes
+/// find a Launch only by this name (persisted at registration), never by
+/// PID.
+pub fn scope_unit(id: &LaunchId, home: &str) -> String {
+    format!("tomte-launch-{id}-{home}.scope")
+}
+
+/// A short deterministic tag for a state home: 64-bit FNV-1a of its
+/// canonical path bytes, as 16 hex digits. Not a security boundary: it only
+/// keeps one owner's state homes apart.
+pub fn home_tag(canonical_home: &[u8]) -> String {
+    let hash = canonical_home
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
 }
 
 /// Subdirectory of the daemon state directory holding owner attach sockets.

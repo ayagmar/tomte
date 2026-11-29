@@ -17,12 +17,17 @@ pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
-/// Spawns `cmd` with `inherit` passed down at its current number. The
+/// Spawns `cmd` with each of `inherit` passed down at its current number. The
 /// descriptor is inheritable only inside the spawn lock and is closed in
 /// this process before the lock is released.
-pub(crate) fn spawn_inheriting(cmd: &mut Command, inherit: OwnedFd) -> io::Result<Child> {
+pub(crate) fn spawn_inheriting<const N: usize>(
+    cmd: &mut Command,
+    inherit: [OwnedFd; N],
+) -> io::Result<Child> {
     let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    fcntl_setfd(&inherit, FdFlags::empty())?;
+    for fd in &inherit {
+        fcntl_setfd(fd, FdFlags::empty())?;
+    }
     let child = cmd.spawn();
     drop(inherit);
     child

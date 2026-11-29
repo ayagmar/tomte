@@ -1,5 +1,6 @@
 //! The SQLite WAL store: intent journal, task spec projection, display
-//! aliases and divergence records (ADR-0001 §1, §5).
+//! aliases, divergence records (ADR-0001 §1, §5) and the Launch registry
+//! (ADR-0002 §1).
 //!
 //! One `Store` owns the only connection, and the engine holds the state
 //! home's writer lock, so there is a single writer. Every write is one
@@ -18,9 +19,14 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod launches;
+
+pub use launches::state_label;
+
 /// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
 /// applied migrations are never edited, only appended to.
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -78,7 +84,30 @@ CREATE TABLE task_aliases (
     alias   INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL UNIQUE
 ) STRICT;
-"];
+",
+    r"
+-- One row per registered Launch, written before its scope is spawned
+-- (ADR-0002 §1). `state` and `terminal` are derived from the replayed events.
+CREATE TABLE launches (
+    launch_id  TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 0),
+    scope_unit TEXT NOT NULL UNIQUE,
+    manifest   TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    terminal   INTEGER NOT NULL CHECK (terminal IN (0, 1)),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE launch_events (
+    launch_id   TEXT NOT NULL REFERENCES launches(launch_id),
+    seq         INTEGER NOT NULL CHECK (seq >= 1),
+    event       TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, seq)
+) STRICT;
+",
+];
 
 /// The newest schema version this build knows.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;

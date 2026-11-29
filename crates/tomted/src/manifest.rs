@@ -20,7 +20,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use tomte_core::ids::{Generation, LaunchId};
-use tomte_core::launch::{REAP_TERM_GRACE, launch_id_is_unit_safe, scope_unit};
+use tomte_core::launch::{REAP_TERM_GRACE, launch_id_is_unit_safe};
 
 use crate::host::{Tiocsti, VerifiedHost};
 use crate::sandbox::{SANDBOX_EXEC, SandboxArgs};
@@ -55,8 +55,11 @@ const HELPER: &str = "/run/tomte-helper/tomted";
 
 /// Read-only system roots for Landlock. `/dev` is read-write for ttys and
 /// `/dev/null`.
-const LANDLOCK_READ_ONLY: [&str; 3] = ["/usr", "/etc", "/proc"];
-const LANDLOCK_READ_WRITE: [&str; 4] = ["/dev", WORK_DIR, "/tmp", SOCK_DIR];
+/// [`SOCK_DIR`] is read-only: connecting to the broker socket and reading
+/// the token need no write access, and a writable directory would let a
+/// Launch replace the socket the daemon later removes or rebinds.
+const LANDLOCK_READ_ONLY: [&str; 4] = ["/usr", "/etc", "/proc", SOCK_DIR];
+const LANDLOCK_READ_WRITE: [&str; 3] = ["/dev", WORK_DIR, "/tmp"];
 
 /// System files under `/etc` the toolchain and TLS need. Optional ones may be
 /// absent on a host.
@@ -217,10 +220,12 @@ pub struct IsolationManifest {
 }
 
 impl IsolationManifest {
-    /// The Tier-1 manifest for `launch` on a probed host.
+    /// The Tier-1 manifest for `launch` on a probed host, running in the
+    /// scope `unit` (`tomte_core::launch::scope_unit`).
     pub fn tier1(
         host: &VerifiedHost,
         launch: LaunchId,
+        unit: String,
         generation: Generation,
         dirs: LaunchDirs,
         command: Vec<OsString>,
@@ -236,7 +241,7 @@ impl IsolationManifest {
             }
         }
         Ok(Self {
-            unit: scope_unit(&launch),
+            unit,
             launch,
             generation,
             tools: host.tools().clone(),
@@ -270,7 +275,7 @@ impl IsolationManifest {
         self.generation
     }
 
-    /// The deterministic scope unit, `tomte-launch-<id>.scope`.
+    /// The deterministic scope unit, `tomte-launch-<id>-<home>.scope`.
     pub fn scope_unit(&self) -> &str {
         &self.unit
     }
@@ -328,7 +333,7 @@ impl IsolationManifest {
             "--bind".into(),
             self.dirs.work.clone().into(),
             WORK_DIR.into(),
-            "--bind".into(),
+            "--ro-bind".into(),
             self.dirs.sock.clone().into(),
             SOCK_DIR.into(),
             "--ro-bind".into(),
@@ -376,6 +381,7 @@ mod tests {
         let manifest = IsolationManifest::tier1(
             &host,
             LaunchId::new("L1"),
+            "tomte-launch-L1-0123456789abcdef.scope".into(),
             Generation(3),
             dirs.clone(),
             vec!["/bin/sh".into()],
@@ -435,6 +441,14 @@ mod tests {
                 );
             }
         }
+        // The workspace is the only writable bind: the socket directory is
+        // read-only, so a Launch cannot replace its broker socket.
+        let writable: Vec<&str> = bwrap_args
+            .windows(2)
+            .filter(|w| w[0] == "--bind")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(writable, [dirs.work.to_str().unwrap()]);
         assert!(!bwrap_args.iter().any(|a| a == "--new-session"));
         assert!(bwrap_args.iter().any(|a| a == "--clearenv"));
         assert_eq!(argv.last().map(String::as_str), Some("/bin/sh"));

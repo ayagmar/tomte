@@ -11,8 +11,10 @@ The engine is the `tomted` library. The `tomte` CLI runs it in-process: each
 command takes an exclusive `flock` on `<home>/tomted.lock` for its whole run,
 so there is one writer at a time, and a second process fails with "another
 tomted process holds the writer lock". Taking the lock is a daemon start: the
-engine reconciles every unresolved intent before running the command. The
-long-running daemon and control socket arrive with S1-08/S1-10.
+engine reconciles every unresolved intent before running the command.
+`tomted serve` (S1-08) is the long-running daemon: it holds the same lock for
+its lifetime, so task commands fail while it runs, and serves the owner
+control sockets ([fencing-and-stop.md](fencing-and-stop.md)).
 
 A repository belongs to one state home. The engine also locks
 `<git-common-dir>/tomte.lock` and records its home in
@@ -34,6 +36,9 @@ refused, for open and for restore alike, after waiting up to
 | `tomted.lock` | Single-writer lock |
 | `ops/<op_id>.lock` | Quiescence lock of one Git CAS child |
 | `restore-in-progress` | JSON restore marker, present only during a restore |
+| `launches/<id>/` | A Launch's private workspace (`work/`) and socket directory (`sock/`: broker socket, token) |
+| `attach/<id>.sock` | Owner attach socket of a running Launch |
+| `control/stop.sock`, `control/owner.sock` | `tomted serve` owner sockets |
 
 The home is created with mode `0700`. The database records the repository's
 common Git directory and refuses to open against another repository. That
@@ -49,7 +54,8 @@ before a backup. Every write, metadata included, is one `BEGIN IMMEDIATE`
 transaction.
 
 Schema migrations are an append-only list in `store.rs`, tracked by
-`PRAGMA user_version`; a database with a newer version is refused.
+`PRAGMA user_version`; a database with a newer version is refused. A
+version-1 build therefore refuses a database written by S1-08 (version 2).
 
 | Table | Owner | Content |
 |---|---|---|
@@ -58,6 +64,8 @@ Schema migrations are an append-only list in `store.rs`, tracked by
 | `divergences` | SQLite | Durable `UnexpectedRefDivergence` records |
 | `task_aliases` | SQLite | Display aliases `#N`, never reused, never rebuilt from Git |
 | `task_specs` | Git (projection) | Folded task specs; rebuilt by `tomte tasks reindex` |
+| `launches` | SQLite | One row per registered Launch: attempt, generation (at most `i64::MAX`; larger is refused, never clamped), scope unit (`tomte-launch-<id>-<home-hash>.scope`, used as recorded after a restart), manifest, derived `state`/`terminal` (schema version 2) |
+| `launch_events` | SQLite | Every accepted Launch event, in order |
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
@@ -194,7 +202,8 @@ with no database, or an unreadable marker, is refused.
 - Disk-pressure limits from ADR-0001 §5: the 64 MB WAL soft target and the
   incident when free space drops below 512 MB are not enforced. The WAL is
   only bounded by `wal_autocheckpoint` and the `PASSIVE` checkpoint on close.
-  Deferred to S1-06 (data minimization) and S1-08 (full-disk stop path).
+  Deferred to S1-06 (data minimization). The full-disk stop path itself is
+  S1-08: stopping needs no SQLite write.
 - A SIGKILL inside Git's own ref transaction can leave
   `<ref>.lock` behind. Recovery still settles correctly from the ref, but
   later CAS attempts on that ref fail until the owner removes the stale lock.
