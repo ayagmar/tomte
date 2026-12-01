@@ -99,6 +99,8 @@ allows one non-terminal intent per serialization key, below the core's
 
 Schema 9 adds `active_launch_artifacts`, one `(launch_id, generation, role)` per Attempt. It also records a terminal scope's independently confirmed absence when there is no permit or Launch event to carry that proof. Migration does not infer absence from a terminal state. Registration publishes this reference after staging both files. Migration does not invent artifacts for older Launches. A binary that supports only schema 8 refuses an upgraded database; restore a pre-upgrade backup to downgrade.
 
+Schema 10 adds `review_rounds.rework_cause`. The admission transaction records the typed failure that authorized the repair along with its budget charge. Migration leaves older rows without a cause: they cannot launch a repair based on guessed findings. Binaries through schema 9 refuse a schema 10 database.
+
 ## Task refs
 
 `refs/tomte/tasks/<task_id>` (`tm-` plus 16 lowercase Crockford base32

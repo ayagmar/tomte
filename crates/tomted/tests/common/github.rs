@@ -59,6 +59,8 @@ pub struct MockPr {
 
 #[derive(Debug)]
 struct State {
+    resources: BTreeMap<String, Value>,
+    unavailable: Option<(String, Arc<Hold>)>,
     prs: Vec<MockPr>,
     posts: u32,
     requests: u32,
@@ -78,11 +80,17 @@ const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
 
 impl MockGitHub {
     pub fn start(remote: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at(remote, "127.0.0.1:0")
+    }
+
+    pub fn start_at(remote: &Path, address: &str) -> Self {
+        let listener = TcpListener::bind(address).unwrap();
         let mock = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
             remote: remote.to_owned(),
             state: Arc::new(Mutex::new(State {
+                resources: BTreeMap::new(),
+                unavailable: None,
                 prs: Vec::new(),
                 posts: 0,
                 requests: 0,
@@ -102,6 +110,39 @@ impl MockGitHub {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn resource(&self, path: &str, json: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .resources
+            .insert(format!("/repos/{REPO}/{path}"), json);
+    }
+
+    /// Hold this GET, then return 503 on this and every subsequent poll.
+    pub fn unavailable(&self, path: &str) -> Arc<Hold> {
+        let hold = Arc::new(Hold::armed());
+        self.state.lock().unwrap().unavailable =
+            Some((format!("/repos/{REPO}/{path}"), hold.clone()));
+        hold
+    }
+
+    /// A completed Actions run on the mock PR's test merge commit.
+    pub fn ci(&self, head: &Oid, base: &Oid, run: u64, conclusion: &str) {
+        self.ci_attempt(head, base, run, 1, conclusion);
+    }
+    pub fn ci_attempt(&self, head: &Oid, base: &Oid, run: u64, attempt: u64, conclusion: &str) {
+        self.resource(
+            &format!("commits/{MERGE_SHA}"),
+            json!({"sha":MERGE_SHA,"parents":[{"sha":base.as_str()},{"sha":head.as_str()}]}),
+        );
+        self.resource(&format!("actions/workflows/2/runs?head_sha={MERGE_SHA}&per_page=100"),json!({"total_count":1,"workflow_runs":[{"workflow_id":2,"id":7,"head_sha":MERGE_SHA,"repository":{"full_name":REPO},"run_number":run,"run_attempt":attempt,"check_suite_id":8,"status":"completed","conclusion":conclusion}]}));
+        self.resource(
+            "check-suites/8",
+            json!({"id":8,"app":{"id":4},"head_sha":MERGE_SHA}),
+        );
+        self.resource(&format!("actions/runs/7/attempts/{attempt}/jobs?per_page=100"),json!({"total_count":1,"jobs":[{"name":"test","run_id":7,"run_attempt":attempt,"status":"completed","head_sha":MERGE_SHA,"conclusion":conclusion}]}));
     }
 
     pub fn set_mode(&self, mode: CreateMode) {
@@ -165,7 +206,21 @@ impl MockGitHub {
         let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let base = format!("/repos/{REPO}/pulls");
+        let (resource, unavailable) = {
+            let state = self.state.lock().unwrap();
+            let unavailable = state
+                .unavailable
+                .as_ref()
+                .filter(|(path, _)| path == target)
+                .map(|(_, hold)| hold.clone());
+            (state.resources.get(target).cloned(), unavailable)
+        };
         let (status, reply) = match (method, path.strip_prefix(&base)) {
+            ("GET", _) if let Some(hold) = unavailable => {
+                hold.pass();
+                (503, json!({"message": "Service Unavailable"}))
+            }
+            ("GET", _) if let Some(resource) = resource => (200, resource),
             ("POST", Some("")) => match self.create(&body) {
                 Some(answer) => answer,
                 None => return,
@@ -260,11 +315,11 @@ impl MockGitHub {
             "state": if pr.open { "open" } else { "closed" },
             "merged": merged,
             "merged_at": if merged { json!("2026-11-29T00:00:00Z") } else { Value::Null },
-            "merge_commit_sha": if merged { json!(MERGE_SHA) } else { Value::Null },
+            "merge_commit_sha": MERGE_SHA,
             "title": "t",
             "body": pr.body,
             "head": {"ref": pr.head_ref, "sha": head},
-            "base": {"ref": pr.base_ref, "repo": {"full_name": REPO}},
+            "base": {"ref": pr.base_ref, "sha": branch_head(&self.remote, &pr.base_ref), "repo": {"full_name": REPO}},
         }))
     }
 }

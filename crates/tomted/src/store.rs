@@ -435,6 +435,7 @@ CREATE VIEW confirmed_launch_absence AS
  UNION ALL SELECT launch_id FROM resource_permits WHERE state='gone'
  UNION ALL SELECT launch_id FROM launch_events WHERE event IN ('ScopeReaped','ScopeConfirmedGone');
 ",
+    "ALTER TABLE review_rounds ADD COLUMN rework_cause TEXT CHECK(rework_cause IN ('required_leaf','workflow_gate','review_findings'));",
 ];
 
 /// The newest schema version this build knows.
@@ -1310,7 +1311,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

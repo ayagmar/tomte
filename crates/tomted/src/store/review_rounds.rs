@@ -15,7 +15,7 @@
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use tomte_core::attempt::BudgetAcceptanceRefusal;
-use tomte_core::evidence::{DraftCiPolicy, EvidenceBinding};
+use tomte_core::evidence::{DraftCiPolicy, EvidenceBinding, ReworkCause, compile_join};
 use tomte_core::fence::FenceTable;
 use tomte_core::ids::{AttemptId, BranchName, Generation, LaunchId, OpId};
 use tomte_core::intent::Intent;
@@ -57,6 +57,9 @@ pub(super) enum ParkDto {
     VetoedPathTouched,
     ReplacementRejected,
     ReplacementOwnerResolved,
+    BuilderWithoutPush,
+    ReviewerWithoutVerdict,
+    ReplacementSuperseded,
     StaleAdmission,
 }
 
@@ -110,6 +113,9 @@ pub(super) fn park_out(reason: RoundParkReason) -> ParkDto {
         RoundParkReason::VetoedPathTouched => ParkDto::VetoedPathTouched,
         RoundParkReason::ReplacementRejected => ParkDto::ReplacementRejected,
         RoundParkReason::ReplacementOwnerResolved => ParkDto::ReplacementOwnerResolved,
+        RoundParkReason::BuilderWithoutPush => ParkDto::BuilderWithoutPush,
+        RoundParkReason::ReviewerWithoutVerdict => ParkDto::ReviewerWithoutVerdict,
+        RoundParkReason::ReplacementSuperseded => ParkDto::ReplacementSuperseded,
         RoundParkReason::StaleAdmission => ParkDto::StaleAdmission,
     }
 }
@@ -121,6 +127,9 @@ pub(super) fn park_in(reason: ParkDto) -> RoundParkReason {
         ParkDto::VetoedPathTouched => RoundParkReason::VetoedPathTouched,
         ParkDto::ReplacementRejected => RoundParkReason::ReplacementRejected,
         ParkDto::ReplacementOwnerResolved => RoundParkReason::ReplacementOwnerResolved,
+        ParkDto::BuilderWithoutPush => RoundParkReason::BuilderWithoutPush,
+        ParkDto::ReviewerWithoutVerdict => RoundParkReason::ReviewerWithoutVerdict,
+        ParkDto::ReplacementSuperseded => RoundParkReason::ReplacementSuperseded,
         ParkDto::StaleAdmission => RoundParkReason::StaleAdmission,
     }
 }
@@ -317,6 +326,13 @@ pub enum RoundInput<'a> {
     ReplacementRejected,
     /// The owner resolved the admitted replacement push.
     ReplacementOwnerResolved,
+    LaneEndedWithoutOutput(tomte_core::evidence::ReviewRole),
+    ReplacementSuperseded {
+        tip: &'a tomte_core::ids::RefValue,
+        original: &'a OpId,
+        op: &'a OpId,
+        now: u64,
+    },
     /// The Change's base moved.
     BaseMoved,
 }
@@ -350,6 +366,26 @@ impl Store {
         Ok(load(&self.conn, attempt)?.map(|(round, _)| round))
     }
 
+    pub(crate) fn rework_cause(
+        &self,
+        attempt: &AttemptId,
+        epoch: tomte_core::change::CandidateEpoch,
+    ) -> Result<ReworkCause> {
+        let reason: Option<String> = self.conn.query_row(
+            "SELECT rework_cause FROM review_rounds WHERE attempt_id=?1 AND epoch=?2",
+            params![attempt.as_str(), sql_int("epoch", epoch.0)?],
+            |row| row.get(0),
+        )?;
+        match reason.as_deref() {
+            Some("required_leaf") => Ok(ReworkCause::RequiredLeaf),
+            Some("workflow_gate") => Ok(ReworkCause::WorkflowGate),
+            Some("review_findings") => Ok(ReworkCause::ReviewFindings),
+            _ => Err(Error::Admission(
+                "replacement has no recorded failure route".into(),
+            )),
+        }
+    }
+
     /// Starts the review of a v6 Attempt: the first round on its stored
     /// Change's current binding. Refused once the Attempt has a round (the
     /// stored round is replayed, never constructed again) and while its
@@ -375,6 +411,147 @@ impl Store {
             insert(&store.conn, attempt, &round)?;
             Ok(round)
         })
+    }
+
+    /// Finish an admitted push without a Git/SQLite transaction. All three local
+    /// journals move together, including after a crash following the remote CAS.
+    pub fn finish_replacement(
+        &mut self,
+        attempt: &AttemptId,
+        original: &OpId,
+        scope: tomte_core::review::ScopeAssessment,
+        now: u64,
+    ) -> Result<ReviewRound> {
+        use tomte_core::{
+            attempt::AttemptEvent,
+            change::ChangeEvent,
+            launch::{FailureReason, LaunchState},
+        };
+        self.immediate(|store| {
+            let Facts {
+                report,
+                round,
+                record,
+            } = facts(store, attempt)?;
+            let ReviewRoundState::ReplacementAdmitted(admission) = round.state() else {
+                return Err(refused(attempt, &RoundRefusal::Closed));
+            };
+            let view = report.view();
+            if view.intents.iter().any(|i| !i.state().is_terminal())
+                || view.launches.iter().any(|l| {
+                    !l.state().is_terminal()
+                        || l.state() == LaunchState::Failed(FailureReason::ReapUnconfirmed)
+                })
+            {
+                return Err(refused(attempt, &RoundRefusal::ObsoleteNotDrained));
+            }
+            let change = report
+                .submissions
+                .iter()
+                .find(|s| &s.submission.push_op == original)
+                .and_then(|s| s.change.as_ref())
+                .filter(|c| *c == view.change)
+                .ok_or_else(|| refused(attempt, &RoundRefusal::StaleCandidate))?;
+            let mut candidate = change
+                .state()
+                .candidate()
+                .cloned()
+                .ok_or_else(|| refused(attempt, &RoundRefusal::StaleCandidate))?;
+            let submission = report
+                .submissions
+                .iter()
+                .find(|s| s.submission.push_op == admission.op_id)
+                .ok_or_else(|| refused(attempt, &RoundRefusal::WrongOperation))?;
+            let push = submission
+                .push
+                .as_ref()
+                .ok_or_else(|| refused(attempt, &RoundRefusal::WrongOperation))?;
+            if submission.submission.target_base != candidate.target_base_oid
+                || submission.submission.target_ref != candidate.target_ref
+            {
+                return Err(refused(attempt, &RoundRefusal::StaleCandidate));
+            }
+            candidate.pr_head_oid = submission.submission.candidate.clone();
+            candidate.tree_oid = submission.submission.tree.clone();
+            let event = ChangeEvent::CandidateReplaced {
+                new_candidate: candidate,
+                expected_old_oid: admission.expected_remote_old.clone(),
+            };
+            let permits = store.permits(super::permits::NO_NEW_RESERVATIONS)?;
+            let (next, changed) = round
+                .replaced(change, push, &event, scope, &permits)
+                .map_err(|r| refused(attempt, &r))?;
+            let journaled = load_v6(&store.conn, attempt)?;
+            let event_view = tomte_core::attempt::AttemptView {
+                change: &changed,
+                review_round: Some(&next),
+                ..view
+            };
+            let step = journaled
+                .attempt
+                .apply(AttemptEvent::CandidateReplaced, &event_view)
+                .map_err(|r| Error::Admission(format!("replacement: {r:?}")))?;
+            Self::append_change(&store.conn, original, &event, now)?;
+            persist(&store.conn, attempt, &round, &record, &next)?;
+            append(
+                &store.conn,
+                attempt,
+                journaled.seq,
+                &AttemptRecord::Lifecycle {
+                    event: AttemptEvent::CandidateReplaced,
+                    state: step.attempt.state().clone(),
+                },
+                now,
+            )?;
+            Ok(next)
+        })
+    }
+
+    /// Append the observation and invalidate a former pass in the same commit:
+    /// a crash between polling and dispatch cannot leave a stale durable pass.
+    pub(crate) fn record_lane_ci(
+        &mut self,
+        original: &OpId,
+        observation: &tomte_core::evidence::DraftCiObservation,
+        policy: &DraftCiPolicy,
+        now: u64,
+    ) -> Result<()> {
+        self.immediate(|s| {
+            s.append_ci(observation, now)?;
+            let Some(sub) = s.submission(original)? else {
+                return Ok(());
+            };
+            let Some(builder) = s.launch(&sub.launch)? else {
+                return Ok(());
+            };
+            s.refresh_pass(builder.attempt(), policy)
+        })
+    }
+
+    pub(crate) fn revalidate_pass(&mut self, id: &AttemptId, policy: &DraftCiPolicy) -> Result<()> {
+        self.immediate(|s| s.refresh_pass(id, policy))
+    }
+
+    fn refresh_pass(&self, id: &AttemptId, policy: &DraftCiPolicy) -> Result<()> {
+        let Some((round, record)) = load(&self.conn, id)? else {
+            return Ok(());
+        };
+        if round.state() != &ReviewRoundState::Passed {
+            return Ok(());
+        }
+        let report = crate::status::attempt_report(self, id.clone())?;
+        let view = report.view();
+        let ci = ci_projection(&self.conn, round.binding(), policy, view.change)?;
+        let review = current_review(&self.conn, round.binding(), view.change)?;
+        let join = compile_join(
+            view.change,
+            &round,
+            Some(&ci),
+            review.as_ref(),
+            view.intents,
+            &self.permits(super::permits::NO_NEW_RESERVATIONS)?,
+        );
+        persist(&self.conn, id, &round, &record, &round.refresh_pass(join))
     }
 
     /// Applies `input` to the stored current round through
@@ -418,6 +595,35 @@ impl Store {
                         view.intents,
                         permits,
                     )
+                }
+                RoundInput::LaneEndedWithoutOutput(role) => {
+                    use tomte_core::evidence::{EvidenceVerdict, ReviewRole, ReviewVerdict};
+                    let generation = crate::lanes::generation(&round, role)?;
+                    let ended = view.launches.iter().any(|l| {
+                        l.generation() == generation && crate::lanes::reaped(l)
+                    });
+                    let missing = match role {
+                        ReviewRole::Builder => matches!(round.state(), ReviewRoundState::ReplacementAdmitted(a) if store.intent(&a.op_id)?.is_none()),
+                        ReviewRole::Reviewer => {
+                            let review = current_review(&store.conn, round.binding(), view.change)?;
+                            !matches!(review.map(|r| r.verdict()), Some(EvidenceVerdict::Review(ReviewVerdict::Pass | ReviewVerdict::Findings)))
+                        }
+                    };
+                    if !ended || !missing { return Ok(round); }
+                    round.apply(&RoundEvent::LaneEndedWithoutOutput(role), view.change, view.intents, permits)
+                }
+                RoundInput::ReplacementSuperseded { tip, original, op, now } => {
+                    let push = admitted_push()?;
+                    if push.op_id() != op || !report.submissions.iter().any(|s| &s.submission.push_op == original && s.change.as_ref() == Some(view.change)) {
+                        return Err(refused(attempt, &RoundRefusal::WrongOperation));
+                    }
+                    if let tomte_core::ids::RefValue::At(head) = tip {
+                        let event = tomte_core::change::ChangeEvent::ForgeObservedHeadMoved(head.clone());
+                        if view.change.apply(&event).as_ref() != Ok(view.change) {
+                            Self::append_change(&store.conn, original, &event, now)?;
+                        }
+                    }
+                    round.apply(&RoundEvent::ReplacementSuperseded { push: &push, tip }, view.change, view.intents, permits)
                 }
                 RoundInput::ReplacementRejected => {
                     let push = admitted_push()?;
@@ -505,6 +711,29 @@ impl Store {
             if let ReviewRoundState::ReplacementAdmitted(a) = after.state() {
                 let event = BudgetEvent::ReworkAccepted(after.binding().epoch, a.op_id.clone());
                 if !journaled.attempt.budget().accepted(&event) {
+                    let cause = compile_join(
+                        view.change,
+                        &round,
+                        ci.as_ref(),
+                        review.as_ref(),
+                        view.intents,
+                        permits,
+                    )
+                    .rework()
+                    .ok_or_else(|| refused(attempt, &RoundRefusal::NotFailed))?;
+                    let code = match cause {
+                        ReworkCause::RequiredLeaf => "required_leaf",
+                        ReworkCause::WorkflowGate => "workflow_gate",
+                        ReworkCause::ReviewFindings => "review_findings",
+                    };
+                    store.conn.execute(
+                        "UPDATE review_rounds SET rework_cause=?3 WHERE attempt_id=?1 AND epoch=?2",
+                        params![
+                            attempt.as_str(),
+                            sql_int("epoch", round.binding().epoch.0)?,
+                            code
+                        ],
+                    )?;
                     if !charged.budget().accepted(&event) {
                         return Err(refusal(attempt, BudgetAcceptanceRefusal::Inactive));
                     }

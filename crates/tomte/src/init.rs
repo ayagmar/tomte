@@ -151,6 +151,7 @@ pub fn run(home: &Path, repo: &Path, args: InitArgs) -> Result<ExitCode, tomted:
                 base_branch: args.base_branch,
                 api: args.forge_api,
                 token_file: forge_token_file,
+                draft_ci: None,
                 observe_interval_secs: args.observe_interval_secs,
             }),
         recording: RecordingSettings {

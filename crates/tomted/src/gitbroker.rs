@@ -71,6 +71,14 @@ pub const SUBMIT: &str = "submit:";
 /// call to its single writer thread ([`WriterLog`]); tests may use an engine
 /// directly.
 pub trait IntentLog: Send + Sync + fmt::Debug {
+    /// Resolve a rework builder's assignment from the durable round. A log
+    /// without a coordinator cannot authorize a replacement.
+    fn replacement(
+        &self,
+        _launch: &LaunchId,
+    ) -> Result<Option<(OpId, tomte_core::review::ReplacementAdmission)>> {
+        Ok(None)
+    }
     /// Journals a new `Pending` push intent with its submission, atomically.
     fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent>;
     /// Journals a new `Pending` PR intent linked to the submission of
@@ -106,6 +114,12 @@ fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 }
 
 impl IntentLog for Mutex<Engine> {
+    fn replacement(
+        &self,
+        launch: &LaunchId,
+    ) -> Result<Option<(OpId, tomte_core::review::ReplacementAdmission)>> {
+        crate::lanes::replacement(&engine(self), launch)
+    }
     fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()> {
         engine(self).store.record_push_child(op, &child)
     }
@@ -191,6 +205,13 @@ impl WriterLog {
 }
 
 impl IntentLog for WriterLog {
+    fn replacement(
+        &self,
+        launch: &LaunchId,
+    ) -> Result<Option<(OpId, tomte_core::review::ReplacementAdmission)>> {
+        let id = launch.clone();
+        self.ask(move |e| crate::lanes::replacement(e, &id))
+    }
     fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()> {
         let op = op.clone();
         self.ask(move |e| e.store.record_push_child(&op, &child))
@@ -417,6 +438,64 @@ impl GitBroker {
         &self.forge
     }
 
+    /// A base-only move may name an object not present in any previous submission.
+    /// Fetching the base for checkout never changes the admitted push lease.
+    pub(crate) fn ensure_lane_base(&self, base: &Oid) -> Result<()> {
+        if self
+            .trusted
+            .resolve(&format!("{base}^{{commit}}"))
+            .as_ref()
+            .ok()
+            == Some(base)
+        {
+            return Ok(());
+        }
+        let (_, pin) = pins(&ids::new_op_id()?)?;
+        let fetched = self
+            .trusted
+            .fetch_base(&self.remote, &self.base_branch, &pin)?;
+        self.trusted.unpin(&pin)?;
+        if &fetched != base {
+            return Err(Error::Admission("base moved before checkout".into()));
+        }
+        Ok(())
+    }
+
+    /// Never poll or push a recovered Change using a different forge or remote.
+    pub(crate) fn lane_source(&self, original: &OpId) -> Result<Submission> {
+        let prior = self.load(original)?;
+        let sub = self
+            .log
+            .submission(original)?
+            .ok_or_else(|| Error::NotFound(original.to_string()))?;
+        let same = matches!(prior.target(),IntentTarget::RemotePush{remote,repo,branch,candidate,..} if remote==&self.remote && repo==&self.repo && branch==&sub.branch && candidate==&sub.candidate);
+        if !same
+            || sub.repo != self.repo
+            || sub.forge_origin != self.forge.origin()?
+            || sub.target_ref != target_ref(&self.base_branch)?
+        {
+            return Err(Error::Admission(
+                "lane source changed since PR creation".into(),
+            ));
+        }
+        Ok(sub)
+    }
+
+    pub(crate) fn risk_policy(
+        &self,
+        binding: &tomte_core::evidence::EvidenceBinding,
+        paths: &[String],
+    ) -> Result<tomte_core::review::RiskPolicy> {
+        Ok(tomte_core::review::RiskPolicy::classify(
+            self.trusted.low_risk(binding, paths, &self.policy)?,
+            0,
+        ))
+    }
+
+    pub(crate) fn replacement_head(&self, branch: &BranchName) -> Result<RefValue> {
+        self.trusted.ls_remote(&self.remote, branch)
+    }
+
     /// The trusted repository.
     pub fn trusted(&self) -> &TrustedRepo {
         &self.trusted
@@ -429,6 +508,30 @@ impl GitBroker {
 
     fn submit(&self, gate: &Gate<'_>, candidate: &Oid) -> std::result::Result<Reply, Failed> {
         let launch = gate.launch();
+        let assignment = self.log.replacement(launch).at(Step::Journal)?;
+        // Serialise concurrent submissions using the SAME admitted operation/pins.
+        let admission_turn = assignment.as_ref().map(|(_, a)| self.turn(&a.op_id));
+        let _admission = match &admission_turn {
+            Some(t) => match t.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return Ok(Reply::Error("replacement-busy".into())),
+            },
+            None => None,
+        };
+        if let Some((original, a)) = &assignment {
+            let prior = self.lane_source(original).at(Step::Journal)?;
+            if prior.repo != a.binding.repo
+                || prior.branch != a.branch
+                || prior.candidate != a.expected_remote_old
+            {
+                return Ok(Reply::Error("replacement-target-changed".into()));
+            }
+        }
+        if let Some((_, a)) = &assignment
+            && self.log.intent(&a.op_id).at(Step::Journal)?.is_some()
+        {
+            return Ok(Reply::Error("replacement-already-journaled".into()));
+        }
         match self.prior(launch).at(Step::Journal)? {
             Prior::Nothing => {}
             Prior::OwnerSettled => return Ok(Reply::Error("submission-resolved-by-owner".into())),
@@ -442,10 +545,29 @@ impl GitBroker {
             }
             Prior::Pushed(_) => return Ok(Reply::Error("candidate-already-submitted".into())),
         }
-        let branch = Self::branch_for(launch).at(Step::Validate)?;
-        let push_op = ids::new_op_id().at(Step::Journal)?;
+        let (branch, push_op, expected, supersedes) = match &assignment {
+            Some((original, a)) => (
+                a.branch.clone(),
+                a.op_id.clone(),
+                RefValue::At(a.expected_remote_old.clone()),
+                Some(original.clone()),
+            ),
+            None => (
+                Self::branch_for(launch).at(Step::Validate)?,
+                ids::new_op_id().at(Step::Journal)?,
+                RefValue::Absent,
+                None,
+            ),
+        };
         let (head_pin, base_pin) = pins(&push_op).at(Step::Journal)?;
-        let prepared = self.prepare(launch, &push_op, candidate, &head_pin, &base_pin, &branch);
+        let prepared = self.prepare(
+            launch,
+            &push_op,
+            candidate,
+            (&head_pin, &base_pin),
+            &branch,
+            &expected,
+        );
         // The submission row keeps the base; only the candidate object must
         // stay pinned until it is pushed.
         let _ = self.trusted.unpin(&base_pin);
@@ -466,10 +588,10 @@ impl GitBroker {
                 remote: self.remote.clone(),
                 repo: self.repo.clone(),
                 branch,
-                expected_remote_old: RefValue::Absent,
+                expected_remote_old: expected,
                 candidate: candidate.clone(),
             },
-            None,
+            supersedes,
         );
         let push = match self.log.journal_push(intent, submission.clone()) {
             Ok(push) => push,
@@ -478,11 +600,15 @@ impl GitBroker {
                 return Err(Failed(Step::Journal, err));
             }
         };
+        drop(_admission);
         let push = match self.dispatch_push(gate, &push).at(Step::Push)? {
             Effect::Refused(refusal) => return Ok(Reply::Refused(refusal)),
             Effect::Ran(push) => *push,
         };
         match push.state().outcome() {
+            Some(OwnerDecision::Applied) if assignment.is_some() => {
+                Ok(Reply::Ok(format!("push={}", push.op_id())))
+            }
             Some(OwnerDecision::Applied) => self.open_pr(gate, &submission),
             Some(OwnerDecision::NotApplied) => {
                 Ok(Reply::Error(format!("push={} rejected", push.op_id())))
@@ -521,10 +647,11 @@ impl GitBroker {
         launch: &LaunchId,
         push_op: &OpId,
         candidate: &Oid,
-        head_pin: &RefName,
-        base_pin: &RefName,
+        pins: (&RefName, &RefName),
         branch: &BranchName,
+        expected: &RefValue,
     ) -> std::result::Result<std::result::Result<Submission, &'static str>, Failed> {
+        let (head_pin, base_pin) = pins;
         let work = LaunchDirs::new(&self.home.join(LAUNCHES_DIR), launch).work;
         let staging = self
             .home
@@ -546,13 +673,23 @@ impl GitBroker {
             Ok(valid) => valid,
             Err(rejection) => return Ok(Err(rejection.code())),
         };
-        // Never lease over a ref this broker did not create: a branch that
-        // exists already is someone else's.
-        if self
-            .trusted
-            .ls_remote(&self.remote, branch)
-            .at(Step::ReadRemote)?
-            != RefValue::Absent
+        if let RefValue::At(old) = expected
+            && self
+                .trusted
+                .validate(candidate, old, &self.policy)
+                .at(Step::Validate)?
+                .is_err()
+        {
+            return Ok(Err("replacement-not-descendant"));
+        }
+        // First submissions require absence. Rework always journals and dispatches
+        // the original lease, even if an intervening push will cause rejection.
+        if expected == &RefValue::Absent
+            && self
+                .trusted
+                .ls_remote(&self.remote, branch)
+                .at(Step::ReadRemote)?
+                != RefValue::Absent
         {
             return Ok(Err("branch-exists"));
         }
@@ -1271,6 +1408,15 @@ impl GitBroker {
             .submission(push_op)?
             .ok_or_else(|| Error::NotFound(format!("submission {push_op}")))?;
         let push = self.load(push_op)?;
+        if matches!(
+            push.target(),
+            IntentTarget::RemotePush {
+                expected_remote_old: RefValue::At(_),
+                ..
+            }
+        ) {
+            return Err(refused("replacement-already-has-pr"));
+        }
         let IntentTarget::RemotePush {
             remote,
             repo,

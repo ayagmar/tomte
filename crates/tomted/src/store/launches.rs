@@ -87,6 +87,22 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(journal) = super::attempt_events::load(&tx, launch.attempt())? {
+            let accepted = tomte_core::schedule::BudgetEvent::LaunchAccepted(launch.id().clone());
+            if !journal.attempt.budget().accepted(&accepted) {
+                journal
+                    .attempt
+                    .accept_budget(&accepted)
+                    .map_err(|r| super::attempt_events::refusal(launch.attempt(), r))?;
+                super::attempt_events::append(
+                    &tx,
+                    launch.attempt(),
+                    journal.seq,
+                    &super::AttemptRecord::Budget(accepted),
+                    now,
+                )?;
+            }
+        }
         if !permits::occupancy_known(&tx)? {
             return Err(Error::Admission(format!(
                 "launch {} refused: a prior scope's resource occupancy is unknown \
@@ -144,38 +160,42 @@ impl Store {
         event: LaunchEvent,
         now: u64,
     ) -> Result<Launch> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current, seq) =
-            load_launch(&tx, id)?.ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
-        let next = current
-            .apply(event)
-            .map_err(|refusal| Error::Admission(format!("launch {id}: {event:?}: {refusal:?}")))?
-            .launch;
-        tx.execute(
-            "INSERT INTO launch_events (launch_id, seq, event, recorded_at)
+        self.immediate(|store| {
+            let tx = &store.conn;
+            let (current, seq) =
+                load_launch(tx, id)?.ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
+            let next = current
+                .apply(event)
+                .map_err(|refusal| {
+                    Error::Admission(format!("launch {id}: {event:?}: {refusal:?}"))
+                })?
+                .launch;
+            tx.execute(
+                "INSERT INTO launch_events (launch_id, seq, event, recorded_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![
-                id.as_str(),
-                int(seq.saturating_add(1)),
-                encode_event(event),
-                int(now)
-            ],
-        )?;
-        tx.execute(
-            "UPDATE launches SET state = ?2, terminal = ?3 WHERE launch_id = ?1",
-            params![
-                id.as_str(),
-                state_label(next.state()),
-                next.state().is_terminal()
-            ],
-        )?;
-        if let Some(op) = permit_transition(&next, event) {
-            permits::follow_scope(&tx, &op)?;
-        }
-        tx.commit()?;
-        Ok(next)
+                params![
+                    id.as_str(),
+                    int(seq.saturating_add(1)),
+                    encode_event(event),
+                    int(now)
+                ],
+            )?;
+            tx.execute(
+                "UPDATE launches SET state = ?2, terminal = ?3 WHERE launch_id = ?1",
+                params![
+                    id.as_str(),
+                    state_label(next.state()),
+                    next.state().is_terminal()
+                ],
+            )?;
+            if let Some(op) = permit_transition(&next, event) {
+                permits::follow_scope(tx, &op)?;
+            }
+            if next.state().is_terminal() {
+                store.settle_lane_attempt(next.attempt(), now)?;
+            }
+            Ok(next)
+        })
     }
 
     /// A pending review must not be consumed as a builder report after a crash.

@@ -47,7 +47,15 @@ impl Daemon {
             Error::Invalid("no agent runtime configured; run `tomte init`".into())
         })?;
         let task = task.to_owned();
-        let (attempt, view) = self.ask(move |e| e.begin_attempt(&task))?;
+        let lanes = self.draft_ci.is_some() && runtime.pi().is_some();
+        let (attempt, view) = self.ask(move |e| {
+            let pair = e.begin_attempt(&task)?;
+            if lanes {
+                e.store
+                    .set_attempt_budget(&pair.0, 4, 1, crate::ids::now_ms())?;
+            }
+            Ok(pair)
+        })?;
         let launch = crate::ids::new_launch_id()?;
         let mut credential = None;
         let started = self.start_launch(&runtime, &attempt, &view, &launch, &mut credential, send);
@@ -209,7 +217,7 @@ impl Daemon {
         Ok((running, taps))
     }
 
-    fn prepare_pi(
+    pub(crate) fn prepare_pi(
         &self,
         attempt: &AttemptId,
         launch: &LaunchId,
@@ -286,17 +294,50 @@ impl Daemon {
                 outcome.launch.state()
             )));
         }
-        let mut bytes = Vec::new();
-        let read = fs::File::open(&path).and_then(|f| {
+        let report = read_report(&path);
+        self.sup
+            .report_finished(&launch, report.as_ref().is_ok_and(|r| r.defect.is_none()))
+            .map_err(launch_error)?;
+        Ok((
+            tomte_core::schedule::ScopeId { launch, generation },
+            report?,
+        ))
+    }
+}
+
+pub(crate) fn read_report(path: &std::path::Path) -> Result<crate::pi::ReviewReport> {
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .and_then(|f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "report is not a regular file",
+                ));
+            }
             f.take(crate::pi::MAX_REPORT_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
-        });
-        let report = crate::pi::parse_report(&bytes);
-        self.sup
-            .report_finished(&launch, read.is_ok() && report.defect.is_none())
-            .map_err(launch_error)?;
-        read.map_err(io_at(&path))?;
-        Ok((tomte_core::schedule::ScopeId { launch, generation }, report))
+        })
+        .map_err(io_at(path))?;
+    Ok(crate::pi::parse_report(&bytes))
+}
+
+#[cfg(test)]
+mod report_tests {
+    #[test]
+    fn report_rejects_links_and_fifos_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("regular");
+        std::fs::write(&target, "agent data").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(super::read_report(&link).is_err());
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        assert!(super::read_report(&fifo).is_err());
     }
 }
 
@@ -321,7 +362,7 @@ impl Drop for Credential {
     }
 }
 
-fn launch_error(err: crate::supervisor::LaunchError) -> Error {
+pub(crate) fn launch_error(err: crate::supervisor::LaunchError) -> Error {
     Error::Invalid(format!("launch: {err}"))
 }
 

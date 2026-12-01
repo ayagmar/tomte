@@ -1150,6 +1150,9 @@ fn round_park_reason(reason: RoundParkReason) -> &'static str {
         RoundParkReason::RoundBudgetExhausted => "review round limit reached",
         RoundParkReason::ScopeExpanded => "rework expanded beyond the recheck scope",
         RoundParkReason::VetoedPathTouched => "rework touched a vetoed path",
+        RoundParkReason::BuilderWithoutPush => "rework builder ended without a push",
+        RoundParkReason::ReviewerWithoutVerdict => "reviewer ended without usable evidence",
+        RoundParkReason::ReplacementSuperseded => "replacement push superseded on the remote",
         RoundParkReason::ReplacementRejected => "replacement push rejected",
         RoundParkReason::StaleAdmission => "replacement admission binding is stale",
         RoundParkReason::ReplacementOwnerResolved => {

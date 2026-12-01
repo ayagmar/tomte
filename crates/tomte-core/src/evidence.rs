@@ -391,6 +391,36 @@ pub enum JoinVerdict {
     ReviewBlocked(ReviewVerdict),
 }
 
+/// Only these authoritative failures may route work to another builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReworkCause {
+    RequiredLeaf,
+    WorkflowGate,
+    ReviewFindings,
+}
+impl JoinVerdict {
+    pub fn rework(self) -> Option<ReworkCause> {
+        match self {
+            Self::CiBlocked(DraftCiVerdict::LeafFailure) => Some(ReworkCause::RequiredLeaf),
+            Self::CiBlocked(DraftCiVerdict::GateFailure) => Some(ReworkCause::WorkflowGate),
+            Self::ReviewBlocked(ReviewVerdict::Findings) => Some(ReworkCause::ReviewFindings),
+            Self::Ready
+            | Self::UnknownOutcomeExclusion
+            | Self::ReplacementPending
+            | Self::OccupancyUnknown
+            | Self::RoundParked
+            | Self::StaleEvidenceExclusion
+            | Self::MissingEvidence
+            | Self::CiBlocked(
+                DraftCiVerdict::Unknown | DraftCiVerdict::Pass | DraftCiVerdict::DraftPolicyRefused,
+            )
+            | Self::ReviewBlocked(
+                ReviewVerdict::Unknown | ReviewVerdict::BuilderClaim | ReviewVerdict::Pass,
+            ) => None,
+        }
+    }
+}
+
 /// No positive join while a replacement is admitted or its effect unresolved.
 /// All owned mutation intents must be supplied, including obsolete ones.
 pub fn compile_join(

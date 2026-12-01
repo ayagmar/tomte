@@ -27,6 +27,7 @@ mod closure;
 #[path = "../common/mod.rs"]
 mod common;
 mod fencing;
+mod lanes;
 mod permits;
 mod pi;
 mod restart;

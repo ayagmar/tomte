@@ -153,9 +153,34 @@ pub struct ForgeFile {
     /// A file holding the API token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// When absent the daemon does not collect CI evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_ci: Option<DraftCiSettings>,
     /// Seconds between polls of open PRs for a human merge.
     #[serde(default = "default_interval")]
     pub observe_interval_secs: u64,
+}
+
+/// GitHub Actions identifiers, not user-controlled workflow or app names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftCiSettings {
+    pub app_id: std::num::NonZeroU64,
+    pub workflow_id: std::num::NonZeroU64,
+    pub required_leaves: Vec<String>,
+    /// Exact repository paths eligible for one-round review. No match is standard risk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_risk_paths: Vec<String>,
+}
+
+impl DraftCiSettings {
+    fn policy(&self) -> tomte_core::evidence::DraftCiPolicy {
+        tomte_core::evidence::DraftCiPolicy {
+            producer: self.app_id.to_string(),
+            workflow: self.workflow_id.to_string(),
+            required_leaves: self.required_leaves.clone(),
+        }
+    }
 }
 
 fn default_base() -> String {
@@ -309,6 +334,12 @@ impl Settings {
                 repo: f.repo.clone(),
                 base_branch: f.base_branch.clone(),
                 api_base: f.api.clone(),
+                draft_ci: f.draft_ci.as_ref().map(DraftCiSettings::policy),
+                low_risk_paths: f
+                    .draft_ci
+                    .as_ref()
+                    .map(|p| p.low_risk_paths.clone())
+                    .unwrap_or_default(),
                 token_file: f.token_file.clone(),
                 policy: CandidatePolicy::default(),
             }),

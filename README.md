@@ -86,6 +86,19 @@ reindex`, `capsule`, `backup`, `restore`) need it stopped. `tomted serve
 --home H --repo R [--remote URL --forge-repo O/N ...]` remains the flag-driven
 daemon entry point.
 
+To collect draft CI evidence with the configured daemon, add a
+`[forge.draft_ci]` table to `tomte.toml` with numeric `app_id` and `workflow_id`
+values and a `required_leaves` list of exact job names. Use a trusted workflow
+that runs on the PR's test merge commit. A green run on the head alone does
+not prove which base it tested. See [the CI observer contract](docs/spec/broker.md#draft-ci-observation).
+
+With Pi and draft CI configured, `tomte serve` runs an independent review of
+new Attempts while it polls CI. A standard change gets at most one repair and
+a scoped re-check. Set `low_risk_paths` under `[forge.draft_ci]` to exact paths
+that get one review round and no automated repair. A repair pushes to the
+existing PR only if its head still matches the commit admitted for rework.
+Tomte does not merge the PR.
+
 Specs: storage and crash recovery in [docs/spec/store.md](docs/spec/store.md),
 recording and redaction in [docs/spec/recording.md](docs/spec/recording.md),
 the broker in [docs/spec/broker.md](docs/spec/broker.md), stop and fencing in

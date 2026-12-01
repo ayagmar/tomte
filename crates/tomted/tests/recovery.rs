@@ -46,6 +46,7 @@ impl Fixture {
                 base_branch: "main".into(),
                 api: forge.url().into(),
                 token_file: None,
+                draft_ci: None,
                 observe_interval_secs: 1,
             }),
         }

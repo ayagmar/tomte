@@ -280,6 +280,13 @@ impl AttemptReport {
                 "derived"
             }
         );
+        if let Some(round) = &self.review_round {
+            out.push_str(&format!(
+                "  review epoch {}: {}\n",
+                round.binding().epoch.0,
+                tomte_core::why::Why::review_round(round).state
+            ));
+        }
         if let Some(why) = &self.setup_failed {
             out.push_str(&format!("  setup failed: {why}\n"));
         }
@@ -307,6 +314,9 @@ impl AttemptReport {
     /// The `why` trees of the Attempt, its Launches and Changes.
     pub fn explain(&self) -> String {
         let mut out = self.attempt.why(&self.view()).render();
+        if let Some(round) = &self.review_round {
+            out.push_str(&tomte_core::why::Why::review_round(round).render());
+        }
         for launch in &self.launches {
             out.push_str(&launch.why().render());
         }
@@ -327,6 +337,7 @@ impl AttemptReport {
             "attempt": self.id.as_str(),
             "state": self.attempt.why(&self.view()).state,
             "journaled": self.journaled,
+            "review_round":self.review_round.as_ref().map(|r|json!({"epoch":r.binding().epoch.0,"state":tomte_core::why::Why::review_round(r).state})),
             "setup_failed": self.setup_failed,
             "launches": self.launches.iter().map(|l| json!({
                 "launch": l.id().as_str(),
