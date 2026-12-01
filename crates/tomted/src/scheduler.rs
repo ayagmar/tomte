@@ -22,7 +22,12 @@ use tomte_core::{
     schedule::{ScopeId, WorkClass, WorkId},
 };
 
-pub(crate) const LAUNCH_LIMIT: usize = 4;
+pub(crate) fn launch_limit(policy: tomte_core::seat_review::ReviewSeatPolicy) -> usize {
+    match policy {
+        tomte_core::seat_review::ReviewSeatPolicy::Single => 4,
+        tomte_core::seat_review::ReviewSeatPolicy::Dual => 6,
+    }
+}
 pub(crate) const REWORK_LIMIT: usize = 1;
 
 pub(crate) const CADENCE: NonZeroU64 = match NonZeroU64::new(1000) {
@@ -40,6 +45,7 @@ enum Action {
 fn select(
     e: &mut Engine,
     lanes_enabled: bool,
+    candidates: Option<&BTreeSet<String>>,
     broker: bool,
     running: &BTreeSet<AttemptId>,
     readable: &BTreeSet<OpId>,
@@ -48,25 +54,19 @@ fn select(
     let mut work = BTreeMap::new();
     let slot = e.lane_slot_available(&[])?;
     let tasks = status::task_reports(e.store())?;
-    let landed: BTreeSet<_> = tasks
-        .iter()
-        .filter(|t| {
-            t.attempt
-                .as_ref()
-                .is_some_and(|a| a.attempt.state() == &AttemptState::Succeeded)
-        })
-        .map(|t| t.task.spec.task_id.clone())
-        .collect();
     for task in tasks {
         let spec = &task.task.spec;
-        let ready = lanes_enabled
-            && slot
-            && spec.tombstone.is_none()
-            && spec.deps.iter().all(|dep| landed.contains(dep));
+        let ready =
+            lanes_enabled && slot && candidates.is_some_and(|ready| ready.contains(&spec.task_id));
         let ids = e.store.attempts(&spec.task_id)?;
         if ids.is_empty() && ready {
             let id = crate::ids::new_attempt_id()?;
-            e.store.queue_first(&id, &spec.task_id, now.0)?;
+            e.store.queue_first(
+                &id,
+                &spec.task_id,
+                launch_limit(spec.policy.review_seats),
+                now.0,
+            )?;
             work.insert(
                 WorkId {
                     attempt: id,
@@ -97,18 +97,27 @@ fn select(
             {
                 work.insert(put(WorkClass::Reconcile), Action::Poll(i.op_id().clone()));
             }
+            let seats = match &r.review_round {
+                Some(round) if round.state() == &ReviewRoundState::Open => {
+                    e.store.seats(&id, round)?
+                }
+                _ => Vec::new(),
+            };
+            let peer = |l: &tomte_core::launch::Launch| {
+                seats.iter().any(|s| &s.assignment.launch_id == l.id())
+            };
             if !lanes_enabled
                 || !slot
+                || candidates.is_some() != e.store.scheduler_owned(&id)?
                 || !r.journaled
                 || r.attempt.budget().remaining_launches() == 0
-                || !r.launches.iter().all(lanes::reaped)
+                || !r.launches.iter().all(|l| lanes::reaped(l) || peer(l))
                 || !r.view().unresolved_intents().is_empty()
             {
                 continue;
             }
             if ready
                 && r.launches.is_empty()
-                && e.store.scheduler_owned(&id)?
                 && r.setup_failed.is_none()
                 && !running.contains(&id)
                 && r.attempt.state() == &AttemptState::Active
@@ -138,6 +147,7 @@ fn select(
             let scopes: Vec<_> = r
                 .launches
                 .iter()
+                .filter(|l| !peer(l))
                 .map(|l| ScopeId {
                     launch: l.id().clone(),
                     generation: l.generation(),
@@ -169,13 +179,25 @@ fn select(
                     _ => continue,
                 };
                 let g = lanes::generation(round, role)?;
-                if r.launches.iter().any(|l| l.generation() == g) {
+                if r.launches.iter().any(|l| l.generation() == g)
+                    && !seats.iter().any(|s| {
+                        s.result.is_none()
+                            && !r.launches.iter().any(|l| l.id() == &s.assignment.launch_id)
+                    })
+                {
                     continue;
                 }
                 class
             } else {
                 WorkClass::RoundOneReview
             };
+            if class == WorkClass::Rework
+                && candidates
+                    .as_ref()
+                    .is_some_and(|ready| !ready.contains(&spec.task_id))
+            {
+                continue;
+            }
             work.insert(put(class), Action::Lane);
         }
     }
@@ -200,9 +222,22 @@ impl Scheduler {
         let enabled = d.draft_ci.is_some() && d.runtime.as_ref().and_then(|r| r.pi()).is_some();
         let broker = d.broker.is_some();
         let Some((work, action)) = d.ask(move |e| {
+            let (enabled, candidates) = match e.shift_candidates() {
+                Ok(Some(ready)) => (
+                    enabled
+                        && e.host_ready(&BTreeSet::from([tomte_core::schedule::Resource::Heavy]))?,
+                    Some(ready),
+                ),
+                Ok(None) => (enabled, None),
+                Err(err) => {
+                    log(&format!("shift admission blocked: {err}"));
+                    (false, None)
+                }
+            };
             select(
                 e,
                 enabled,
+                candidates.as_ref(),
                 broker,
                 &running,
                 &readable,
@@ -258,7 +293,7 @@ pub(crate) fn stop_owned(d: &Daemon, id: &tomte_core::ids::LaunchId) -> Result<(
     }
     Ok(())
 }
-fn drain(d: &Daemon, id: AttemptId) -> Result<()> {
+pub(crate) fn drain(d: &Daemon, id: AttemptId) -> Result<()> {
     let key = id.clone();
     let launches = d.ask(move |e| {
         let report = status::attempt_report(e.store(), key)?;
@@ -332,6 +367,7 @@ mod tests {
             select(
                 e,
                 true,
+                Some(&BTreeSet::from([ready.clone()])),
                 true,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
@@ -373,6 +409,7 @@ mod tests {
         let next = select(
             &mut e,
             true,
+            Some(&BTreeSet::from([ready.clone()])),
             true,
             &staging,
             &BTreeSet::new(),

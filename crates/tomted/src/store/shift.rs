@@ -1,7 +1,7 @@
 //! Durable shift state. Each mutation also invalidates its topic in the cursor log.
 use super::Store;
 use crate::{Engine, Error, Result, control::ShiftCommand};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tomte_core::{
     attempt::{AttemptEvent, AttemptState},
@@ -15,41 +15,48 @@ use tomte_core::{
 
 pub(super) fn install_cursor_triggers(tx: &Connection) -> Result<()> {
     // Constant identifiers, never interpolated operator input. No raw evidence or prose in SSE.
-    for table in [
-        "task_specs",
-        "task_deps",
-        "task_aliases",
-        "decisions",
-        "incidents",
-        "host_cordons",
-        "outcome_receipts",
-        "lane_leases",
-        "attempts",
-        "attempt_events",
-        "intents",
-        "intent_events",
-        "divergences",
-        "launches",
-        "launch_events",
-        "changes",
-        "change_events",
-        "submissions",
-        "evidence_records",
-        "review_rounds",
-        "resource_permits",
-        "terminal_scope_absences",
-        "active_launch_artifacts",
-        "broker_poll_queue",
-        "push_children",
-        "push_boot_witnesses",
-        "recording_gaps",
-        "replay_capsules",
-        "raw_records",
-        "excerpts",
-        "meta",
-        "wait_ledger",
-        "wait_clock",
-    ] {
+    cursor_triggers(
+        tx,
+        &[
+            "task_specs",
+            "task_deps",
+            "task_aliases",
+            "decisions",
+            "incidents",
+            "host_cordons",
+            "outcome_receipts",
+            "lane_leases",
+            "attempts",
+            "attempt_events",
+            "intents",
+            "intent_events",
+            "divergences",
+            "launches",
+            "launch_events",
+            "changes",
+            "change_events",
+            "submissions",
+            "evidence_records",
+            "review_rounds",
+            "resource_permits",
+            "terminal_scope_absences",
+            "active_launch_artifacts",
+            "broker_poll_queue",
+            "push_children",
+            "push_boot_witnesses",
+            "recording_gaps",
+            "replay_capsules",
+            "raw_records",
+            "excerpts",
+            "meta",
+            "wait_ledger",
+            "wait_clock",
+        ],
+    )
+}
+
+pub(super) fn cursor_triggers(tx: &Connection, tables: &[&str]) -> Result<()> {
+    for table in tables {
         for op in ["INSERT", "UPDATE", "DELETE"] {
             tx.execute_batch(&format!("CREATE TRIGGER cursor_{table}_{op} AFTER {op} ON {table} BEGIN INSERT INTO sse_events(epoch,topic) SELECT epoch,'{table}' FROM sse_epoch; END;"))?;
         }
@@ -113,7 +120,7 @@ impl Store {
             )?,
         )
     }
-    pub fn record_receipt(&mut self, id: &str, receipt: &OutcomeReceipt) -> Result<()> {
+    pub fn record_receipt(&self, id: &str, receipt: &OutcomeReceipt) -> Result<()> {
         tomte_core::record::check_identifier(id)?;
         let record = serde_json::to_string(receipt).map_err(|e| Error::Invalid(e.to_string()))?;
         super::guard_structured("outcome receipt", &record)?;
@@ -122,6 +129,77 @@ impl Store {
             params![id, record],
         )?;
         Ok(())
+    }
+    /// Called after journaling the transition, before releasing the writer lock.
+    pub(super) fn receipt_after_transition(
+        &self,
+        id: &AttemptId,
+        state: &AttemptState,
+        previous_seq: u64,
+    ) -> Result<()> {
+        use tomte_core::{
+            change::ChangeState,
+            ids::Oid,
+            shift::{ReceiptEvidence, ReceiptState},
+        };
+        let final_state = match state {
+            AttemptState::Succeeded => ReceiptState::Succeeded,
+            AttemptState::Exhausted => ReceiptState::Exhausted,
+            AttemptState::Parked(_) => ReceiptState::Parked,
+            _ => return Ok(()),
+        };
+        let spec = self.conn.query_row(
+            "SELECT a.rowid,a.task_id,s.spec_oid FROM attempts a JOIN attempt_specs s USING(attempt_id) WHERE attempt_id=?1",
+            [id.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?, r.get::<_,String>(2)?)),
+        ).optional()?;
+        // Never attribute a pre-v14 attempt to a spec edited after it started.
+        let Some((row, task, oid)) = spec else {
+            return Ok(());
+        };
+        let report = crate::status::attempt_report(self, id.clone())?;
+        let receipt_id = if report.journaled {
+            format!("attempt:{row}:{}", previous_seq.saturating_add(1))
+        } else {
+            format!("attempt:{row}:{final_state:?}")
+        };
+        if !report.journaled
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outcome_receipts WHERE receipt_id=?1)",
+                [&receipt_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+        let view = report.view();
+        let candidate = view.change.state().candidate();
+        let mut evidence = Vec::<ReceiptEvidence>::new();
+        for row in self
+            .conn
+            .prepare("SELECT evidence FROM receipt_evidence WHERE attempt_id=?1 ORDER BY rowid")?
+            .query_map([id.as_str()], |r| r.get::<_, String>(0))?
+        {
+            evidence.push(serde_json::from_str(&row?).map_err(|e| Error::Invalid(e.to_string()))?);
+        }
+        let receipt = OutcomeReceipt {
+            task_id: TaskId::new(task)?,
+            spec_oid: Oid::parse(&oid).map_err(|_| refused("invalid pinned spec OID"))?,
+            final_state,
+            pr_number: candidate.map(|c| c.pr_number.0),
+            head_oid: candidate.map(|c| c.pr_head_oid.clone()).or_else(|| report.submissions.first().map(|s|s.submission.candidate.clone())),
+            landed_oid: match view.change.state() {
+                ChangeState::LandedMatchingCandidate {landing,..} | ChangeState::LandedModifiedExternally {landing,..} => Some(landing.landed_sha.clone()), _ => None
+            },
+            evidence,
+            launches_spent: if report.journaled {report.attempt.budget().launches_used()} else {report.launches.len()},
+            reworks_spent: report.attempt.budget().reworks_used(),
+            open_decisions: self.conn.prepare("SELECT decision_id FROM decisions WHERE attempt_id=?1 AND status='open' ORDER BY decision_id")?.query_map([id.as_str()],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?,
+            open_incidents: self.conn.prepare("SELECT incident_id FROM incidents WHERE status!='resolved' ORDER BY incident_id")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?,
+            why_summary: match report.park_ack(self)? {
+                Some(reason)=>format!("Parked: {reason}"),None=>report.attempt.why(&view).reason.to_string()
+            },
+        };
+        self.record_receipt(&receipt_id, &receipt)
     }
     pub fn open_decision(
         &mut self,
@@ -203,6 +281,21 @@ impl Store {
         self.immediate(|s| s.transition_decision(id, || Ok(event), clock()))
     }
 
+    /// Sample the boot clock under the write lock. Absence of a clock is a discontinuity.
+    pub fn sweep_decisions(
+        &mut self,
+        clock: impl FnOnce() -> Option<BootInstant>,
+    ) -> Result<usize> {
+        self.immediate(|s| {
+            let now = clock();
+            let boot = now.as_ref().map(|n| n.boot_id.as_str());
+            let elapsed = now.as_ref().map(|n| super::attempt_events::sql_int("elapsed", n.elapsed_ms)).transpose()?;
+            let ids = s.conn.prepare("SELECT decision_id FROM decisions WHERE status='open' AND (boot_id IS NOT ?1 OR deadline_elapsed_ms<=?2) ORDER BY decision_id")?.query_map(params![boot, elapsed], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in &ids { s.transition_decision(id, || Ok(DecisionEvent::Tick), now.clone())?; }
+            Ok(ids.len())
+        })
+    }
+
     fn transition_decision(
         &self,
         id: &str,
@@ -228,6 +321,15 @@ impl Store {
             outcome => outcome,
         }
         .map_err(refused)?;
+        let (status, choice, rationale) = match &state {
+            Decision::Answered { choice, rationale } => {
+                ("answered", Some(choice.as_str()), Some(rationale.as_str()))
+            }
+            Decision::ExpiredDefaulted(_) => ("expired_defaulted", None, None),
+            Decision::Cancelled => ("cancelled", None, None),
+            Decision::Open { .. } => return Err(refused("decision remained open")),
+        };
+        self.conn.execute("UPDATE decisions SET status=?2,choice=?3,rationale=?4,version=version+1 WHERE decision_id=?1",params![id,status,choice,rationale])?;
         if let Some(SafeDefault::ParkAttempt) = effect {
             let attempt = AttemptId::new(attempt)?;
             let already_parking = self.journaled_attempt(&attempt)?.is_some_and(|a| {
@@ -247,15 +349,6 @@ impl Store {
                 )?;
             }
         }
-        let (status, choice, rationale) = match &state {
-            Decision::Answered { choice, rationale } => {
-                ("answered", Some(choice.as_str()), Some(rationale.as_str()))
-            }
-            Decision::ExpiredDefaulted(_) => ("expired_defaulted", None, None),
-            Decision::Cancelled => ("cancelled", None, None),
-            Decision::Open { .. } => return Err(refused("decision remained open")),
-        };
-        self.conn.execute("UPDATE decisions SET status=?2,choice=?3,rationale=?4,version=version+1 WHERE decision_id=?1",params![id,status,choice,rationale])?;
         Ok(json!({"decision":id,"status":status}))
     }
     fn incident(&mut self, id: &str, input: IncidentInput) -> Result<Value> {

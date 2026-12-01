@@ -118,6 +118,7 @@ pub struct PullRequest {
     pub draft: Option<bool>,
     /// Merged.
     pub merged: bool,
+    pub human_merger: bool,
     /// The commit the merge produced, once merged.
     pub merge_commit: Option<Oid>,
 }
@@ -352,6 +353,12 @@ fn parse_pull(value: &Value) -> Result<PullRequest, ForgeError> {
             .to_owned(),
         open: text(&["state"])? == "open",
         merged,
+        human_merger: field(&["merged_by", "type"]).and_then(Value::as_str) == Some("User")
+            && field(&["merged_by", "id"])
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+            && field(&["auto_merge"]).is_none_or(Value::is_null)
+            && field(&["performed_via_github_app"]).is_none_or(Value::is_null),
         draft: field(&["draft"]).and_then(Value::as_bool),
         merge_commit,
     })
@@ -446,6 +453,7 @@ pub(crate) fn observed_pull(
             target_ref,
             merged_pr_head_oid: pr.head,
             landed_sha,
+            human_merger: pr.human_merger,
             observed_at,
         })));
     }

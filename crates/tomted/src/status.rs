@@ -129,7 +129,7 @@ impl AttemptReport {
             let ci = policy
                 .map(|p| store.ci_lane(&self.id, round.binding(), p))
                 .transpose()?;
-            let review = store.review_evidence(&self.id, round.binding())?.pop();
+            let (review, _) = store.joined_review(&self.id, round, &self.change, ci.as_ref())?;
             let label = |r: &EvidenceRecord| match (r.status(), r.verdict()) {
                 (EvidenceStatus::Superseded, v) => {
                     format!("Superseded: {v:?} belongs to an earlier candidate binding")

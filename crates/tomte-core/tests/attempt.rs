@@ -38,6 +38,7 @@ fn landing(merged_head: u8) -> LandingObserved {
         target_ref: RefName::new("refs/heads/main").unwrap(),
         merged_pr_head_oid: oid(merged_head),
         landed_sha: oid(0x5a),
+        human_merger: true,
         observed_at: ObservedAt(1_000),
     }
 }

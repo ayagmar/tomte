@@ -20,6 +20,7 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod admission;
 mod attempt_events;
 mod changes;
 mod cordons;
@@ -30,7 +31,9 @@ mod permits;
 mod push_children;
 mod recording;
 mod review_rounds;
-pub mod shift;
+pub mod seats;
+mod shift;
+mod shift_run;
 pub(crate) mod submissions;
 mod waits;
 
@@ -442,6 +445,7 @@ CREATE VIEW confirmed_launch_absence AS
     "ALTER TABLE attempts ADD COLUMN admission TEXT NOT NULL DEFAULT 'owner' CHECK(admission IN ('owner','scheduler'));",
     include_str!("store/schema-v12.sql"),
     include_str!("store/schema-v13.sql"),
+    include_str!("store/schema-v14.sql"),
 ];
 
 /// The newest schema version this build knows.
@@ -1120,6 +1124,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if index == 11 {
             shift::install_cursor_triggers(&tx)?;
         }
+        if index == 13 {
+            shift::cursor_triggers(
+                &tx,
+                &[
+                    "attempt_specs",
+                    "conflict_tickets",
+                    "receipt_evidence",
+                    "builder_grants",
+                    "dag_snapshots",
+                    "shifts",
+                    "shift_attempts",
+                    "review_seats",
+                ],
+            )?;
+        }
         if index == 7 {
             let pending = op_ids(
                 &tx,
@@ -1349,7 +1368,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

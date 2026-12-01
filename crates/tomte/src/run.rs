@@ -86,7 +86,8 @@ pub fn recovery_reply(config: Config, request: control::RecoveryRequest) -> Resu
             ) =>
         {
             match request {
-                control::RecoveryRequest::Rehearse { .. } => {
+                control::RecoveryRequest::Rehearse { .. }
+                | control::RecoveryRequest::StartShift { .. } => {
                     return Err(Error::Admission(
                         "shift rehearsal requires a running daemon".into(),
                     ));

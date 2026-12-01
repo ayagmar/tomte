@@ -173,7 +173,7 @@ fn encode(round: &ReviewRound) -> Result<String> {
     Ok(json)
 }
 
-fn decode(json: &str) -> std::result::Result<ReviewRound, String> {
+pub(super) fn decode(json: &str) -> std::result::Result<ReviewRound, String> {
     let dto: RoundDto = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let binding = binding_in(dto.binding)?;
     let state = match dto.state {
@@ -313,7 +313,7 @@ fn insert(conn: &Connection, attempt: &AttemptId, round: &ReviewRound) -> Result
             encode(round)?
         ],
     )?;
-    Ok(())
+    super::seats::freeze(conn, attempt, round)
 }
 
 /// A round event, named by the caller; its inputs are read from the store.
@@ -525,6 +525,14 @@ impl Store {
             let Some(builder) = s.launch(&sub.launch)? else {
                 return Ok(());
             };
+            let evidence = tomte_core::shift::ReceiptEvidence::from(&observation.compile(policy));
+            let json =
+                serde_json::to_string(&evidence).map_err(|e| Error::Invalid(e.to_string()))?;
+            super::guard_structured("CI provenance", &json)?;
+            s.conn.execute(
+                "INSERT OR IGNORE INTO receipt_evidence VALUES(?1,?2)",
+                params![builder.attempt().as_str(), json],
+            )?;
             s.refresh_pass(builder.attempt(), policy)
         })
     }
@@ -543,7 +551,7 @@ impl Store {
         let report = crate::status::attempt_report(self, id.clone())?;
         let view = report.view();
         let ci = ci_projection(&self.conn, round.binding(), policy, view.change)?;
-        let review = current_review(&self.conn, round.binding(), view.change)?;
+        let (review, _) = self.joined_review(id, &round, view.change, Some(&ci))?;
         let join = compile_join(
             view.change,
             &round,
@@ -585,7 +593,7 @@ impl Store {
                     let binding = EvidenceBinding::current(view.change)
                         .ok_or_else(|| refused(attempt, &RoundRefusal::StaleCandidate))?;
                     let ci = ci_projection(&store.conn, &binding, policy, view.change)?;
-                    let review = current_review(&store.conn, &binding, view.change)?
+                    let review = store.joined_review(attempt,&round,view.change,Some(&ci))?.0
                         .ok_or_else(|| refused(attempt, &RoundRefusal::NotReady))?;
                     round.apply(
                         &RoundEvent::JoinPassed {
@@ -610,7 +618,8 @@ impl Store {
                             !matches!(review.map(|r| r.verdict()), Some(EvidenceVerdict::Review(ReviewVerdict::Pass | ReviewVerdict::Findings)))
                         }
                     };
-                    if !ended || !missing { return Ok(round); }
+                    let fault=role==ReviewRole::Reviewer && store.seats(attempt,&round)?.iter().any(|s|s.result==Some(tomte_core::seat_review::SeatResult::InfraFault));
+                    if !fault && (!ended || !missing) { return Ok(round); }
                     round.apply(&RoundEvent::LaneEndedWithoutOutput(role), view.change, view.intents, permits)
                 }
                 RoundInput::ReplacementSuperseded { tip, original, op, now } => {
@@ -688,11 +697,11 @@ impl Store {
                 .as_ref()
                 .map(|b| ci_projection(&store.conn, b, ci_policy, view.change))
                 .transpose()?;
-            let review = binding
-                .as_ref()
-                .map(|b| current_review(&store.conn, b, view.change))
-                .transpose()?
-                .flatten();
+            let (review, cause_op) =
+                store.joined_review(attempt, &round, view.change, ci.as_ref())?;
+            if cause_op.as_ref().is_some_and(|op| op != op_id) {
+                return Err(refused(attempt, &RoundRefusal::WrongOperation));
+            }
             let (after, charged) = round
                 .admit_rework(
                     ReworkView {

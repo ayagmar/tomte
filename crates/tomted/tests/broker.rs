@@ -138,6 +138,29 @@ fn unknown_after(cause: UnknownCause, probes: u8) -> IntentState {
 }
 
 #[test]
+fn rejected_edit_and_either_rename_endpoint_never_reach_the_remote() {
+    for (allowed, rename) in [("README", false), ("README", true), ("moved", true)] {
+        let fx = Fixture::new("path-grant", QUICK, SLOW);
+        *fx.log.paths.lock().unwrap() =
+            serde_json::from_value(serde_json::json!([allowed, "stamp"])).unwrap();
+        let candidate = if rename {
+            common::git(&fx.work, &["mv", "README", "moved"]);
+            commit(&fx.work, "stamp", "ok")
+        } else {
+            commit(&fx.work, "outside", "no")
+        };
+        assert!(
+            fx.submit(&candidate)
+                .contains("outside-admitted-write-paths")
+        );
+        assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::Absent);
+        assert!(fx.log.submissions(&fx.launch).unwrap().is_empty());
+        let db = rusqlite::Connection::open(rusqlite_path(&fx)).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM incidents WHERE incident_id LIKE 'outside-grant:%' AND entity=?1 AND status='open'",[fx.launch.as_str()],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+}
+
+#[test]
 fn restart_after_spawn_without_group_record_needs_an_independent_boot_witness() {
     let fx = Fixture::new("boot", QUICK, SLOW);
     let db = rusqlite::Connection::open(rusqlite_path(&fx)).unwrap();
@@ -1261,6 +1284,12 @@ struct StaleChanges {
 }
 
 impl IntentLog for StaleChanges {
+    fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> tomted::Result<()> {
+        self.log.outside_grant(launch, op)
+    }
+    fn admitted_paths(&self, launch: &LaunchId) -> tomted::Result<tomted::gitbroker::BuilderScope> {
+        self.log.admitted_paths(launch)
+    }
     fn record_push_child(
         &self,
         op: &OpId,

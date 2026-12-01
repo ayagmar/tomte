@@ -200,9 +200,11 @@ fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
         .unwrap(),
         "disk"
     );
-    assert_eq!(
-        json(&["receipt", "list", "--task", t, "--json"])[0],
-        json(&["receipt", "show", "morning"])
+    assert!(
+        json(&["receipt", "list", "--task", t, "--json"])
+            .as_array()
+            .unwrap()
+            .contains(&json(&["receipt", "show", "morning"]))
     );
     assert_eq!(
         json(&["receipt", "show", "morning"])["receipt"],

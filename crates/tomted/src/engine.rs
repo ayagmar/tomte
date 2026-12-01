@@ -156,6 +156,8 @@ pub struct Engine {
     pub(crate) git: Git,
     pub(crate) locks: OpLocks,
     pub(crate) monitor: crate::telemetry::Monitor,
+    pub(crate) admission_target: Option<(tomte_core::ids::Repo, tomte_core::ids::RefName)>,
+    pub(crate) runtime_capability: Option<&'static str>,
     recovery: Vec<RecoveryNote>,
     // Held for the engine's lifetime: the single-writer locks on the state
     // home and on the repository.
@@ -221,6 +223,8 @@ impl Engine {
             git,
             locks,
             monitor,
+            admission_target: None,
+            runtime_capability: None,
             recovery: Vec::new(),
             _writer: writer,
             _repo_lock: repo,
@@ -446,6 +450,11 @@ impl Engine {
     /// Attempt on it still holds it (`status::task_hold`): at most one
     /// Attempt that can act, and at most one open PR, per task.
     pub fn begin_attempt(&mut self, task: &str) -> Result<(AttemptId, TaskView)> {
+        if self.store.running_shift()?.is_some() {
+            return Err(Error::Admission(
+                "owner launch refused during unattended shift".into(),
+            ));
+        }
         let view = self.show(task)?;
         if let Some(reason) = &view.spec.tombstone {
             return Err(Error::Invalid(format!(
@@ -984,7 +993,6 @@ impl Engine {
         resources: &BTreeSet<Resource>,
         artifact_role: Option<tomte_core::evidence::ReviewRole>,
     ) -> Result<()> {
-        crate::lanes::check_registration(self, launch, artifact_role)?;
         let manifest =
             serde_json::to_string(manifest).map_err(|e| Error::Invalid(e.to_string()))?;
         let claims = store::LaunchClaims {
@@ -993,7 +1001,10 @@ impl Engine {
             artifact_role,
         };
         self.store
-            .register_launch_with(launch, scope_unit, &manifest, &claims, now_ms())
+            .register_guarded(launch, scope_unit, &manifest, &claims, now_ms(), || {
+                crate::lanes::check_registration(self, launch, artifact_role)?;
+                self.guard_task_launch(launch, &claims)
+            })
     }
 
     /// Releases the resource permit of a scope the supervisor confirmed gone

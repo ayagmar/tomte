@@ -53,7 +53,7 @@ impl Daemon {
             if lanes {
                 e.store.set_attempt_budget(
                     &pair.0,
-                    crate::scheduler::LAUNCH_LIMIT,
+                    crate::scheduler::launch_limit(pair.1.spec.policy.review_seats),
                     crate::scheduler::REWORK_LIMIT,
                     crate::ids::now_ms(),
                 )?;
@@ -76,6 +76,12 @@ impl Daemon {
         let (running, taps) = match started {
             Ok(started) => started,
             Err(err) => {
+                if matches!(err, Error::Admission(_)) {
+                    let id = attempt.clone();
+                    if self.ask(move |e| e.store.shift_member(&id))? {
+                        return Err(err);
+                    }
+                }
                 let (id, why) = (attempt.clone(), err.to_string());
                 if let Err(mark) = self.ask(move |e| e.mark_setup_failed(&id, &why)) {
                     log(&format!("{attempt}: {mark}"));
@@ -377,7 +383,10 @@ impl Drop for Credential {
 }
 
 pub(crate) fn launch_error(err: crate::supervisor::LaunchError) -> Error {
-    Error::Invalid(format!("launch: {err}"))
+    match err {
+        crate::supervisor::LaunchError::Unregistered(reason) => Error::Admission(reason),
+        other => Error::Invalid(format!("launch: {other}")),
+    }
 }
 
 fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<()> {

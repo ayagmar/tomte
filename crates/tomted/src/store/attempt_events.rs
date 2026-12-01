@@ -379,6 +379,7 @@ fn reachable(from: &AttemptState, event: AttemptEvent, to: &AttemptState) -> boo
             | AttemptEvent::OwnerResumed(_) => false,
         },
         S::DrainingLaunch(target) => match event {
+            AttemptEvent::OwnerParked => parked_or_draining(ParkReason::OwnerParked),
             AttemptEvent::AllLaunchesTerminal | AttemptEvent::IntentsSettled => match target {
                 DrainTarget::Exhausted => to == &S::Exhausted,
                 DrainTarget::Parked(reason) => to == &S::Parked(*reason),
@@ -390,13 +391,13 @@ fn reachable(from: &AttemptState, event: AttemptEvent, to: &AttemptState) -> boo
             | AttemptEvent::CandidateReplaced
             | AttemptEvent::IntentAmbiguous
             | AttemptEvent::BudgetExhausted
-            | AttemptEvent::OwnerParked
             | AttemptEvent::ReviewRoundParked(_)
             | AttemptEvent::ChangeObserved
             | AttemptEvent::OwnerRequestedRework
             | AttemptEvent::OwnerResumed(_) => false,
         },
         S::AwaitingReconciliation => match event {
+            AttemptEvent::OwnerParked => parked_or_draining(ParkReason::OwnerParked),
             AttemptEvent::IntentsSettled
             | AttemptEvent::AllLaunchesTerminal
             | AttemptEvent::ChangeObserved => {
@@ -408,13 +409,13 @@ fn reachable(from: &AttemptState, event: AttemptEvent, to: &AttemptState) -> boo
             | AttemptEvent::CandidateReplaced
             | AttemptEvent::IntentAmbiguous
             | AttemptEvent::BudgetExhausted
-            | AttemptEvent::OwnerParked
             | AttemptEvent::ReviewRoundParked(_)
             | AttemptEvent::IncidentRaised
             | AttemptEvent::OwnerRequestedRework
             | AttemptEvent::OwnerResumed(_) => false,
         },
         S::PreparedForHuman(bound) => match event {
+            AttemptEvent::OwnerParked => parked_or_draining(ParkReason::OwnerParked),
             AttemptEvent::CandidateReplaced => matches!(to, S::PreparedForHuman(next)
                 if next.repo == bound.repo && next.pr == bound.pr && next.branch == bound.branch),
             AttemptEvent::ChangeObserved => {
@@ -435,7 +436,6 @@ fn reachable(from: &AttemptState, event: AttemptEvent, to: &AttemptState) -> boo
             AttemptEvent::CandidateSubmitted
             | AttemptEvent::IntentAmbiguous
             | AttemptEvent::BudgetExhausted
-            | AttemptEvent::OwnerParked
             | AttemptEvent::IncidentRaised
             | AttemptEvent::AllLaunchesTerminal
             | AttemptEvent::IntentsSettled
@@ -600,7 +600,8 @@ impl Store {
     /// candidate. Called inside the transaction recording the last fact.
     pub(super) fn settle_lane_attempt(&self, attempt: &AttemptId, now: u64) -> Result<()> {
         let Some(journaled) = load(&self.conn, attempt)? else {
-            return Ok(());
+            let report = crate::status::attempt_report(self, attempt.clone())?;
+            return self.receipt_after_transition(attempt, report.attempt.state(), 0);
         };
         if !matches!(
             journaled.attempt.state(),
@@ -668,6 +669,7 @@ impl Store {
                     },
                     now,
                 )?;
+                self.receipt_after_transition(attempt, current.state(), seq)?;
                 seq = seq.saturating_add(1);
             }
         }
@@ -676,7 +678,13 @@ impl Store {
 
     /// Create the scheduled first attempt and its budget together. Before
     /// registration a crash can safely leave this attempt queued.
-    pub(crate) fn queue_first(&mut self, id: &AttemptId, task: &str, now: u64) -> Result<()> {
+    pub(crate) fn queue_first(
+        &mut self,
+        id: &AttemptId,
+        task: &str,
+        max_launches: usize,
+        now: u64,
+    ) -> Result<()> {
         self.immediate(|store| {
             store.conn.execute(
                 "INSERT INTO attempts (attempt_id,task_id,created_at,admission) VALUES (?1,?2,?3,'scheduler')",
@@ -687,7 +695,7 @@ impl Store {
                 id,
                 0,
                 &AttemptRecord::BudgetLimits {
-                    max_launches: crate::scheduler::LAUNCH_LIMIT,
+                    max_launches,
                     max_rework_rounds: crate::scheduler::REWORK_LIMIT,
                 },
                 now,
@@ -822,6 +830,7 @@ impl Store {
                 state: step.attempt.state().clone(),
             };
             append(&self.conn, attempt, journaled.seq, &record, now)?;
+            self.receipt_after_transition(attempt, step.attempt.state(), journaled.seq)?;
             if !matches!(
                 step.attempt.state(),
                 AttemptState::Active | AttemptState::PreparedForHuman(_)

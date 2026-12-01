@@ -58,6 +58,18 @@ impl Run {
         Self::with_policy(findings, script, Vec::new())
     }
     fn with_policy(findings: bool, script: &str, low_risk_paths: Vec<String>) -> Self {
+        Self::with_seats(findings, script, low_risk_paths, false)
+    }
+    fn with_seats(findings: bool, script: &str, low_risk_paths: Vec<String>, dual: bool) -> Self {
+        Self::start(findings, script, low_risk_paths, dual, |_| {})
+    }
+    fn start(
+        findings: bool,
+        script: &str,
+        low_risk_paths: Vec<String>,
+        dual: bool,
+        before_try: impl FnOnce(&std::path::Path),
+    ) -> Self {
         require_tier1();
         let tmp = TempDir::new("ln");
         let repo = fixture_repo(tmp.path());
@@ -96,18 +108,29 @@ impl Run {
             reviewer_model: Some(pi.reviewer.model),
             credential_file: pi.auth_file,
         });
+        if dual {
+            cfg.permits.heavy = 2;
+        }
         let d = Arc::new(Daemon::start(cfg.clone()).unwrap());
         let task = d
-            .ask(|e| {
+            .ask(move |e| {
                 e.add_task(NewTask {
                     title: "test lanes".into(),
-                    policy: Default::default(),
+                    policy: tomted::task::TaskPolicy {
+                        review_seats: if dual {
+                            tomte_core::seat_review::ReviewSeatPolicy::Dual
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
+                    },
                     body: "change feature".into(),
                     acceptance: vec![],
                     deps: vec![],
                 })
             })
             .unwrap();
+        before_try(&cfg.home.join(tomted::engine::DB_FILE));
         let out = d.try_task(&task.task_id, &mut |_| {}).unwrap();
         assert_eq!(out.exit_code, Some(0));
         Self {
@@ -382,6 +405,363 @@ fn matched_low_risk_failure_drains_reviewer_and_parks_without_rework() {
     assert!(r.report().launches.iter().all(|l| l.state().is_terminal()));
 }
 #[test]
+fn dual_seats_run_in_separate_scopes_and_one_pass_cannot_close_the_round() {
+    let r = Run::with_seats(false, SCRIPT, Vec::new(), true);
+    r.pass_ci();
+    r.observe();
+    let report = r.report();
+    let seats: Vec<_> = report
+        .launches
+        .iter()
+        .filter(|l| l.state() == LaunchState::Running)
+        .map(|l| r.d.supervisor().launch_dirs(l.id()).work)
+        .collect();
+    let [one, two] = seats.as_slice() else {
+        panic!("expected two live seats, got {seats:?}")
+    };
+    assert_ne!(one, two);
+    fs::write(one.join("release"), "").unwrap();
+    r.until(|r| {
+        r.launches
+            .iter()
+            .filter(|l| l.state() == LaunchState::Running)
+            .count()
+            == 1
+    });
+    assert!(!passed(&r.report()));
+    fs::write(two.join("release"), "").unwrap();
+    r.until(passed);
+}
+
+#[test]
+fn secondary_findings_charge_one_repair_and_a_failed_seat_never_passes() {
+    for fault in [false, true] {
+        let script=SCRIPT.replace("verdict='FIRST_VERDICT'", "if test -f infra; then exit 1; fi\nif test -f changes; then verdict='FIRST_VERDICT'; else verdict='{\"version\":1,\"verdict\":\"pass\"}'; fi");
+        let r = Run::with_seats(true, &script, Vec::new(), true);
+        r.pass_ci();
+        r.observe();
+        let report = r.report();
+        let seats: Vec<_> = report
+            .launches
+            .iter()
+            .filter(|l| l.state() == LaunchState::Running)
+            .map(|l| r.d.supervisor().launch_dirs(l.id()).work)
+            .collect();
+        let [primary, secondary] = seats.as_slice() else {
+            panic!("missing frozen seats")
+        };
+        fs::write(primary.join("release"), "").unwrap();
+        r.until(|r| {
+            r.launches
+                .iter()
+                .filter(|l| l.state() == LaunchState::Running)
+                .count()
+                == 1
+        });
+        fs::write(secondary.join(if fault { "infra" } else { "changes" }), "").unwrap();
+        fs::write(secondary.join("release"), "").unwrap();
+        if fault {
+            r.until(|r| {
+                matches!(
+                    r.attempt.state(),
+                    tomte_core::attempt::AttemptState::Parked(_)
+                )
+            });
+            assert_eq!(r.report().attempt.budget().reworks_used(), 0);
+        } else {
+            r.until(|r| r.attempt.budget().reworks_used() == 1);
+            let round = r.report().review_round.unwrap();
+            let ReviewRoundState::ReplacementAdmitted(a) = round.state() else {
+                panic!("missing causal rework")
+            };
+            let mut store =
+                tomted::store::Store::open(&r.cfg.home.join(tomted::engine::DB_FILE)).unwrap();
+            assert_eq!(
+                store
+                    .admit_rework(
+                        &r.id,
+                        &a.op_id,
+                        &policy(),
+                        &mut tomte_core::fence::FenceTable::at_startup(),
+                        100
+                    )
+                    .unwrap(),
+                round
+            );
+            assert_eq!(store.attempt_budget(&r.id).unwrap().reworks_used(), 1);
+            drop(store);
+            r.until(|r| {
+                r.launches.len() >= 4 && r.launches.iter().all(|l| l.state().is_terminal())
+            });
+            let reopened =
+                tomted::store::Store::open_read_only(&r.cfg.home.join(tomted::engine::DB_FILE))
+                    .unwrap();
+            assert_eq!(reopened.attempt_budget(&r.id).unwrap().reworks_used(), 1);
+        }
+        assert!(!passed(&r.report()));
+    }
+}
+
+struct Healthy;
+use tomted::telemetry::{LinuxReader, Metrics, Reader, Reading};
+impl Reader for Healthy {
+    fn now(&self) -> tomted::Result<tomte_core::shift::BootInstant> {
+        LinuxReader::default().now()
+    }
+    fn metrics(&self, _: &std::path::Path) -> tomted::Result<Metrics> {
+        Ok(Metrics {
+            load_one: 0.,
+            zone_millicelsius: Default::default(),
+            available_disk_bytes: u64::MAX,
+            available_ram_bytes: u64::MAX,
+        })
+    }
+}
+fn running_shift(db: &rusqlite::Connection) {
+    let now = Healthy.now().unwrap();
+    db.execute(
+        "INSERT INTO shifts(state,boot_id,deadline,max_launches) VALUES('running',?1,?2,9)",
+        rusqlite::params![now.boot_id.as_str(), now.elapsed_ms as i64 + 60000],
+    )
+    .unwrap();
+}
+
+#[test]
+fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() {
+    shift_registration(false);
+}
+#[test]
+fn parked_attempt_with_a_human_landing_cannot_unblock_its_child() {
+    shift_registration(true);
+}
+fn shift_registration(park_before_landing: bool) {
+    use tomte_core::{
+        attempt::AttemptEvent,
+        evidence::ReviewRole,
+        ids::Generation,
+        launch::{Launch, LaunchEvent},
+        schedule::{Resource, ScopeId},
+    };
+    use tomted::store::Store;
+    let r = Run::with_seats(false, SCRIPT, Vec::new(), true);
+    let path = r.cfg.home.join(tomted::engine::DB_FILE);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let mut add = |name: &str, deps: Vec<String>| {
+        let title = name.to_owned();
+        let task =
+            r.d.ask(move |e| {
+                e.add_task(NewTask {
+                    title,
+                    policy: Default::default(),
+                    body: String::new(),
+                    acceptance: vec![],
+                    deps,
+                })
+            })
+            .unwrap()
+            .task_id;
+        let a = AttemptId::new(name).unwrap();
+        store.insert_attempt(&a, &task, 1).unwrap();
+        db.execute(
+            "UPDATE attempts SET admission='scheduler' WHERE attempt_id=?1",
+            [name],
+        )
+        .unwrap();
+        store.set_attempt_budget(&a, 4, 1, 1).unwrap();
+        let launch = Launch::registered(launch_id(name), a, Generation(1));
+        tomted::workspace::create(
+            std::path::Path::new("/usr/bin/git"),
+            &r.cfg.repo,
+            &r.d.supervisor().launch_dirs(launch.id()),
+        )
+        .unwrap();
+        (task, launch)
+    };
+    let original_task: String = db
+        .query_row(
+            "SELECT task_id FROM attempts WHERE attempt_id=?1",
+            [r.id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (_child, child) = add("child-of-open-pr", vec![original_task]);
+    let (first, l1) = add("first", vec![]);
+    let (dependent, ld) = add("dependent", vec![first.clone()]);
+    let (_last, l2) = add("last", vec![]);
+    let register = |l: &Launch| {
+        let l = l.clone();
+        r.d.ask(move |e| {
+            e.register_launch(
+                &l,
+                &format!("{}.scope", l.id()),
+                &[],
+                &[Resource::Heavy].into_iter().collect(),
+                Some(ReviewRole::Builder),
+            )
+        })
+    };
+    assert!(
+        register(&l1)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a running shift")
+    );
+    assert!(store.launch(l1.id()).unwrap().is_none());
+    running_shift(&db);
+    assert!(register(&l1).is_err());
+    r.d.ask(|e| e.accept_reading(Reading::collect(&Healthy, e.home()), |_| Healthy.now()))
+        .unwrap();
+    db.execute(
+        "UPDATE task_deps SET write_paths='[\"other\"]' WHERE task_id=?1",
+        [&first],
+    )
+    .unwrap();
+    assert!(register(&l1).unwrap_err().to_string().contains("Stale"));
+    db.execute(
+        "UPDATE task_deps SET write_paths='[]' WHERE task_id=?1",
+        [&first],
+    )
+    .unwrap();
+    assert!(register(&ld).is_err());
+    assert!(register(&child).is_err());
+    assert!(register(&l2).is_err());
+    register(&l1).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM conflict_tickets WHERE task_id=?1",
+            [dependent],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(register(&l2).is_err());
+    store
+        .apply_attempt_event(l1.attempt(), AttemptEvent::OwnerParked, 2)
+        .unwrap();
+    store
+        .record_launch_event(l1.id(), LaunchEvent::StopRequested, 3)
+        .unwrap();
+    assert!(register(&l2).is_err());
+    assert_eq!(
+        store.attempt_budget(l2.attempt()).unwrap().launches_used(),
+        0
+    );
+    assert_eq!(
+        store.attempt_budget(ld.attempt()).unwrap().launches_used(),
+        0
+    );
+    let scope = ScopeId {
+        launch: l1.id().clone(),
+        generation: l1.generation(),
+    };
+    r.d.ask(move |e| e.confirm_scope_gone(scope)).unwrap();
+    register(&l2).unwrap();
+    assert_eq!(
+        db.query_row("SELECT spent FROM shifts", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let report = r.report();
+    let sub = &report.submissions.first().unwrap().submission;
+    let head = &sub.candidate;
+    if park_before_landing {
+        store
+            .apply_attempt_event(&r.id, AttemptEvent::OwnerParked, 4)
+            .unwrap();
+    }
+    r.forge.resource("pulls/1",serde_json::json!({"number":1,"state":"closed","merged":true,"merged_by":{"type":"User","id":7},"head":{"ref":sub.branch.as_str(),"sha":head.as_str()},"base":{"ref":"main","sha":head.as_str(),"repo":{"full_name":REPO}},"merge_commit_sha":head.as_str()}));
+    r.observe();
+    assert!(matches!(
+        r.report().view().change.state(),
+        tomte_core::change::ChangeState::LandedMatchingCandidate { .. }
+    ));
+    if park_before_landing {
+        assert!(matches!(
+            r.report().attempt.state(),
+            tomte_core::attempt::AttemptState::Parked(_)
+        ));
+    } else {
+        assert_eq!(
+            r.report().attempt.state(),
+            &tomte_core::attempt::AttemptState::Succeeded
+        );
+    }
+    store
+        .record_launch_event(l2.id(), LaunchEvent::StopRequested, 5)
+        .unwrap();
+    let scope = ScopeId {
+        launch: l2.id().clone(),
+        generation: l2.generation(),
+    };
+    r.d.ask(move |e| e.confirm_scope_gone(scope)).unwrap();
+    assert!(register(&child).is_err());
+    let update = |work: &std::path::Path| {
+        git(
+            work,
+            &["fetch", r.remote.to_str().unwrap(), sub.branch.as_str()],
+        );
+        git(work, &["merge", "--ff-only", "FETCH_HEAD"]);
+    };
+    update(&r.cfg.repo);
+    if !park_before_landing {
+        assert!(
+            register(&child)
+                .unwrap_err()
+                .to_string()
+                .contains("staged base not ready")
+        );
+    }
+    update(&r.d.supervisor().launch_dirs(child.id()).work);
+    if park_before_landing {
+        assert!(
+            register(&child)
+                .unwrap_err()
+                .to_string()
+                .contains("not eligible")
+        );
+        return;
+    }
+    register(&child).unwrap();
+    let git = tomted::git::Git::open(&r.cfg.repo).unwrap();
+    let oid = tomted::task::write_op_commit(
+        &git,
+        &tomted::task::TaskOp::Create {
+            task_id: "cycle".into(),
+            title: "cycle".into(),
+            body: String::new(),
+            acceptance: vec![],
+            policy: Default::default(),
+            deps: vec!["cycle".into()],
+        },
+        None,
+    )
+    .unwrap();
+    git.create_ref(&tomted::task::task_ref("cycle").unwrap(), &oid, "test")
+        .unwrap();
+    r.d.ask(|e| e.reindex()).unwrap();
+    assert!(register(&ld).unwrap_err().to_string().contains("Cycle"));
+}
+
+#[test]
+fn owner_started_after_shift_end_still_dispatches_review() {
+    let r = Run::start(false, SCRIPT, vec![], false, |path| {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO shifts(state,boot_id,deadline,max_launches) VALUES('ended','old',1,1)",
+                [],
+            )
+            .unwrap();
+    });
+    r.pass_ci();
+    r.observe();
+    r.release();
+    r.until(passed);
+}
+
+#[test]
 fn ci_and_review_join_only_after_independent_reviewer_exits() {
     let r = Run::new(false);
     r.pass_ci();
@@ -547,9 +927,8 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
         let fresh =
             r.d.ask(move |e| tomted::status::task_report(e.store(), &ready))
                 .unwrap()
-                .attempt
-                .unwrap();
-        assert!(fresh.launches.is_empty());
+                .attempt;
+        assert!(fresh.is_none(), "fresh builders need an active shift");
     }
 }
 
@@ -704,8 +1083,16 @@ fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
         })
         .unwrap()
         .task_id;
+    running_shift(&db);
+    db.execute(
+        "UPDATE attempts SET admission='scheduler' WHERE attempt_id=?1",
+        [r.id.as_str()],
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        r.d.ask(|e| e.accept_reading(Reading::collect(&Healthy, e.home()), |_| Healthy.now()))
+            .unwrap();
         let lines = observer::observe(&r.d);
         assert!(
             lines

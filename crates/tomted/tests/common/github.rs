@@ -479,6 +479,7 @@ pub fn remote_ref(remote: &Path, launch: &LaunchId) -> RefValue {
 /// point) the way a wedged SQLite writer would.
 #[derive(Debug)]
 pub struct HeldLog {
+    pub paths: Mutex<tomte_core::write_paths::WritePathSet>,
     pub engine: Mutex<Engine>,
     pub hold: Hold,
     pub after_ambiguous: Mutex<Option<Arc<Hold>>>,
@@ -490,6 +491,7 @@ pub struct HeldLog {
 impl HeldLog {
     pub fn new(engine: Engine, hold_at: Option<usize>) -> Self {
         Self {
+            paths: Mutex::default(),
             engine: Mutex::new(engine),
             hold: if hold_at.is_some() {
                 Hold::armed()
@@ -512,6 +514,15 @@ impl HeldLog {
 }
 
 impl IntentLog for HeldLog {
+    fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> tomted::Result<()> {
+        self.engine.outside_grant(launch, op)
+    }
+    fn admitted_paths(&self, _: &LaunchId) -> tomted::Result<tomted::gitbroker::BuilderScope> {
+        Ok(tomted::gitbroker::BuilderScope {
+            paths: self.paths.lock().unwrap().clone(),
+            base: None,
+        })
+    }
     fn record_push_child(
         &self,
         op: &OpId,

@@ -10,6 +10,59 @@ const V11: &str = include_str!("fixtures/schema-v11.sql");
 const V6: &str = include_str!("fixtures/schema-v6.sql");
 
 #[test]
+fn v13_upgrade_does_not_guess_a_live_builders_write_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(V11).unwrap();
+    db.execute_batch(include_str!("../src/store/schema-v12.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../src/store/schema-v13.sql"))
+        .unwrap();
+    db.pragma_update(None, "user_version", 13).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let builder = tomte_core::launch::Launch::registered(
+        tomte_core::ids::LaunchId::new("replacement").unwrap(),
+        AttemptId::new("attempt-earlier").unwrap(),
+        tomte_core::ids::Generation(4),
+    );
+    let claims = tomted::store::LaunchClaims {
+        artifact_role: Some(tomte_core::evidence::ReviewRole::Builder),
+        ..tomted::store::LaunchClaims::NONE
+    };
+    let err = store
+        .register_launch_with(&builder, "replacement.scope", "[]", &claims, 106)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no pinned task specification"),
+        "{err}"
+    );
+    assert!(store.launch(builder.id()).unwrap().is_none());
+    assert_eq!(
+        store
+            .attempt_budget(builder.attempt())
+            .unwrap()
+            .launches_used(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT launch_id FROM legacy_scopes WHERE launch_id='launch-earlier'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "launch-earlier"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM attempt_specs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn upgrade_latches_only_previously_unconsumed_infra_streaks() {
     for consumed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -266,6 +319,140 @@ fn terminal_attempt_cancels_open_questions_and_refuses_new_ones() {
         .unwrap(),
         "before:cancelled:2"
     );
+}
+
+#[test]
+fn shift_end_parks_queued_attempts_once_on_timeout_reboot_or_launch_cap() {
+    for (boot, ms, spent) in [("boot", 100, 0), ("reboot", 0, 0), ("boot", 1, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(V11).unwrap();
+        let mut s = Store::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO task_deps SELECT task_id,head_oid,'[]','product','[]',0,1 FROM task_specs",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO shifts(state,boot_id,deadline,max_launches,spent) VALUES('running','boot',100,2,?1)",[spent]).unwrap();
+        let id = AttemptId::new("shift-member").unwrap();
+        db.execute("INSERT INTO attempts(attempt_id,task_id,created_at,admission) VALUES(?1,'task-a',1,'scheduler')",[id.as_str()]).unwrap();
+        s.set_attempt_budget(&id, 4, 1, 2).unwrap();
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let now = || {
+            Some(BootInstant {
+                boot_id: BootId::new(boot).unwrap(),
+                elapsed_ms: ms,
+            })
+        };
+        s.sweep_shift(now).unwrap();
+        s.sweep_shift(now).unwrap();
+        assert!(matches!(
+            s.journaled_attempt(&id).unwrap().unwrap().state(),
+            AttemptState::Parked(_)
+        ));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM outcome_receipts WHERE final_state='Parked'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn deadline_tick_retries_committed_parks_without_another_expiry() {
+    use tomte_core::{
+        ids::{Generation, LaunchId},
+        launch::Launch,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(V11).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO task_deps SELECT task_id,head_oid,'[]','product','[]',0,1 FROM task_specs",
+        [],
+    )
+    .unwrap();
+    let a = AttemptId::new("pending-stop").unwrap();
+    store.insert_attempt(&a, "task-a", 0).unwrap();
+    store.set_attempt_budget(&a, 2, 1, 0).unwrap();
+    let l = Launch::registered(
+        LaunchId::new("pending-launch").unwrap(),
+        a.clone(),
+        Generation(1),
+    );
+    store.register_launch(&l, "pending.scope", "[]", 1).unwrap();
+    let deadline = BootInstant {
+        boot_id: BootId::new("old").unwrap(),
+        elapsed_ms: 10,
+    };
+    store.open_decision("q", &a, &deadline).unwrap();
+    assert_eq!(store.sweep_decisions(|| Some(deadline.clone())).unwrap(), 1);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.deadline_drains(|| Some(deadline.clone())).unwrap(),
+            std::slice::from_ref(&a)
+        );
+    }
+}
+
+#[test]
+fn unattended_deadline_survives_restart_and_receipt_keeps_the_original_spec() {
+    for (boot, elapsed_ms) in [("old", 10), ("new", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(V11).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO task_deps SELECT task_id,head_oid,'[]','product','[]',0,1 FROM task_specs",
+            [],
+        )
+        .unwrap();
+        let a = AttemptId::new("shift-attempt").unwrap();
+        store.insert_attempt(&a, "task-a", 0).unwrap();
+        store.set_attempt_budget(&a, 2, 1, 0).unwrap();
+        let at = |boot: &str, elapsed_ms| BootInstant {
+            boot_id: BootId::new(boot).unwrap(),
+            elapsed_ms,
+        };
+        store.open_decision("q", &a, &at("old", 10)).unwrap();
+        assert_eq!(store.sweep_decisions(|| Some(at("old", 9))).unwrap(), 0);
+        let pinned: String = db
+            .query_row(
+                "SELECT spec_oid FROM attempt_specs WHERE attempt_id=?1",
+                [a.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute("UPDATE task_deps SET spec_oid=?1", ["b".repeat(40)])
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .sweep_decisions(|| Some(at(boot, elapsed_ms)))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.sweep_decisions(|| None).unwrap(), 0);
+        let receipt: String = db
+            .query_row("SELECT record FROM outcome_receipts", [], |r| r.get(0))
+            .unwrap();
+        let receipt: tomte_core::shift::OutcomeReceipt = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt.spec_oid.as_str(), pinned);
+        assert_eq!(receipt.final_state, tomte_core::shift::ReceiptState::Parked);
+        assert!(receipt.open_decisions.is_empty());
+    }
 }
 
 #[test]

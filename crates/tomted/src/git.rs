@@ -147,6 +147,46 @@ impl Git {
         }
     }
 
+    /// Inspect the checkout before any agent receives it. Tree paths are NUL delimited.
+    pub(crate) fn admission_base(
+        &self,
+    ) -> Result<(
+        Oid,
+        std::collections::BTreeSet<tomte_core::write_paths::RepoPath>,
+    )> {
+        let head = self.run(["rev-parse", "--verify", "HEAD^{commit}"], None)?;
+        let oid = Oid::parse(text(&head).trim())
+            .map_err(|_| Error::Invalid("invalid checkout HEAD".into()))?;
+        let tree = self.run(["ls-tree", "-rz", oid.as_str()], None)?;
+        let mut links = std::collections::BTreeSet::new();
+        for entry in tree
+            .split(|b| *b == 0)
+            .filter(|e| e.starts_with(b"120000 "))
+        {
+            let path = entry
+                .splitn(2, |b| *b == b'\t')
+                .nth(1)
+                .and_then(|p| std::str::from_utf8(p).ok())
+                .ok_or_else(|| Error::Invalid("unrepresentable symlink path".into()))?;
+            links.insert(
+                path.to_owned()
+                    .try_into()
+                    .map_err(|e: &str| Error::Invalid(e.into()))?,
+            );
+        }
+        Ok((oid, links))
+    }
+
+    pub(crate) fn ancestors(&self, head: &Oid) -> Result<std::collections::BTreeSet<Oid>> {
+        let out = self.run(["--no-replace-objects", "rev-list", head.as_str()], None)?;
+        text(&out)
+            .lines()
+            .map(|line| {
+                Oid::parse(line).map_err(|_| Error::Invalid("invalid ancestry record".into()))
+            })
+            .collect()
+    }
+
     /// Reads `name` exactly: absent, or the object it points at. A symbolic
     /// ref or a broken ref is an error, never absence.
     pub fn read_ref(&self, name: &RefName) -> Result<RefValue> {

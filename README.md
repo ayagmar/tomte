@@ -8,7 +8,7 @@ lands. The [Slice 1 plan](docs/plan/s1.md) covers that flow. The
 rework. See the [S2 engine acceptance results](docs/spec/s2-acceptance.md)
 for the tested failure cases and [release notes](docs/release.md) for packaging.
 The [S3 shift admission rules](docs/spec/state-machines.md#7-shift-admission-s3-02)
-are implemented in `tomte-core`; the daemon does not yet run unattended shifts.
+govern `tomte shift run`. Scheduler-owned launches require a running shift, including after restart. Outside a shift, use `tomte try` to start an attended attempt.
 
 ## Install
 
@@ -85,6 +85,7 @@ repository than `tomte.toml` is refused.
 | `tomte shift rehearse --max-duration-secs N --max-launches N [--json]` | Check the running daemon's Tier-1 host, forge credentials, telemetry, task DAG, unresolved hazards and positive caps. A failed check exits nonzero. Does not start a shift. |
 | `tomte why host` | Show the latest host sample and each active cordon, including thermal causes by zone and sensor type. Before upgrading, let any legacy `auto:thermal` or index-only `auto:thermal:N` cause recover; neither records the sensor type. See [store compatibility](docs/spec/store.md#sqlite). |
 | `tomte cordon set CAPABILITY --cause KEY` / `cordon clear CAPABILITY --cause KEY` | Set or clear one manual cause. `--host` defaults to `local`. |
+| `tomte shift run --max-duration-secs N --max-launches N [--json]` | Start a bounded shift on the serving daemon. Requires a passing rehearsal, a Pi runtime and trusted Draft CI. The daemon stops admitting launches at either limit and parks unfinished shift attempts. Run another shift explicitly to restart scheduling. |
 | `tomte receipt list [--task ID]` / `receipt show ID` | Read immutable outcome receipts. Shift commands accept `--json` and use the owner socket when the daemon is serving. |
 | `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--depends-on` (`--dep`, repeatable), `--lane product\|maintenance`, `--write-path` (repeatable), `--dual-review`. Stores the scheduling policy in Git. An empty path set denotes the whole tree; shift admission and dual-seat enforcement are S3-05. Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
 | `tomte task show <task>` | The task spec; `--json` for the exact spec. |
