@@ -424,6 +424,71 @@ fn wait_ledger_ignores_duplicates_and_rollback_across_restarts() {
 /// A missing or impossible clock would make the next observation the
 /// "first" tick, silently resetting cooldown and fairness after a restart.
 #[test]
+fn concurrent_reconciliations_never_split_the_clock_and_item_snapshot() {
+    let home = Home::new();
+    let mut writer = home.open();
+    writer.insert_attempt(&attempt(0), "tm-task", 0).unwrap();
+    let item = work(0, WorkClass::Reconcile);
+    writer
+        .record_wait(&WaitEvent::Reconciled(item.clone(), ObservedAt(0)))
+        .unwrap();
+    let reader = Store::open_read_only(&home.db).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writes = scope.spawn(|| {
+            barrier.wait();
+            for tick in 1..=500 {
+                writer
+                    .record_wait(&WaitEvent::Reconciled(item.clone(), ObservedAt(tick)))
+                    .unwrap();
+            }
+        });
+        barrier.wait();
+        loop {
+            let snapshot = reader.wait_ledger().unwrap().snapshot();
+            assert_eq!(
+                snapshot.last_reconcile.get(&item),
+                Some(&snapshot.logical_tick)
+            );
+            if writes.is_finished() {
+                break;
+            }
+        }
+        writes.join().unwrap();
+    });
+    assert_eq!(reader.wait_ledger().unwrap().snapshot().high_water, 500);
+}
+
+#[test]
+fn restore_distinguishes_duplicate_scope_from_reused_launch_after_release() {
+    use tomte_core::schedule::PermitRecord;
+    let gone = |scope| PermitRecord {
+        scope,
+        resources: BTreeSet::new(),
+        occupancy: Some(Occupancy::Gone),
+        awaiting_probe: false,
+    };
+    let history: Vec<_> = (0..512).map(|n| gone(scope(n))).collect();
+    let last = scope(511);
+    for (extra, expected) in [
+        (last.clone(), PermitRefusal::AlreadyReserved),
+        (
+            ScopeId {
+                generation: Generation(0),
+                ..last
+            },
+            PermitRefusal::NotSpawnable,
+        ),
+    ] {
+        assert_eq!(
+            ResourcePermitTable::restore(0, 0, history.iter().cloned().chain([gone(extra)]))
+                .unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn wait_ledger_refuses_a_missing_or_impossible_clock() {
     let fresh = |home: &Home| {
         let mut store = home.open();

@@ -81,9 +81,12 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `evidence_records`, `review_rounds` | SQLite | Historical evidence observations by binding and lane, and the review round for an Attempt and candidate epoch. CI replays observations in ingestion order rather than picking a historical pass. |
 | `resource_permits` | SQLite | Heavy and browser reservations by Launch and generation. A restart does not free occupied slots. |
 | `wait_ledger`, `wait_clock` | SQLite | Wait starts, reconciliation history and the scheduler clock survive duplicate reports, clock rollback and restart. |
+| `push_children` | SQLite | Spawn evidence for a remote push: boot ID, PID namespace and PGID, or a recorded spawn failure. |
 | `broker_poll_queue` | SQLite (derived) | Broker intents with a probe or observation commit due. Updated in the same transaction as the journal. |
 
 Schema 6 also stores the repository, head branch, PR title and unmarked body for each submission. Migration fills these from v5 push records without dispatching a push or a PR. Before upgrading, take a backup if you need to return to v5: a v5 binary refuses a v6 database.
+
+Schema 7 adds `push_children` and an index over permits awaiting a probe. It leaves existing pushes without a child record. Neither migration nor a missing lock proves a process group is gone. For an unresolved pre-v7 push, a crash between spawn and recording, or an unverifiable boot or namespace, polling takes no observation and owner resolution is refused. Back up before upgrading if you need to return to v6.
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a

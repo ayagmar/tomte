@@ -156,18 +156,14 @@ impl ResourcePermitTable {
         records: impl IntoIterator<Item = PermitRecord>,
     ) -> Result<Self, PermitRefusal> {
         let mut table = Self::new(heavy_capacity, browser_capacity);
+        let mut launches = BTreeSet::new();
         for record in records {
             if table.occupancy.contains_key(&record.scope)
                 || table.reservations.contains_key(&record.scope)
             {
                 return Err(PermitRefusal::AlreadyReserved);
             }
-            if table
-                .occupancy
-                .keys()
-                .chain(table.reservations.keys())
-                .any(|s| s.launch == record.scope.launch)
-            {
+            if !launches.insert(record.scope.launch.clone()) {
                 return Err(PermitRefusal::NotSpawnable);
             }
             match (record.occupancy, record.awaiting_probe) {

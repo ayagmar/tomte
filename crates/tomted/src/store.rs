@@ -25,6 +25,7 @@ mod changes;
 mod evidence_records;
 mod launches;
 mod permits;
+mod push_children;
 mod recording;
 mod review_rounds;
 pub(crate) mod submissions;
@@ -398,6 +399,19 @@ CREATE TRIGGER submissions_pr_required_update
 BEFORE UPDATE OF repo, head_branch, pr_title, pr_body ON submissions
 WHEN NEW.repo IS NULL OR NEW.head_branch IS NULL OR NEW.pr_title IS NULL OR NEW.pr_body IS NULL
 BEGIN SELECT RAISE(ABORT, 'submission PR repository, branch, title and body are required'); END;
+",
+    r"
+CREATE INDEX resource_permits_unprobed ON resource_permits(awaiting_probe) WHERE awaiting_probe = 1;
+-- No row is NOT evidence of absence (v6 push, or crash at spawn).
+CREATE TABLE push_children (
+    op_id TEXT PRIMARY KEY REFERENCES submissions(push_op),
+    boot_id TEXT,
+    pid_namespace INTEGER,
+    pgid INTEGER,
+    CHECK ((boot_id IS NULL AND pid_namespace IS NULL AND pgid IS NULL) OR
+           (boot_id IS NOT NULL AND pid_namespace IS NOT NULL AND pid_namespace > 0
+             AND pgid IS NOT NULL AND pgid BETWEEN 1 AND 2147483647))
+) STRICT;
 ",
 ];
 
@@ -1261,7 +1275,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(SCHEMA_VERSION, 7);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

@@ -176,10 +176,13 @@ pub(super) fn confirm_scope(conn: &Connection, op: &PermitOp) -> Result<()> {
     }
 }
 
+const KNOWN_SQL: &str =
+    "SELECT NOT EXISTS (SELECT 1 FROM resource_permits WHERE awaiting_probe = 1)";
+
 /// Whether every stored scope's occupancy is known (none awaits its
 /// post-restart probe).
 pub(super) fn occupancy_known(conn: &Connection) -> Result<bool> {
-    Ok(load(conn, NO_NEW_RESERVATIONS)?.occupancy_known())
+    Ok(conn.query_row(KNOWN_SQL, [], |row| row.get(0))?)
 }
 
 fn restore(
@@ -344,4 +347,37 @@ fn read_all(conn: &Connection) -> Result<Vec<PermitRecord>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[test]
+    fn migration_indexes_unprobed_scopes_for_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        let old = Connection::open(&path).unwrap();
+        for migration in &super::super::MIGRATIONS[..6] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.pragma_update(None, "user_version", 6).unwrap();
+        drop(old);
+        let store = Store::open(&path).unwrap();
+        let mut plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {KNOWN_SQL}"))
+            .unwrap();
+        let steps = plan
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            steps.iter().any(|s| s.contains(
+                "SEARCH resource_permits USING COVERING INDEX resource_permits_unprobed"
+            )),
+            "{steps:?}"
+        );
+    }
 }

@@ -465,7 +465,9 @@ impl Store {
         fences: &mut FenceTable,
         now: u64,
     ) -> Result<ReviewRound> {
-        self.immediate(|store| {
+        // The exclusive borrow covers both the commit and publication.
+        let mut staged = fences.clone();
+        let round = self.immediate(|store| {
             let permits = &store.permits(super::permits::NO_NEW_RESERVATIONS)?;
             let Facts {
                 report,
@@ -496,7 +498,7 @@ impl Store {
                         review: review.as_ref(),
                     },
                     op_id.clone(),
-                    fences,
+                    &mut staged,
                 )
                 .map_err(|r| refused(attempt, &r))?;
             persist(&store.conn, attempt, &round, &record, &after)?;
@@ -516,6 +518,8 @@ impl Store {
                 }
             }
             Ok(after)
-        })
+        })?;
+        *fences = staged;
+        Ok(round)
     }
 }

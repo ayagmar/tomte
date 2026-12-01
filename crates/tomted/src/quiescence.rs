@@ -12,6 +12,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,42 @@ use crate::error::{Result, io_at};
 
 /// How often a busy lock is retried while waiting.
 const RETRY: Duration = Duration::from_millis(20);
+
+/// What spawning a particular push established. A missing row is neither
+/// variant: an old daemon or a crash may have left a running group behind.
+#[derive(Debug, Clone)]
+pub enum PushChild {
+    NotSpawned,
+    Group {
+        boot_id: String,
+        pid_namespace: i64,
+        pgid: u32,
+    },
+}
+
+fn host_identity() -> Result<(String, i64)> {
+    let boot = Path::new("/proc/sys/kernel/random/boot_id");
+    let ns = Path::new("/proc/self/ns/pid");
+    Ok((
+        fs::read_to_string(boot)
+            .map_err(io_at(boot))?
+            .trim()
+            .to_owned(),
+        i64::try_from(fs::metadata(ns).map_err(io_at(ns))?.ino())
+            .map_err(|_| crate::Error::Invalid("PID namespace inode out of range".into()))?,
+    ))
+}
+
+impl PushChild {
+    pub(crate) fn spawned(pgid: u32) -> Result<Self> {
+        let (boot_id, pid_namespace) = host_identity()?;
+        Ok(Self::Group {
+            boot_id,
+            pid_namespace,
+            pgid,
+        })
+    }
+}
 
 /// The per-op lock directory.
 #[derive(Debug, Clone)]
@@ -51,6 +88,40 @@ impl OpLocks {
     /// `wait` for it to be released.
     pub fn probe(&self, op: &OpId, wait: Duration) -> Result<Quiescence> {
         probe_file(&self.path(op), wait)
+    }
+
+    /// A free lock is necessary but not sufficient: a descendant may close
+    /// stdin. Never interpret ESRCH from a different PID namespace or boot.
+    pub fn probe_push(
+        &self,
+        op: &OpId,
+        child: Option<PushChild>,
+        wait: Duration,
+    ) -> Result<Quiescence> {
+        let Some(child) = child else {
+            return Ok(Quiescence::NotConfirmed);
+        };
+        let start = Instant::now();
+        if self.probe(op, wait)? == Quiescence::NotConfirmed {
+            return Ok(Quiescence::NotConfirmed);
+        }
+        if let PushChild::Group {
+            boot_id,
+            pid_namespace,
+            pgid,
+        } = child
+        {
+            if host_identity()? != (boot_id, pid_namespace) {
+                return Ok(Quiescence::NotConfirmed);
+            }
+            while !crate::trusted::group_gone(pgid) {
+                if start.elapsed() >= wait {
+                    return Ok(Quiescence::NotConfirmed);
+                }
+                std::thread::sleep(RETRY);
+            }
+        }
+        Ok(Quiescence::Confirmed)
     }
 
     /// Removes the op's lock file once its intent is settled.

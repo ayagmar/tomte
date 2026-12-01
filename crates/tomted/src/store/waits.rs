@@ -36,7 +36,10 @@ pub enum WaitEvent {
 impl Store {
     /// The committed Wait Ledger.
     pub fn wait_ledger(&self) -> Result<WaitLedger> {
-        load(&self.conn)
+        let tx = self.conn.unchecked_transaction()?;
+        let ledger = load(&tx)?;
+        tx.commit()?;
+        Ok(ledger)
     }
 
     /// Applies `event` to the committed ledger and persists the result.
@@ -119,7 +122,7 @@ fn corrupt(what: &str) -> Error {
     Error::Invalid(format!("wait ledger row: invalid {what}"))
 }
 
-fn load(conn: &Connection) -> Result<WaitLedger> {
+fn load(conn: &rusqlite::Transaction<'_>) -> Result<WaitLedger> {
     let mut snapshot = WaitSnapshot::default();
     let clock = conn
         .query_row(

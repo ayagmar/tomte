@@ -146,7 +146,12 @@ fn unknown_after(cause: UnknownCause, probes: u8) -> IntentState {
 #[test]
 fn scenario_7a_lost_push_response_reconciles_from_the_remote() {
     let fx = Fixture::new("s7a", QUICK, SLOW);
-    remote_hook(&fx.remote, "post-update", "sleep 30");
+    let group_file = fx.home.join("seen-group");
+    remote_hook(
+        &fx.remote,
+        "post-update",
+        &format!("ps -o pgid= -p $$ > '{}'; sleep 30", group_file.display()),
+    );
     let candidate = commit(&fx.work, "feature.txt", "feature\n");
 
     let reply = fx.submit(&candidate);
@@ -159,6 +164,14 @@ fn scenario_7a_lost_push_response_reconciles_from_the_remote() {
     let events = journal_events(&fx, &push);
     assert!(events.contains(&IntentEvent::TimedOut), "{events:?}");
     assert_eq!(fx.log.get(&push).last_probe().0, 1, "one probe settled it");
+    let seen: u32 = std::fs::read_to_string(group_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        matches!(fx.log.push_child(&push).unwrap(),Some(tomted::quiescence::PushChild::Group { pgid, .. }) if pgid == seen)
+    );
     assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::At(candidate));
     assert_eq!(fx.github.posts(), 1);
     assert!(fx.fences.in_flight(&fx.launch).is_empty());
@@ -1048,6 +1061,17 @@ struct StaleChanges {
 }
 
 impl IntentLog for StaleChanges {
+    fn record_push_child(
+        &self,
+        op: &OpId,
+        child: tomted::quiescence::PushChild,
+    ) -> tomted::Result<()> {
+        self.log.record_push_child(op, child)
+    }
+    fn push_child(&self, op: &OpId) -> tomted::Result<Option<tomted::quiescence::PushChild>> {
+        self.log.push_child(op)
+    }
+
     fn journal_push(&self, i: Intent, s: Submission) -> tomted::Result<Intent> {
         self.log.journal_push(i, s)
     }

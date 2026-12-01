@@ -228,16 +228,25 @@ impl Engine {
         &self.recovery
     }
 
+    fn local_quiescence(&self, intent: &Intent, wait: Duration) -> Result<Quiescence> {
+        let op = intent.op_id();
+        match intent.target() {
+            IntentTarget::RemotePush { .. } => {
+                self.locks.probe_push(op, self.store.push_child(op)?, wait)
+            }
+            IntentTarget::GitRef { .. } => self.locks.probe(op, wait),
+            IntentTarget::PrCreate { .. } => Ok(Quiescence::Confirmed),
+        }
+    }
+
     /// Refuses whole-store operations while a mutation child from before the
     /// restart may still move a ref.
     pub(crate) fn require_quiescent(&self, what: &str) -> Result<()> {
         for intent in self.store.unresolved()? {
             let op = intent.op_id();
-            if intent.target().has_local_child()
-                && self.locks.probe(op, Duration::ZERO)? == Quiescence::NotConfirmed
-            {
+            if self.local_quiescence(&intent, Duration::ZERO)? == Quiescence::NotConfirmed {
                 return Err(Error::Invalid(format!(
-                    "cannot {what} while the git child of {op} is still running; retry when `tomte why {op}` no longer waits for it"
+                    "cannot {what}: cannot rule out a git child or process group still running for {op}; see `tomte why {op}`"
                 )));
             }
         }
@@ -774,11 +783,7 @@ impl Engine {
         let intent = self
             .intent(op)?
             .ok_or_else(|| Error::NotFound(op.to_string()))?;
-        let child = if intent.target().has_local_child() {
-            self.locks.probe(op, self.config.quiescence_wait)?
-        } else {
-            Quiescence::Confirmed
-        };
+        let child = self.local_quiescence(&intent, self.config.quiescence_wait)?;
         let after = self
             .store
             .record(op, &resolution.event(child)?, now_ms(), |_, _, _| Ok(()))?;

@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tomte_core::change::{CandidateEvaluated, Change, ChangeEvent};
 use tomte_core::fence::{Admission, FenceRefusal};
@@ -57,7 +57,7 @@ use crate::fence::{Crossed, FenceTable, GateRefusal};
 use crate::forge::{self, ForgeConfig, ForgeError, GitHub};
 use crate::ids;
 use crate::manifest::LaunchDirs;
-use crate::quiescence::OpLocks;
+use crate::quiescence::{OpLocks, PushChild};
 use crate::store::Submission;
 use crate::supervisor::{EngineJob, JournalEntry, LAUNCHES_DIR};
 use crate::trusted::{self, CandidatePolicy, PushExit, TrustedRepo};
@@ -76,6 +76,9 @@ pub trait IntentLog: Send + Sync + fmt::Debug {
     /// Journals a new `Pending` PR intent linked to the submission of
     /// `push_op`, atomically.
     fn journal_pr(&self, intent: Intent, push_op: &OpId) -> Result<Intent>;
+    /// Record the process group immediately after spawn (or positive spawn failure).
+    fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()>;
+    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>>;
     /// Appends `event` to `op`.
     fn record(&self, op: &OpId, event: &IntentEvent) -> Result<Intent>;
     /// One intent.
@@ -103,6 +106,13 @@ fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 }
 
 impl IntentLog for Mutex<Engine> {
+    fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()> {
+        engine(self).store.record_push_child(op, &child)
+    }
+    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>> {
+        engine(self).store.push_child(op)
+    }
+
     fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
         engine(self).journal_push(intent, &submission)
     }
@@ -181,6 +191,15 @@ impl WriterLog {
 }
 
 impl IntentLog for WriterLog {
+    fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()> {
+        let op = op.clone();
+        self.ask(move |e| e.store.record_push_child(&op, &child))
+    }
+    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>> {
+        let op = op.clone();
+        self.ask(move |e| e.store.push_child(&op))
+    }
+
     fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
         self.ask(move |e| e.journal_push(intent, &submission))
     }
@@ -282,8 +301,6 @@ pub struct GitBroker {
     unknown: Mutex<BTreeMap<OpId, LaunchId>>,
     // A network lookup and its two journal writes are one observer's turn.
     turns: Mutex<BTreeMap<OpId, std::sync::Weak<Mutex<()>>>>,
-    // A timed-out local push may still have descendants after the op lock closes.
-    groups: Mutex<BTreeMap<OpId, u32>>,
 }
 
 /// Where an effect's ordering point is.
@@ -392,7 +409,6 @@ impl GitBroker {
             fences,
             unknown: Mutex::default(),
             turns: Mutex::default(),
-            groups: Mutex::default(),
         })
     }
 
@@ -761,6 +777,17 @@ impl GitBroker {
             self.trusted
                 .spawn_push(remote, branch, candidate, expected_remote_old, child_stdin);
         let ticket = Ticket::Launch(gate.launch().clone(), crossed);
+        let child_record = match &spawned {
+            Ok(child) => PushChild::spawned(child.id()),
+            Err(_) => Ok(PushChild::NotSpawned),
+        };
+        if let Err(err) = child_record.and_then(|child| self.log.record_push_child(op, child)) {
+            self.leave_unknown(ticket, op);
+            if let Ok(child) = spawned {
+                let _ = trusted::wait_push(child, branch, self.push_timeout);
+            }
+            return Err(err);
+        }
         let (_, ticket) = match self.admitted(ticket, op) {
             Ok(admitted) => admitted,
             Err(err) => {
@@ -771,18 +798,9 @@ impl GitBroker {
                 return Err(err);
             }
         };
-        let (exit, leader) = match spawned {
-            Ok(child) => {
-                let leader = child.id();
-                (
-                    trusted::wait_push(child, branch, self.push_timeout),
-                    Some(leader),
-                )
-            }
-            Err(err) => (
-                PushExit::Ambiguous(format!("push not started: {err}")),
-                None,
-            ),
+        let exit = match spawned {
+            Ok(child) => trusted::wait_push(child, branch, self.push_timeout),
+            Err(err) => PushExit::Ambiguous(format!("push not started: {err}")),
         };
         drop(lock);
         let after = match exit {
@@ -796,11 +814,11 @@ impl GitBroker {
             )?,
             PushExit::Ambiguous(_) => {
                 self.log.record(op, &IntentEvent::AmbiguousError)?;
-                self.reconcile_with(op, leader)?
+                self.reconcile_locked(op)?
             }
             PushExit::TimedOut => {
                 self.log.record(op, &IntentEvent::TimedOut)?;
-                self.reconcile_with(op, leader)?
+                self.reconcile_locked(op)?
             }
         };
         self.finish(ticket, &after)?;
@@ -854,12 +872,12 @@ impl GitBroker {
                     self.log.record(op, &success)?
                 } else {
                     self.log.record(op, &IntentEvent::AmbiguousError)?;
-                    self.reconcile_with(op, None)?
+                    self.reconcile_locked(op)?
                 }
             }
             Err(ForgeError::Transport(_) | ForgeError::Malformed(_)) => {
                 self.log.record(op, &IntentEvent::AmbiguousError)?;
-                self.reconcile_with(op, None)?
+                self.reconcile_locked(op)?
             }
             Err(ForgeError::Status(status)) => {
                 let rejection =
@@ -869,13 +887,13 @@ impl GitBroker {
                     // 5xx, 408, 429: the request may have applied.
                     Err(IntentRefusal::NotAuthoritativeRejection) | Err(_) => {
                         self.log.record(op, &IntentEvent::AmbiguousError)?;
-                        self.reconcile_with(op, None)?
+                        self.reconcile_locked(op)?
                     }
                 }
             }
             Err(ForgeError::TimedOut) => {
                 self.log.record(op, &IntentEvent::TimedOut)?;
-                self.reconcile_with(op, None)?
+                self.reconcile_locked(op)?
             }
         };
         self.finish(ticket, &after)?;
@@ -898,7 +916,7 @@ impl GitBroker {
     pub fn reconcile(&self, op: &OpId) -> Result<Intent> {
         let turn = self.turn(op);
         let _observe = turn.lock().unwrap_or_else(PoisonError::into_inner);
-        self.reconcile_with(op, None)
+        self.reconcile_locked(op)
     }
 
     /// One periodic observation. Do not poll parked records, or take a push
@@ -912,13 +930,18 @@ impl GitBroker {
         if !pollable(&intent) {
             return Ok(());
         }
-        self.reconcile_with(op, None)?;
+        self.reconcile_locked(op)?;
         Ok(())
     }
 
-    fn reconcile_with(&self, op: &OpId, leader: Option<u32>) -> Result<Intent> {
+    fn reconcile_locked(&self, op: &OpId) -> Result<Intent> {
         let intent = self.load(op)?;
         if !probing(&intent) {
+            return Ok(intent);
+        }
+        if matches!(intent.target(), IntentTarget::RemotePush { .. })
+            && self.push_quiescence(op)? == Quiescence::NotConfirmed
+        {
             return Ok(intent);
         }
         if holds_observation(&intent) {
@@ -936,9 +959,6 @@ impl GitBroker {
                         "{op} was journaled for {remote} ({repo}), not the configured {} ({})",
                         self.remote, self.repo
                     )));
-                }
-                if self.push_quiescence(op, leader)? == Quiescence::NotConfirmed {
-                    return Ok(intent);
                 }
                 match self.trusted.ls_remote(&self.remote, branch) {
                     Ok(value) => Observation::Ref {
@@ -990,34 +1010,9 @@ impl GitBroker {
         Ok(after)
     }
 
-    /// The push child holds the op lock while it lives; a push this daemon
-    /// timed out also had its process group killed, which must be empty.
-    fn push_quiescence(&self, op: &OpId, leader: Option<u32>) -> Result<Quiescence> {
-        let leader = {
-            let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pid) = leader {
-                groups.insert(op.clone(), pid);
-            }
-            groups.get(op).copied()
-        };
-        if self.locks.probe(op, self.quiescence_wait)? == Quiescence::NotConfirmed {
-            return Ok(Quiescence::NotConfirmed);
-        }
-        let Some(leader) = leader else {
-            return Ok(Quiescence::Confirmed);
-        };
-        let deadline = Instant::now().checked_add(self.quiescence_wait);
-        while !trusted::group_gone(leader) {
-            if deadline.is_none_or(|d| Instant::now() >= d) {
-                return Ok(Quiescence::NotConfirmed);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        self.groups
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(op);
-        Ok(Quiescence::Confirmed)
+    fn push_quiescence(&self, op: &OpId) -> Result<Quiescence> {
+        self.locks
+            .probe_push(op, self.log.push_child(op)?, self.quiescence_wait)
     }
 
     /// Removes every candidate pin in the trusted repository that no
@@ -1069,7 +1064,7 @@ impl GitBroker {
                     };
                     out.push(self.load(op).and_then(|current| {
                         if pollable(&current) {
-                            self.reconcile_with(op, None)
+                            self.reconcile_locked(op)
                         } else {
                             Ok(current)
                         }
@@ -1234,7 +1229,7 @@ impl GitBroker {
         let _settle = turn.lock().unwrap_or_else(PoisonError::into_inner);
         let intent = self.load(op)?;
         let local_child = match intent.target() {
-            IntentTarget::RemotePush { .. } => self.push_quiescence(op, None)?,
+            IntentTarget::RemotePush { .. } => self.push_quiescence(op)?,
             IntentTarget::PrCreate { .. } => Quiescence::Confirmed,
             IntentTarget::GitRef { .. } => {
                 return Err(Error::Invalid(format!(

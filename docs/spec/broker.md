@@ -113,8 +113,9 @@ Reconciliation takes one observation and commits it
 [state-machines.md](state-machines.md) §1):
 
 - **Push:** only once the push is quiescent: its op lock (held by the push
-  child through its stdin, as for the task CAS) is free and, for a push
-  this daemon killed, its process group is empty. Then `git ls-remote`:
+  child through its stdin, as for the task CAS) is free and the recorded
+  process group is absent in the same boot and PID namespace (or spawning
+  returned an error). A free lock or dead group leader alone is insufficient. Then `git ls-remote`:
   at the candidate is `ObservedApplied(RemoteObservedAtCandidate)`;
   unchanged is inconclusive and stays `OutcomeUnknown`; anything else parks
   on a divergence. The push is never repeated.
@@ -140,7 +141,7 @@ budget; the third parks it for the owner. The broker probes immediately after an
 still `Probing` or holding an observation, a blank or unstructured
 rationale, and evidence that does not fit (a PR number exactly when a PR is
 resolved as applied). A push counts as quiescent only once no process holds
-its op lock and any process group the daemon timed out is gone; a PR request has no local child. Nothing else is journaled and
+its op lock and the same durable push-quiescence check used by polling succeeds, even offline; a PR request has no local child. Nothing else is journaled and
 no request is sent: a manual settlement adds no observation, starts no
 Change and triggers no follow-up push or PR. Once settled, the intent's
 fence entry is removed and its op lock and candidate pin are released.

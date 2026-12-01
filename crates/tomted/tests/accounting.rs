@@ -418,6 +418,20 @@ fn competing_rework_admissions_commit_exactly_one_with_its_charge() {
         .apply_permit(cap, &tomted::store::PermitOp::ConfirmGone(scope))
         .unwrap()
         .unwrap();
+    // The acceptance timestamp cannot be encoded. The SQL round update and
+    // budget charge roll back, and the original Launch must remain authorized.
+    let mut fences = FenceTable::at_startup();
+    fences.authorize(&fx.launch, GEN).unwrap();
+    let before = fences.clone();
+    let open = store.review_round(&attempt()).unwrap();
+    assert!(
+        store
+            .admit_rework(&attempt(), &op(1), &policy(), &mut fences, u64::MAX)
+            .is_err()
+    );
+    assert_eq!(fences, before);
+    assert_eq!(store.review_round(&attempt()).unwrap(), open);
+    assert_eq!(store.attempt_budget(&attempt()).unwrap().reworks_used(), 0);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let competitors = [1, 2].map(|n| {
         let mut writer = fx.open();

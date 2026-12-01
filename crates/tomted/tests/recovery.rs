@@ -208,7 +208,7 @@ fn v5_applied_push_finishes_offline_and_online_without_another_push() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, store::SCHEMA_VERSION);
     let count = |table: &str, predicate: &str| {
         db.query_row(
             &format!("SELECT count(*) FROM {table} WHERE {predicate}"),
@@ -241,6 +241,146 @@ fn v5_applied_push_finishes_offline_and_online_without_another_push() {
     assert_eq!(f.forge.posts(), 1);
     assert_eq!(offline.stdout, online.stdout);
     assert!(!marker.exists());
+}
+
+#[test]
+fn restarted_push_guards_need_the_recorded_group_to_be_gone() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use tomte_core::ids::ProbeSeq;
+    use tomte_core::intent::Observation;
+    use tomted::control::{Decision, Resolution};
+    use tomted::gitbroker::{GitBroker, IntentLog};
+    use tomted::quiescence::PushChild;
+    use tomted::{Config, Engine};
+
+    let f = Fixture::new();
+    f.pushed("one", false);
+    let op = OpId::new("op-push-one").unwrap();
+    // Stand in for a lost push reply in a v5/v6 journal: older stores do
+    // not have a process identity. The free (here missing) lock is not proof.
+    let db = Connection::open(f.home.join(DB_FILE)).unwrap();
+    db.execute(
+        "UPDATE intent_events SET event=?1 WHERE seq=2",
+        [codec::encode_event(&IntentEvent::TimedOut)],
+    )
+    .unwrap();
+    db.execute("UPDATE intents SET terminal=0, state='OutcomeUnknown'", [])
+        .unwrap();
+    let open = || {
+        let mut config = Config::new(f.home.clone(), f.repo.clone());
+        config.quiescence_wait = Duration::ZERO;
+        let start = std::time::Instant::now();
+        loop {
+            match Engine::open(config.clone()) {
+                Err(tomted::Error::WriterBusy(_)) if start.elapsed() < Duration::from_secs(2) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => break result.unwrap(),
+            }
+        }
+    };
+    let broker = || {
+        let mut cfg = broker_config(
+            &f.home,
+            &f.remote,
+            &f.forge,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        cfg.quiescence_wait = Duration::ZERO;
+        GitBroker::new(
+            cfg,
+            Arc::new(Mutex::new(open())),
+            tomted::fence::FenceTable::at_startup(),
+        )
+        .unwrap()
+    };
+    assert_eq!(broker().reconcile(&op).unwrap().last_probe(), ProbeSeq(0));
+
+    // Both processes close stdin. Reap the original leader and leave one
+    // group member alive, exactly the case a flock or leader PID alone misses.
+    let sleeper = |group| {
+        DaemonChild(
+            Command::new("/usr/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .process_group(group)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let leader = sleeper(0);
+    let pgid = leader.0.id();
+    let member = sleeper(i32::try_from(pgid).unwrap());
+    drop(leader);
+    {
+        let writer = Mutex::new(open());
+        writer
+            .record_push_child(
+                &op,
+                PushChild::Group {
+                    pgid,
+                    boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                        .unwrap()
+                        .trim()
+                        .into(),
+                    pid_namespace: i64::try_from(
+                        std::fs::metadata("/proc/self/ns/pid").unwrap().ino(),
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(broker().reconcile(&op).unwrap().last_probe(), ProbeSeq(0));
+    // Recreate a parked journal as it would stand after a previous daemon
+    // spent its probe budget. Both owner paths must recheck quiescence.
+    let mut writer = open();
+    assert!(
+        writer
+            .reindex()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot reindex")
+    );
+    for seq in 1..=3 {
+        writer
+            .record_intent(
+                &op,
+                &IntentEvent::ObservationTaken {
+                    probe: ProbeSeq(seq),
+                    observation: Observation::ProbeFailed,
+                },
+            )
+            .unwrap();
+        writer
+            .record_intent(&op, &IntentEvent::ObservationCommitted)
+            .unwrap();
+    }
+    drop(writer);
+    let resolution = Resolution {
+        decision: Decision::Applied,
+        rationale: "checked remote".into(),
+        pr: None,
+    };
+    assert!(broker().resolve(&op, &resolution).is_err());
+    assert!(open().owner_resolve(&op, &resolution).is_err());
+    drop(member);
+    // ESRCH in the wrong namespace is not evidence either.
+    db.execute("UPDATE push_children SET pid_namespace=pid_namespace+1", [])
+        .unwrap();
+    assert!(open().owner_resolve(&op, &resolution).is_err());
+    db.execute("UPDATE push_children SET pid_namespace=pid_namespace-1", [])
+        .unwrap();
+    assert!(
+        open()
+            .owner_resolve(&op, &resolution)
+            .unwrap()
+            .state()
+            .is_terminal()
+    );
 }
 
 #[test]
