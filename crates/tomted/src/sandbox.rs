@@ -516,8 +516,8 @@ fn report_file(path: &Path) -> bool {
 /// True when this process was executed through the [`HOST_SHELL`] mount,
 /// whatever its `argv[0]`: inside an agent-dir Launch that path is this
 /// binary, and on a host it is never `tomted`.
-pub fn running_as_shell() -> bool {
-    std::fs::read_link("/proc/self/exe").is_ok_and(|exe| exe == Path::new(HOST_SHELL))
+pub fn running_as_shell() -> std::io::Result<bool> {
+    std::fs::read_link("/proc/self/exe").map(|exe| exe == Path::new(HOST_SHELL))
 }
 
 #[cfg(test)]

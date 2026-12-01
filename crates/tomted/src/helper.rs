@@ -23,10 +23,25 @@ pub const SUBMIT: &str = "submit";
 
 /// Runs `args[1]` if it is a helper subcommand; `None` otherwise.
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
-    if sandbox::running_as_shell() {
-        return Some(fail(&sandbox::workspace_shell(
-            args.iter().skip(1).cloned(),
-        )));
+    dispatch_with_identity(args, sandbox::running_as_shell())
+}
+
+const EXIT_UNKNOWN_IDENTITY: u8 = 97;
+
+fn dispatch_with_identity(args: &[OsString], identity: std::io::Result<bool>) -> Option<ExitCode> {
+    match identity {
+        Err(err) => {
+            say(&format!(
+                "tomted: cannot identify executable via /proc/self/exe: {err}"
+            ));
+            return Some(ExitCode::from(EXIT_UNKNOWN_IDENTITY));
+        }
+        Ok(true) => {
+            return Some(fail(&sandbox::workspace_shell(
+                args.iter().skip(1).cloned(),
+            )));
+        }
+        Ok(false) => {}
     }
     let rest = || args.iter().skip(2).cloned();
     match args.get(1).and_then(|a| a.to_str()) {
@@ -112,6 +127,28 @@ fn submit(args: &[OsString]) -> ExitCode {
                 socket.display()
             ));
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_identity_refuses_every_subcommand_and_the_normal_cli() {
+        for subcommand in [
+            sandbox::SANDBOX_EXEC,
+            sandbox::LANDLOCK_CHECK,
+            SUBMIT,
+            "serve",
+        ] {
+            let args = [OsString::from("tomted"), OsString::from(subcommand)];
+            let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                dispatch_with_identity(&args, Err(denied)),
+                Some(ExitCode::from(EXIT_UNKNOWN_IDENTITY))
+            );
         }
     }
 }
