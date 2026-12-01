@@ -354,16 +354,13 @@ impl Engine {
         Ok(())
     }
 
-    fn undrained(&self, launches: &[Launch]) -> Result<Vec<ScopeId>> {
+    pub(crate) fn undrained<'a>(&self, launches: &'a [Launch]) -> Result<Vec<&'a Launch>> {
         let mut scopes = Vec::new();
         for l in launches {
             if !l.state().is_terminal()
                 || (!crate::lanes::reaped(l) && !self.store.scope_absent(l.id())?)
             {
-                scopes.push(ScopeId {
-                    launch: l.id().clone(),
-                    generation: l.generation(),
-                });
+                scopes.push(l);
             }
         }
         Ok(scopes)
@@ -388,7 +385,7 @@ impl Engine {
         use crate::control::AttemptCommand;
         use tomte_core::attempt::{AttemptEffect, AttemptEvent, AttemptState};
         let report = crate::status::attempt_report(&self.store, id.clone())?;
-        let scopes = self.undrained(&report.launches)?;
+        let undrained = self.undrained(&report.launches)?;
         let (event, note) = match command {
             AttemptCommand::Park { reason } => {
                 if let Some(note) = &reason {
@@ -413,13 +410,10 @@ impl Engine {
             }
             AttemptCommand::Rework => (AttemptEvent::OwnerRequestedRework, None),
         };
-        if !scopes.is_empty()
+        if !undrained.is_empty()
             && (supervisor.is_none()
                 || event != AttemptEvent::OwnerParked
-                || report
-                    .launches
-                    .iter()
-                    .any(|l| l.state().is_terminal() && !crate::lanes::reaped(l)))
+                || undrained.iter().any(|l| l.state().is_terminal()))
         {
             return Err(Error::Admission(
                 "owned launch scope not confirmed gone; stop it through tomted".into(),
@@ -427,6 +421,13 @@ impl Engine {
         }
         let step = self.store.apply_with_note(id, event, note, now_ms())?;
         if let Some(sup) = supervisor {
+            let scopes: Vec<_> = undrained
+                .into_iter()
+                .map(|l| ScopeId {
+                    launch: l.id().clone(),
+                    generation: l.generation(),
+                })
+                .collect();
             sup.fences().revoke_scopes(&scopes);
         }
         Ok(step

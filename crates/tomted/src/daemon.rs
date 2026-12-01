@@ -992,7 +992,7 @@ mod tests {
     /// Exercise the owner socket and journal writer with only the OS scope
     /// probe faked. A clean reply requires both fence revocation and reap.
     #[test]
-    fn owner_socket_parks_only_after_draining_the_registered_scope() {
+    fn owner_socket_drains_live_scope_despite_earlier_launch_with_confirmed_absence() {
         use std::os::unix::fs::PermissionsExt;
         use tomte_core::{
             attempt::{AttemptEvent, AttemptState},
@@ -1027,6 +1027,17 @@ mod tests {
             .ask(move |e| {
                 e.store.insert_attempt(key.attempt(), "task", 1)?;
                 e.store.set_attempt_budget(key.attempt(), 3, 1, 1)?;
+                let old =
+                    Launch::registered(LaunchId::new("old")?, key.attempt().clone(), Generation(1));
+                e.store.register_launch(&old, "old.scope", "[]", 1)?;
+                for event in [
+                    LaunchEvent::ScopeSpawned,
+                    LaunchEvent::StopRequested,
+                    LaunchEvent::ReapDeadlineExpired,
+                ] {
+                    e.record_launch_event(old.id(), event)?;
+                }
+                e.confirm_scope_gone(scope(&old))?;
                 e.store.register_launch(&key, &name, "[]", 2)?;
                 e.record_launch_event(key.id(), LaunchEvent::ScopeSpawned)
             })

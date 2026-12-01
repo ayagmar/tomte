@@ -242,9 +242,15 @@ pub(crate) fn stop_owned(d: &Daemon, id: &tomte_core::ids::LaunchId) -> Result<(
 }
 fn drain(d: &Daemon, id: AttemptId) -> Result<()> {
     let key = id.clone();
-    let launches = d.ask(move |e| Ok(status::attempt_report(e.store(), key)?.launches))?;
-    for l in launches.iter().filter(|l| !lanes::reaped(l)) {
-        stop_owned(d, l.id())?;
+    let launches = d.ask(move |e| {
+        let report = status::attempt_report(e.store(), key)?;
+        Ok(e.undrained(&report.launches)?
+            .into_iter()
+            .map(|l| l.id().clone())
+            .collect::<Vec<_>>())
+    })?;
+    for id in launches {
+        stop_owned(d, &id)?;
     }
     d.ask(move |e| e.finish_drain(&id))
 }
