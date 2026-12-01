@@ -18,13 +18,12 @@ match the same checksum.
 The script exits non-zero if the positive check finds a violation, the registry
 check fails, or any mutation does not produce its expected violation.
 
-It runs:
+It runs the following checks for both modules, with separate mutation registries:
 
-1. **Positive check:** `IntentJournal.tla` with `IntentJournal.cfg`. It must
-   finish with no invariant violation and no deadlock. The deadlock check does
-   not prove protocol progress: `ExternalOwnerEdit` is enabled in every state,
-   so no state can deadlock. The model checks safety only; it has no liveness
-   properties or fairness.
+1. **Positive check:** each `.tla` module with its matching `.cfg`. It must
+   finish with no invariant violation and no deadlock. Neither model checks
+   liveness or fairness. `ExternalOwnerEdit` in `IntentJournal` is always
+   enabled, so its deadlock check does not prove protocol progress.
 2. **Registry check:** the `MUTATION-POINT` markers in the spec must match the
    `MUTATIONS` registry in `check-tlc.sh` exactly, so a new marker without a
    mutation test (or a stale registry entry) fails.
@@ -32,6 +31,8 @@ It runs:
    removed (or rewritten) in a scratch copy, and TLC must fail with the named
    invariant. The script also fails if a marker is missing, duplicated, or the
    edit leaves the spec unchanged, so the checks cannot pass by doing nothing.
+   Mutations marked `exclusive` also run to completion with their expected
+   invariant omitted; every other invariant must still hold.
 
 | Mutation | Edit | Expected violation |
 |---|---|---|
@@ -88,6 +89,81 @@ fix found two more holes. Changes:
 
 The positive state space went from 90 to 84 distinct states: the removed
 `SettleOk` interleavings.
+
+## S2-01: Launch fencing
+
+`LaunchFencing.tla` models the replacement barrier and durable permits from
+[ADR-0003](../../adr/0003-evidence-compiler-and-parallel-lanes.md).
+It starts with two occupied scopes and a capacity of two. Either the review
+or CI lane may request replacement. There is one replacement candidate, one
+successor builder, one second-generation reviewer and one unrelated work slot.
+
+Each replacement request carries a distinct operation ID, including a retry
+by the same lane. Admission uses the durable permit ledger, which is separate
+from the physical scope lifecycle. Reservations precede spawn and survive
+restart. Restart turns live scopes into adopted scopes, treats unspawned
+reservations as possibly occupied, clears fence authority, and requires
+occupancy reconciliation before new admission. Only confirmed reap or absence
+releases a permit.
+
+The remote CAS may complete while the daemon is recovering; it uses the head
+pinned at admission. The human head and base can move independently of the
+replacement steps. Review reports require fence authority at acceptance;
+previously accepted evidence retains its binding after revocation. Forge CI
+observations have no reviewer fence requirement.
+
+| Invariant | Safety property |
+|---|---|
+| `ReplacementUniqueness` | Outside `OutcomeUnknown`, at most one unresolved operation exists, regardless of lane. |
+| `StaleEvidenceExclusion` | Ready requires both evidence bindings to match the epoch, head and base. The two reviewer generations have immutable bindings. |
+| `UnknownOutcomeExclusion` | An unknown push has exactly one unresolved operation and cannot be ready. Together with `ReplacementUniqueness`, this covers every phase. |
+| `NoOverwriteHumanPush` | A CAS never writes over the intervening human head; the overwrite ghost is independent of the expected head. |
+| `StopBeforeReplace` | No successor reservation or spawn while either obsolete scope is occupied. |
+| `ResourceSafety` | Every reserved, live, adopted or unconfirmed scope has a permit; permits and physical occupancy together stay within capacity. |
+| `RestartSafety` | Fence authority belongs only to known live scopes. No admission occurs with unknown occupancy and no reviewer report is accepted without fence authority. |
+
+### Recorded results (2026-12-01)
+
+Pinned TLC v1.7.4, one worker, Temurin JDK 27. Positive check: 367,570
+states generated, 50,473 distinct states, depth 22, no invariant violation.
+All 15 mutations stopped with exit 12 and the named invariant violation.
+
+| Mutation | Guard or write changed | Expected violation | Generated | Distinct |
+|---|---|---|---:|---:|
+| `unique-admission` | Allow competing replacement ID | `ReplacementUniqueness` | 15 | 15 |
+| `fresh-head` | Ignore tested head | `StaleEvidenceExclusion` | 2,670 | 966 |
+| `fresh-base` | Ignore tested base | `StaleEvidenceExclusion` | 2,802 | 1,008 |
+| `fresh-epoch` | Ignore evidence epoch | `StaleEvidenceExclusion` | 220,767 | 35,438 |
+| `unknown-readiness` | Allow join during unknown push | `UnknownOutcomeExclusion` | 102,072 | 17,864 |
+| `unknown-admission` | Admit a second operation during unknown push | `UnknownOutcomeExclusion` | 37,045 | 7,903 |
+| `pinned-cas` | Remove expected-old CAS guard | `NoOverwriteHumanPush` | 37,057 | 7,906 |
+| `refresh-cas` | Refresh expected head on dispatch | `NoOverwriteHumanPush` | 37,095 | 7,922 |
+| `drain-obsolete` | Reserve successor before old scopes drain | `StopBeforeReplace` | 160 | 99 |
+| `drop-adopted-permit` | Drop live/adopted permits on restart | `ResourceSafety` | 14 | 14 |
+| `drop-unconfirmed-permit` | Release permit before confirmed reap | `ResourceSafety` | 6 | 6 |
+| `occupancy-known` | Reserve with incomplete occupancy discovery | `RestartSafety` | 520 | 262 |
+| `replacement-known` | Admit replacement before occupancy discovery | `RestartSafety` | 141 | 89 |
+| `report-fence` | Accept a report without fence authority | `RestartSafety` | 21 | 21 |
+| `revoke-fence` | Retain fence authority on restart | `RestartSafety` | 14 | 14 |
+
+Discovery and accounting are independent: removing the discovery guard does
+not change the permit ledger, and dropping a permit does not grant fence
+authority or bypass discovery. In the isolation checks, TLC omits only the
+expected invariant and exhausts the mutated state space. All four checks
+passed, so the expected failure does not depend on TLC's invariant order.
+
+| Isolation check | Generated | Distinct |
+|---|---:|---:|
+| `drop-adopted-permit` | 872,573 | 113,475 |
+| `drop-unconfirmed-permit` | 577,276 | 76,794 |
+| `occupancy-known` | 681,165 | 92,630 |
+| `replacement-known` | 708,226 | 97,129 |
+
+The model bounds the number of epochs, scope identities, and ref moves. It
+abstracts evidence producer validation into trusted observations and immutable
+review bindings; it does not model artifact bytes, CI leaf validation, or
+multiple independent resource classes. A divergent remote outcome can remain
+unknown indefinitely. It does not prove eventual recovery or scheduler fairness.
 
 ## Known gaps
 
