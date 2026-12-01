@@ -269,6 +269,44 @@ fn obsolete_ci_attempt_cannot_restore_a_pass() {
 }
 
 #[test]
+fn missing_ci_ordering_proof_blocks_readiness_without_forgetting_watermark() {
+    let change = open();
+    let round = ReviewRound::first(&change, RiskPolicy::Standard).unwrap();
+    let older = ci_observation(&change);
+    let mut pass = older.clone();
+    pass.run_attempt = NonZeroU64::new(2);
+    let mut lane = ci_lane(pass.clone());
+    let review = review(&change, ReviewVerdict::Pass);
+    let permits = ResourcePermitTable::new(1, 1);
+    assert_eq!(
+        compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+        JoinVerdict::Ready
+    );
+    for missing_run in [true, false] {
+        let mut unordered = pass.clone();
+        if missing_run {
+            unordered.run_number = None;
+        } else {
+            unordered.run_attempt = None;
+        }
+        lane.observe(&unordered);
+        for late in [&older, &pass] {
+            lane.observe(late);
+            assert_eq!(
+                compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+                JoinVerdict::CiBlocked(DraftCiVerdict::Unknown)
+            );
+        }
+        pass.run_attempt = NonZeroU64::new(pass.run_attempt.unwrap().get() + 1);
+        lane.observe(&pass);
+        assert_eq!(
+            compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+            JoinVerdict::Ready
+        );
+    }
+}
+
+#[test]
 fn independent_review_checks_registered_seat_workspace_and_generation() {
     let change = open();
     let (builder, reviewer, mut fences) = assignments(&change);
@@ -560,6 +598,59 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
         ),
         Ok((next.clone(), replaced.clone()))
     );
+    let base_aba = poll_first
+        .apply(&ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: oid(42),
+        })
+        .unwrap()
+        .apply(&ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: candidate().target_base_oid,
+        })
+        .unwrap();
+    assert_eq!(
+        admitted.replaced(
+            &base_aba,
+            &applied,
+            &replace_event(),
+            ScopeAssessment::WithinScope,
+            &permits
+        ),
+        Err(RoundRefusal::StaleCandidate)
+    );
+    let unknown = push.apply(&IntentEvent::TimedOut).unwrap();
+    assert_eq!(
+        admitted.apply(&RoundEvent::BaseMoved, &base_aba, &[unknown], &permits),
+        Err(RoundRefusal::UnresolvedIntent)
+    );
+    let parked = admitted
+        .apply(
+            &RoundEvent::BaseMoved,
+            &base_aba,
+            std::slice::from_ref(&applied),
+            &permits,
+        )
+        .unwrap();
+    assert_eq!(parked.binding(), admitted.binding());
+    assert_eq!(
+        parked.state(),
+        &ReviewRoundState::Parked(RoundParkReason::StaleAdmission)
+    );
+    assert_eq!(
+        charged
+            .apply(
+                AttemptEvent::ReviewRoundParked(RoundParkReason::StaleAdmission),
+                &AttemptView {
+                    review_round: Some(&parked),
+                    launches: &[],
+                    intents: std::slice::from_ref(&applied),
+                    change: &base_aba
+                }
+            )
+            .unwrap()
+            .attempt
+            .state(),
+        &AttemptState::Parked(ParkReason::ReviewRound(RoundParkReason::StaleAdmission))
+    );
     let human = change
         .apply(&ChangeEvent::ForgeObservedHeadMoved(oid(42)))
         .unwrap();
@@ -686,6 +777,30 @@ fn low_risk_round_and_budget_do_not_reset_on_resume() {
         intents: &intents,
         change: &change,
     };
+    let moved = change
+        .apply(&ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: oid(42),
+        })
+        .unwrap();
+    let returned = moved
+        .apply(&ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: candidate().target_base_oid,
+        })
+        .unwrap();
+    for current in [&moved, &returned] {
+        assert_eq!(
+            charged
+                .apply(
+                    AttemptEvent::ReviewRoundParked(reason),
+                    &AttemptView {
+                        change: current,
+                        ..view
+                    }
+                )
+                .unwrap_err(),
+            AttemptRefusal::ReviewRoundNotParked
+        );
+    }
     for invalid in [None, Some(&round)] {
         assert_eq!(
             charged

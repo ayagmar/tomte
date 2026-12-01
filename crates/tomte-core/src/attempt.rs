@@ -240,6 +240,19 @@ impl AttemptView<'_> {
                     candidate.repo == round.binding().repo
                         && candidate.pr_number == round.binding().pr_number
                         && candidate.pr_head_oid == round.binding().head_oid
+                        && match reason {
+                            RoundParkReason::StaleAdmission => {
+                                self.change.epoch() > round.binding().epoch
+                            }
+                            RoundParkReason::RoundBudgetExhausted
+                            | RoundParkReason::ScopeExpanded
+                            | RoundParkReason::VetoedPathTouched
+                            | RoundParkReason::ReplacementRejected
+                            | RoundParkReason::ReplacementOwnerResolved => {
+                                self.change.epoch() == round.binding().epoch
+                                    && candidate.target_base_oid == round.binding().base_oid
+                            }
+                        }
                 })
         })
     }

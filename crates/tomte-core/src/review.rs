@@ -340,7 +340,8 @@ impl ReviewRound {
                 let candidate = match change.state() {
                     ChangeState::OpenPrepared(candidate) => candidate,
                     ChangeState::StaleSuperseded { candidate, .. }
-                        if candidate.target_base_oid != a.binding.base_oid =>
+                        if candidate.target_base_oid != a.binding.base_oid
+                            || change.epoch().0.saturating_sub(a.binding.epoch.0) > 1 =>
                     {
                         candidate
                     }

@@ -311,6 +311,7 @@ pub struct CiLane {
     binding: EvidenceBinding,
     policy: DraftCiPolicy,
     current: Option<EvidenceRecord>,
+    last_ordered: Option<(NonZeroU64, NonZeroU64)>,
 }
 
 impl CiLane {
@@ -319,6 +320,7 @@ impl CiLane {
             binding,
             policy,
             current: None,
+            last_ordered: None,
         }
     }
     pub fn observe(&mut self, observation: &DraftCiObservation) {
@@ -335,26 +337,35 @@ impl CiLane {
             return;
         }
         let Some(key) = observation.run_number.zip(observation.run_attempt) else {
+            // Missing ordering proof invalidates readiness, but must not erase
+            // the high-water mark that protects against obsolete observations.
+            self.current = Some(observation.compile(policy));
             return;
         };
-        if let Some(current) = &self.current
-            && let EvidenceSource::DraftCi {
-                run_number,
-                run_attempt,
-                ..
-            } = current.source()
-            && let Some(old) = run_number.zip(*run_attempt)
+        if let Some(old) = self.last_ordered
             && (key < old
                 || (key == old
-                    && matches!(
-                        current.verdict(),
-                        EvidenceVerdict::DraftCi(
-                            DraftCiVerdict::LeafFailure | DraftCiVerdict::GateFailure
+                    && self.current.as_ref().is_some_and(|current| {
+                        matches!(
+                            current.source(),
+                            EvidenceSource::DraftCi {
+                                run_number: None,
+                                ..
+                            } | EvidenceSource::DraftCi {
+                                run_attempt: None,
+                                ..
+                            }
+                        ) || matches!(
+                            current.verdict(),
+                            EvidenceVerdict::DraftCi(
+                                DraftCiVerdict::LeafFailure | DraftCiVerdict::GateFailure
+                            )
                         )
-                    )))
+                    })))
         {
             return;
         }
+        self.last_ordered = Some(key);
         self.current = Some(observation.compile(policy));
     }
     pub fn current(&self) -> Option<&EvidenceRecord> {
