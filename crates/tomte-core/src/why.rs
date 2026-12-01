@@ -12,6 +12,7 @@ use core::time::Duration;
 
 use crate::attempt::{Attempt, AttemptState, AttemptView, DrainTarget, ParkReason};
 use crate::change::{Change, ChangeState};
+use crate::evidence::{DraftCiVerdict, JoinVerdict, ReviewVerdict};
 use crate::fence::FenceRefusal;
 use crate::ids::{AttemptId, Generation, LaunchId, Oid, OpId, PrNumber};
 use crate::intent::{
@@ -23,6 +24,8 @@ use crate::launch::{
     REAP_TERM_GRACE, REAUTHORIZATION_DEADLINE, REPORT_ACK_DEADLINE, SCOPE_PROBE_DEADLINE,
     SETUP_TIMEOUT, StopCause, UnreachableOrigin,
 };
+use crate::review::{ReviewRound, ReviewRoundState, RoundKind, RoundParkReason};
+use crate::schedule::{BudgetRefusal, PermitRefusal, ScopeId, WorkClass, WorkId};
 
 /// The entity a node explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +249,16 @@ pub enum Reason {
     AttemptSucceeded,
     /// Attempt exhausted.
     AttemptExhausted,
+    /// Compiled readiness or its blocker.
+    EvidenceJoin(JoinVerdict),
+    /// Current review round and its admission state.
+    ReviewRound(RoundKind, ReviewRoundState),
+    /// An acceptance would exceed the durable budget.
+    BudgetBlocked(BudgetRefusal),
+    /// A resource reservation or occupancy transition was refused.
+    PermitBlocked(PermitRefusal),
+    /// Eligible work, ordered by Finish-First.
+    FinishFirst(WorkClass),
 }
 
 /// One node of the explanation tree.
@@ -638,6 +651,117 @@ fn leaf(
 }
 
 impl Why {
+    /// Explain the compiled join without reinterpreting its evidence.
+    pub fn evidence_join(pr: PrNumber, verdict: JoinVerdict) -> Self {
+        let (state, consumer, wake) = match verdict {
+            JoinVerdict::Ready => (
+                "EvidenceReady",
+                Consumer::ForgeObserver,
+                vec![Wake::ForgePoll],
+            ),
+            JoinVerdict::UnknownOutcomeExclusion | JoinVerdict::ReplacementPending => (
+                "EvidenceBlocked",
+                Consumer::AuthoritativeReconciler,
+                vec![Wake::IntentsSettled],
+            ),
+            JoinVerdict::OccupancyUnknown => (
+                "EvidenceBlocked",
+                Consumer::StartupReconciler,
+                vec![Wake::ScopeProbe],
+            ),
+            JoinVerdict::RoundParked => (
+                "EvidenceBlocked",
+                Consumer::Owner,
+                vec![Wake::Owner(OwnerAction::InvestigateIncident)],
+            ),
+            JoinVerdict::StaleEvidenceExclusion
+            | JoinVerdict::MissingEvidence
+            | JoinVerdict::CiBlocked(_)
+            | JoinVerdict::ReviewBlocked(_) => (
+                "EvidenceBlocked",
+                Consumer::OwningAttempt,
+                vec![Wake::ForgePoll, Wake::ReportIngested],
+            ),
+        };
+        leaf(
+            Entity::Change(Some(pr)),
+            state,
+            Reason::EvidenceJoin(verdict),
+            consumer,
+            wake,
+        )
+    }
+
+    pub fn review_round(round: &ReviewRound) -> Self {
+        let (state, consumer, wake) = match round.state() {
+            ReviewRoundState::Open => (
+                "Open",
+                Consumer::OwningAttempt,
+                vec![Wake::ForgePoll, Wake::ReportIngested],
+            ),
+            ReviewRoundState::Passed => ("Passed", Consumer::ForgeObserver, vec![Wake::ForgePoll]),
+            ReviewRoundState::ReplacementAdmitted(_) => (
+                "ReplacementAdmitted",
+                Consumer::Scheduler,
+                vec![Wake::ScopeReaped, Wake::IntentsSettled],
+            ),
+            ReviewRoundState::Parked(reason) => (
+                "Parked",
+                Consumer::Owner,
+                vec![Wake::Owner(OwnerAction::ResumeAttempt(
+                    ParkReason::ReviewRound(*reason),
+                ))],
+            ),
+        };
+        leaf(
+            Entity::Change(Some(round.binding().pr_number)),
+            state,
+            Reason::ReviewRound(round.kind(), round.state().clone()),
+            consumer,
+            wake,
+        )
+    }
+
+    pub fn budget_blocked(attempt: &Attempt, reason: BudgetRefusal) -> Self {
+        leaf(
+            Entity::Attempt(attempt.id().clone()),
+            "BudgetBlocked",
+            Reason::BudgetBlocked(reason),
+            Consumer::OwningAttempt,
+            vec![Wake::Budget],
+        )
+    }
+
+    pub fn permit_blocked(scope: &ScopeId, reason: PermitRefusal) -> Self {
+        let (consumer, wake) = match reason {
+            PermitRefusal::OccupancyUnknown => (Consumer::StartupReconciler, Wake::ScopeProbe),
+            PermitRefusal::Capacity => (Consumer::StopSupervisor, Wake::ScopeReaped),
+            PermitRefusal::AlreadyReserved
+            | PermitRefusal::NoReservation
+            | PermitRefusal::NotSpawnable => (
+                Consumer::Owner,
+                Wake::Owner(OwnerAction::InvestigateIncident),
+            ),
+        };
+        leaf(
+            Entity::Launch(scope.launch.clone()),
+            "PermitBlocked",
+            Reason::PermitBlocked(reason),
+            consumer,
+            vec![wake],
+        )
+    }
+
+    pub fn finish_first(work: &WorkId) -> Self {
+        leaf(
+            Entity::Attempt(work.attempt.clone()),
+            "Eligible",
+            Reason::FinishFirst(work.class),
+            Consumer::Scheduler,
+            vec![Wake::DispatchGate],
+        )
+    }
+
     /// Renders the tree as indented plain text, two spaces per level.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -788,6 +912,7 @@ impl fmt::Display for ParkReason {
             Self::PrClosedUnmerged => "the PR was closed without merge",
             Self::HeadMovedExternally => "the PR head moved away from the evaluated candidate",
             Self::OwnerRequestedRework => "the owner requested rework",
+            Self::ReviewRound(reason) => round_park_reason(*reason),
             Self::CandidateUnbound => {
                 "push, PR and change do not name one candidate; nothing is credited"
             }
@@ -971,6 +1096,64 @@ impl fmt::Display for Reason {
             Self::AttemptParked(reason) => write!(f, "parked: {reason}"),
             Self::AttemptSucceeded => f.write_str("the evaluated candidate landed"),
             Self::AttemptExhausted => f.write_str("budget exhausted"),
+            Self::EvidenceJoin(verdict) => f.write_str(match verdict {
+                JoinVerdict::Ready => "independent review and trusted draft CI agree on the current candidate",
+                JoinVerdict::UnknownOutcomeExclusion => "a mutation outcome is unknown; reconcile before readiness",
+                JoinVerdict::ReplacementPending => "replacement or another mutation is pending",
+                JoinVerdict::OccupancyUnknown => "scope occupancy is unknown after restart",
+                JoinVerdict::RoundParked => "review round parked for the owner",
+                JoinVerdict::StaleEvidenceExclusion => "evidence does not bind the current head, base and epoch",
+                JoinVerdict::MissingEvidence => "waiting for both evidence lanes",
+                JoinVerdict::CiBlocked(DraftCiVerdict::Unknown) => "draft CI binding or required leaves are unverified",
+                JoinVerdict::CiBlocked(DraftCiVerdict::LeafFailure) => "required CI leaf failed",
+                JoinVerdict::CiBlocked(DraftCiVerdict::GateFailure) => "CI gate failed",
+                JoinVerdict::CiBlocked(DraftCiVerdict::Pass | DraftCiVerdict::DraftPolicyRefused) => "CI leaves passed; the join is not ready",
+                JoinVerdict::ReviewBlocked(ReviewVerdict::Unknown) => "independent review binding is unverified",
+                JoinVerdict::ReviewBlocked(ReviewVerdict::Findings) => "independent review has findings",
+                JoinVerdict::ReviewBlocked(ReviewVerdict::BuilderClaim) => "builder claims cannot satisfy independent review",
+                JoinVerdict::ReviewBlocked(ReviewVerdict::Pass) => "review passed; the join is not ready",
+            }),
+            Self::ReviewRound(kind, state) => {
+                f.write_str(match kind { RoundKind::First => "first review: ", RoundKind::ScopedRecheck => "scoped recheck: " })?;
+                f.write_str(match state {
+                    ReviewRoundState::Open => "waiting for current evidence",
+                    ReviewRoundState::Passed => "both lanes passed",
+                    ReviewRoundState::ReplacementAdmitted(_) => "replacement admitted; drain obsolete scopes and settle push",
+                    ReviewRoundState::Parked(reason) => round_park_reason(*reason),
+                })
+            }
+            Self::BudgetBlocked(reason) => f.write_str(match reason {
+                BudgetRefusal::LaunchBudgetExhausted => "durable launch budget exhausted",
+                BudgetRefusal::ReworkBudgetExhausted => "durable rework budget exhausted",
+                BudgetRefusal::ReworkAlreadyAdmitted => "rework already admitted for epoch or operation",
+            }),
+            Self::PermitBlocked(reason) => f.write_str(match reason {
+                PermitRefusal::OccupancyUnknown => "restart occupancy must be reconciled before admission",
+                PermitRefusal::Capacity => "resource permit capacity exhausted",
+                PermitRefusal::AlreadyReserved => "scope reservation differs from existing reservation",
+                PermitRefusal::NoReservation => "scope has no durable reservation",
+                PermitRefusal::NotSpawnable => "scope is not eligible to spawn",
+            }),
+            Self::FinishFirst(class) => f.write_str(match class {
+                WorkClass::Reconcile => "reconciliation due before new work",
+                WorkClass::Rework => "older eligible rework before first review",
+                WorkClass::ScopedRecheck => "older eligible scoped recheck before first review",
+                WorkClass::RoundOneReview => "first review before fresh tasks",
+                WorkClass::Ready => "fresh ready task after eligible open changes",
+            }),
+        }
+    }
+}
+
+fn round_park_reason(reason: RoundParkReason) -> &'static str {
+    match reason {
+        RoundParkReason::RoundBudgetExhausted => "review round limit reached",
+        RoundParkReason::ScopeExpanded => "rework expanded beyond the recheck scope",
+        RoundParkReason::VetoedPathTouched => "rework touched a vetoed path",
+        RoundParkReason::ReplacementRejected => "replacement push rejected",
+        RoundParkReason::StaleAdmission => "replacement admission binding is stale",
+        RoundParkReason::ReplacementOwnerResolved => {
+            "owner resolved replacement; no authoritative replacement proof"
         }
     }
 }

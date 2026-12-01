@@ -1,4 +1,4 @@
-//! `Attempt`: bounded effort on one task, S1 subset
+//! `Attempt`: bounded effort on one task
 //! (`docs/spec/state-machines.md` §3).
 //!
 //! Guards read the owned Launches, Intents and Change through
@@ -7,17 +7,19 @@
 //! Launch is non-terminal, and never enters `Exhausted` with an unresolved
 //! intent.
 //!
-//! An Attempt prepares exactly one candidate. [`AttemptView::prepared_candidate`]
+//! An Attempt first prepares one candidate. [`AttemptView::prepared_candidate`]
 //! binds it across the current push intent, the current PR intent and the
 //! Change: one candidate OID, one branch, one repository and one PR. The bound
 //! candidate is stored in `PreparedForHuman`, and the landing is judged
-//! against it, never against a fresh binding of a later view. Anything else is
-//! refused or parks the Attempt.
+//! against it, never against an arbitrary later view. An S2 replacement
+//! rebinds the candidate only on an authoritatively applied, budgeted CAS.
 
 use crate::change::{CandidateEvaluated, Change, ChangeState};
-use crate::ids::{AttemptId, BranchName, LaunchId, Oid, PrNumber, Repo};
-use crate::intent::{Intent, IntentState, IntentTarget, OwnerDecision};
+use crate::ids::{AttemptId, BranchName, LaunchId, Oid, PrNumber, RefValue, Repo};
+use crate::intent::{AppliedBasis, Intent, IntentState, IntentTarget, OwnerDecision};
 use crate::launch::Launch;
+use crate::review::{ReviewRound, ReviewRoundState, RoundParkReason};
+use crate::schedule::{AttemptBudget, BudgetEvent, BudgetRefusal};
 
 /// Why an Attempt is parked. Resuming requires acknowledging the reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub enum ParkReason {
     OwnerRequestedRework,
     /// Push, PR and Change do not name one candidate.
     CandidateUnbound,
+    /// Review cannot safely continue within the remaining rounds.
+    ReviewRound(RoundParkReason),
 }
 
 /// Where a draining Attempt goes once its Launches are terminal.
@@ -88,12 +92,16 @@ impl AttemptState {
 pub enum AttemptEvent {
     /// The builder submitted a candidate and the broker settled push and PR.
     CandidateSubmitted,
+    /// A confirmed S2 replacement changed the prepared candidate.
+    CandidateReplaced,
     /// An owned intent became `OutcomeUnknown`.
     IntentAmbiguous,
     /// The budget ran out.
     BudgetExhausted,
     /// The owner parked the Attempt.
     OwnerParked,
+    /// The authoritative review round parked for the owner.
+    ReviewRoundParked(RoundParkReason),
     /// An incident was raised.
     IncidentRaised,
     /// Every owned Launch reached a terminal state.
@@ -136,6 +144,9 @@ pub enum AttemptRefusal {
     ChangeNotDecided,
     /// The acknowledged reason is not the current park reason.
     ParkReasonNotAcknowledged,
+    /// No authoritative push binds the old prepared head to the new one.
+    ReplacementNotBound,
+    ReviewRoundNotParked,
 }
 
 /// The owned entities an Attempt's guards read.
@@ -147,6 +158,8 @@ pub struct AttemptView<'a> {
     pub intents: &'a [Intent],
     /// The Attempt's Change.
     pub change: &'a Change,
+    /// Authoritative owned review round, if one exists.
+    pub review_round: Option<&'a ReviewRound>,
 }
 
 /// Which kind of candidate intent.
@@ -220,6 +233,30 @@ impl BindingError {
 }
 
 impl AttemptView<'_> {
+    fn review_round_parked(&self, reason: RoundParkReason) -> bool {
+        self.review_round.is_some_and(|round| {
+            round.state() == &ReviewRoundState::Parked(reason)
+                && self.change.state().candidate().is_some_and(|candidate| {
+                    candidate.repo == round.binding().repo
+                        && candidate.pr_number == round.binding().pr_number
+                        && candidate.pr_head_oid == round.binding().head_oid
+                        && match reason {
+                            RoundParkReason::StaleAdmission => {
+                                self.change.epoch() > round.binding().epoch
+                            }
+                            RoundParkReason::RoundBudgetExhausted
+                            | RoundParkReason::ScopeExpanded
+                            | RoundParkReason::VetoedPathTouched
+                            | RoundParkReason::ReplacementRejected
+                            | RoundParkReason::ReplacementOwnerResolved => {
+                                self.change.epoch() == round.binding().epoch
+                                    && candidate.target_base_oid == round.binding().base_oid
+                            }
+                        }
+                })
+        })
+    }
+
     /// Owned Launches not yet terminal, in id order.
     pub fn live_launches(&self) -> Vec<&Launch> {
         let mut live: Vec<&Launch> = self
@@ -327,20 +364,58 @@ pub struct AttemptStep {
     pub effects: Vec<AttemptEffect>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetAcceptanceRefusal {
+    Inactive,
+    Budget(BudgetRefusal),
+}
+
 /// One Attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
     id: AttemptId,
     state: AttemptState,
+    budget: AttemptBudget,
 }
 
 impl Attempt {
     /// A new `Active` Attempt.
     pub fn new(id: AttemptId) -> Self {
+        Self::with_budget(id, AttemptBudget::new(usize::MAX, 0))
+    }
+
+    /// Start an S2 Attempt with explicit durable budget limits.
+    pub fn with_budget(id: AttemptId, budget: AttemptBudget) -> Self {
         Self {
             id,
             state: AttemptState::Active,
+            budget,
         }
+    }
+
+    pub fn budget(&self) -> &AttemptBudget {
+        &self.budget
+    }
+
+    /// Journal a budget acceptance before performing the corresponding work.
+    /// Replays are accepted even if the Attempt has since parked.
+    pub fn accept_budget(&self, event: &BudgetEvent) -> Result<Self, BudgetAcceptanceRefusal> {
+        if !self.budget.accepted(event)
+            && !matches!(
+                self.state,
+                AttemptState::Active | AttemptState::PreparedForHuman(_)
+            )
+        {
+            return Err(BudgetAcceptanceRefusal::Inactive);
+        }
+        let budget = self
+            .budget
+            .apply(event)
+            .map_err(BudgetAcceptanceRefusal::Budget)?;
+        Ok(Self {
+            budget,
+            ..self.clone()
+        })
     }
 
     /// The Attempt id.
@@ -391,10 +466,17 @@ impl Attempt {
                 AttemptEvent::OwnerParked => {
                     park_or_drain(view, ParkReason::OwnerParked, &mut effects)
                 }
+                AttemptEvent::ReviewRoundParked(reason) => {
+                    if !view.review_round_parked(reason) {
+                        return Err(AttemptRefusal::ReviewRoundNotParked);
+                    }
+                    park_or_drain(view, ParkReason::ReviewRound(reason), &mut effects)
+                }
                 AttemptEvent::IncidentRaised => {
                     park_or_drain(view, ParkReason::Incident, &mut effects)
                 }
-                AttemptEvent::AllLaunchesTerminal
+                AttemptEvent::CandidateReplaced
+                | AttemptEvent::AllLaunchesTerminal
                 | AttemptEvent::IntentsSettled
                 | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
@@ -421,8 +503,10 @@ impl Attempt {
                     AttemptState::DrainingLaunch(DrainTarget::Parked(ParkReason::Incident))
                 }
                 AttemptEvent::CandidateSubmitted
+                | AttemptEvent::CandidateReplaced
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
+                | AttemptEvent::ReviewRoundParked(_)
                 | AttemptEvent::OwnerParked
                 | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
@@ -455,14 +539,53 @@ impl Attempt {
                     }
                 }
                 AttemptEvent::CandidateSubmitted
+                | AttemptEvent::CandidateReplaced
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
+                | AttemptEvent::ReviewRoundParked(_)
                 | AttemptEvent::OwnerParked
                 | AttemptEvent::IncidentRaised
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::PreparedForHuman(bound) => match event {
+                AttemptEvent::CandidateReplaced => {
+                    if !launches_terminal {
+                        return Err(AttemptRefusal::LaunchesNotTerminal);
+                    }
+                    if !intents_settled {
+                        return Err(AttemptRefusal::IntentsUnresolved);
+                    }
+                    let ChangeState::OpenPrepared(candidate) = view.change.state() else {
+                        return Err(AttemptRefusal::ReplacementNotBound);
+                    };
+                    if bound.describes(candidate) {
+                        self.state.clone()
+                    } else {
+                        let push = view
+                            .current(CandidateIntent::Push)
+                            .map_err(AttemptRefusal::CandidateNotBound)?;
+                        if candidate.repo != bound.repo
+                            || candidate.pr_number != bound.pr
+                            || !self.budget.rework_accepted(push.op_id())
+                            || !matches!(
+                                push.state(),
+                                IntentState::ObservedApplied(
+                                    AppliedBasis::PushReportedOk
+                                        | AppliedBasis::RemoteObservedAtCandidate
+                                )
+                            )
+                            || !matches!(push.target(), IntentTarget::RemotePush { repo, branch, candidate: new, expected_remote_old: RefValue::At(old), .. } if repo == &bound.repo && branch == &bound.branch && new == &candidate.pr_head_oid && old == &bound.candidate)
+                        {
+                            return Err(AttemptRefusal::ReplacementNotBound);
+                        }
+                        AttemptState::PreparedForHuman(PreparedCandidate {
+                            candidate: candidate.pr_head_oid.clone(),
+                            ..bound.clone()
+                        })
+                    }
+                }
+
                 AttemptEvent::ChangeObserved => {
                     let change = view.change.state();
                     let next = match change {
@@ -493,6 +616,12 @@ impl Attempt {
                     }
                     next
                 }
+                AttemptEvent::ReviewRoundParked(reason) => {
+                    if !view.review_round_parked(reason) {
+                        return Err(AttemptRefusal::ReviewRoundNotParked);
+                    }
+                    park_or_drain(view, ParkReason::ReviewRound(reason), &mut effects)
+                }
                 AttemptEvent::OwnerRequestedRework => {
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
@@ -522,9 +651,11 @@ impl Attempt {
                     AttemptState::Active
                 }
                 AttemptEvent::CandidateSubmitted
+                | AttemptEvent::CandidateReplaced
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::OwnerParked
+                | AttemptEvent::ReviewRoundParked(_)
                 | AttemptEvent::IncidentRaised
                 | AttemptEvent::AllLaunchesTerminal
                 | AttemptEvent::IntentsSettled

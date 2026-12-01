@@ -53,6 +53,7 @@ impl AttemptReport {
     /// The view the Attempt machine judges.
     pub fn view(&self) -> AttemptView<'_> {
         AttemptView {
+            review_round: None,
             launches: &self.launches,
             intents: &self.intents,
             change: &self.change,

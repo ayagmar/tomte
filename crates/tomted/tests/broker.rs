@@ -308,6 +308,7 @@ fn scenario_9_human_merge_of_matching_and_modified_head() {
             .unwrap();
         let intents = [fx.log.get(&push), fx.log.get(&pr)];
         let view = |change| AttemptView {
+            review_round: None,
             launches: &[],
             intents: &intents,
             change,
