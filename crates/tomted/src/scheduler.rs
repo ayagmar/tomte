@@ -313,6 +313,7 @@ mod tests {
                 body: String::new(),
                 acceptance: vec![],
                 deps,
+                policy: Default::default(),
             })
             .unwrap()
             .task_id

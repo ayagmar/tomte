@@ -1086,6 +1086,12 @@ fn scenario_12b_backup_restores_into_an_empty_fixture() {
     let restored =
         tomted::store::Store::open_read_only(&g.home.join(tomted::engine::DB_FILE)).unwrap();
     assert_eq!(&restored.attempt_budget(&attempt).unwrap(), budget.budget());
+    let original_epoch: String = f
+        .db()
+        .query_row("SELECT epoch FROM sse_epoch", [], |r| r.get(0))
+        .unwrap();
+    let (_, restored_epoch, _) = restored.shift_snapshot(|_| Ok(())).unwrap();
+    assert_ne!(original_epoch, restored_epoch);
     let why = g.ok(&["why", "#2"]);
     assert!(why.contains("is ObservedApplied"), "{why}");
     let c = g.ok(&["task", "add", "--title", "C"]);

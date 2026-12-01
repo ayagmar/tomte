@@ -1,0 +1,235 @@
+use rusqlite::Connection;
+use tomte_core::{
+    attempt::AttemptState,
+    ids::{AttemptId, BootId, Rationale},
+    shift::{BootInstant, DecisionEvent},
+};
+use tomted::store::Store;
+
+const V11: &str = include_str!("fixtures/schema-v11.sql");
+const V6: &str = include_str!("fixtures/schema-v6.sql");
+
+#[test]
+fn incident_resolution_requires_gone_for_the_named_generation() {
+    use tomte_core::{
+        ids::{Generation, LaunchId},
+        launch::Launch,
+        schedule::ScopeId,
+        shift::{IncidentKind, Severity},
+    };
+    use tomted::{control::ShiftCommand, store::PermitOp};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    Connection::open(&path).unwrap().execute_batch(V11).unwrap();
+    let mut s = Store::open(&path).unwrap();
+    let launch = LaunchId::new("l-probe").unwrap();
+    let scope = ScopeId {
+        launch: launch.clone(),
+        generation: Generation(1),
+    };
+    let l = Launch::registered(
+        launch.clone(),
+        AttemptId::new("attempt-a").unwrap(),
+        Generation(1),
+    );
+    s.register_launch(&l, "unit", "[]", 1).unwrap();
+    s.apply_permit(
+        Default::default(),
+        &PermitOp::Reserve(scope.clone(), Default::default()),
+    )
+    .unwrap()
+    .unwrap();
+    let resolve = |id: &str| ShiftCommand::ResolveIncident {
+        incident: id.into(),
+        resolution: "probe confirmed absence".into(),
+    };
+    for (id, generation) in [("current", 1), ("other-generation", 2)] {
+        s.open_incident(
+            id,
+            Severity::Critical,
+            &IncidentKind::ReapUnconfirmed(ScopeId {
+                launch: launch.clone(),
+                generation: Generation(generation),
+            }),
+        )
+        .unwrap();
+        s.shift_command(ShiftCommand::Acknowledge {
+            incident: id.into(),
+            note: "seen".into(),
+        })
+        .unwrap();
+        assert!(s.shift_command(resolve(id)).is_err());
+    }
+    s.apply_permit(Default::default(), &PermitOp::ConfirmGone(scope))
+        .unwrap()
+        .unwrap();
+    assert!(s.shift_command(resolve("other-generation")).is_err());
+    assert_eq!(
+        s.shift_command(resolve("current")).unwrap()["status"],
+        "resolved"
+    );
+}
+
+fn fixture_rows(
+    conn: &Connection,
+    sql: &str,
+) -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut stmt = conn.prepare(sql)?;
+    let count = stmt.column_count();
+    stmt.query_map([], |r| (0..count).map(|i| r.get(i)).collect())?
+        .collect()
+}
+
+#[test]
+fn legacy_task_alias_attempt_and_scheduler_admission_survive_the_upgrade() {
+    for (schema, admission) in [(V6, "owner"), (V11, "scheduler")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(schema).unwrap();
+        // Compare every legacy column, including history and live reservations.
+        let mut tables = conn
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap();
+        let mut legacy_rows = Vec::new();
+        for table in tables.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let table = table.unwrap();
+            let columns: String = conn
+                .query_row(
+                    "SELECT group_concat(name,',') FROM pragma_table_info(?1)",
+                    [&table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let sql = format!("SELECT {columns} FROM {table} ORDER BY rowid");
+            let before = fixture_rows(&conn, &sql).unwrap();
+            legacy_rows.push((sql, before));
+        }
+        drop(tables);
+        let store = Store::open(&path).unwrap();
+        for (sql, before) in legacy_rows {
+            assert_eq!(fixture_rows(&conn, &sql).unwrap(), before, "{sql}");
+        }
+        let (spec, alias) = store.task("task-a").unwrap().unwrap();
+        assert_eq!(
+            (
+                spec.title.as_str(),
+                spec.body.as_str(),
+                spec.acceptance,
+                alias
+            ),
+            ("Fixture", "body", vec!["test".to_string()], Some(4))
+        );
+        let legacy: (String, i64, String) = conn
+            .query_row(
+                "SELECT task_id,created_at,admission FROM attempts WHERE attempt_id='attempt-a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, ("task-a".into(), 123, admission.into()));
+        let projection:(String,String,String,i64)=conn.query_row("SELECT spec_oid,lane,write_paths,dual_review FROM task_deps WHERE task_id='task-a'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(
+            projection,
+            ("a".repeat(40), "product".into(), "[]".into(), 0)
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            12
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn wal_snapshot_and_cursor_agree_even_if_another_writer_commits_during_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch(V11).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let attempt = AttemptId::new("attempt-a").unwrap();
+    let first = store.allocate_worker(&attempt).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.allocate_worker(&attempt).unwrap() > first);
+    let (title, epoch, cursor) = store
+        .shift_snapshot(|s| {
+            writer.execute("UPDATE task_specs SET title='Updated'", [])?;
+            Ok(s.task_view("#4")?.spec.title)
+        })
+        .unwrap();
+    assert_eq!(title, "Fixture");
+    let (title, again, next) = store
+        .shift_snapshot(|s| Ok(s.task_view("#4")?.spec.title))
+        .unwrap();
+    assert_eq!((title, again, next), ("Updated".into(), epoch, cursor + 1));
+}
+
+#[test]
+fn answering_at_deadline_or_on_another_boot_commits_the_park_and_answer_together() {
+    for (boot, elapsed, expires) in [("b", 9, false), ("b", 10, true), ("new", 1, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(V11).unwrap();
+        let mut s = Store::open(&path).unwrap();
+        let a = AttemptId::new("attempt-a").unwrap();
+        s.set_attempt_budget(&a, 3, 1, 1).unwrap();
+        let time = |boot: &str, elapsed_ms| BootInstant {
+            boot_id: BootId::new(boot).unwrap(),
+            elapsed_ms,
+        };
+        s.open_decision("question", &a, &time("b", 10)).unwrap();
+        let answer = || DecisionEvent::Answer {
+            choice: Rationale::new("continue").unwrap(),
+            rationale: Rationale::new("reviewed").unwrap(),
+        };
+        if expires {
+            db.execute_batch("CREATE TRIGGER fail_answer BEFORE UPDATE ON decisions BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+            let watermark = s.shift_snapshot(|_| Ok(())).unwrap();
+            assert!(
+                s.apply_decision("question", answer(), || Some(time(boot, elapsed)))
+                    .is_err()
+            );
+            assert_eq!(s.shift_snapshot(|_| Ok(())).unwrap(), watermark);
+            assert_eq!(
+                s.journaled_attempt(&a).unwrap().unwrap().state(),
+                &AttemptState::Active
+            );
+            db.execute_batch("DROP TRIGGER fail_answer").unwrap();
+        }
+        let reply = s
+            .apply_decision("question", answer(), || Some(time(boot, elapsed)))
+            .unwrap();
+        assert_eq!(
+            reply["status"],
+            if expires {
+                "expired_defaulted"
+            } else {
+                "answered"
+            }
+        );
+        assert_eq!(
+            matches!(
+                s.journaled_attempt(&a).unwrap().unwrap().state(),
+                AttemptState::Parked(_)
+            ),
+            expires
+        );
+        assert!(
+            s.apply_decision("question", answer(), || Some(time("b", 1)))
+                .is_err()
+        );
+    }
+}

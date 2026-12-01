@@ -117,6 +117,9 @@ pub fn resolution_reply(intent: &tomte_core::intent::Intent) -> Value {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryRequest {
+    Shift {
+        command: ShiftCommand,
+    },
     Resolve {
         op: String,
         resolution: Resolution,
@@ -127,6 +130,40 @@ pub enum RecoveryRequest {
     Attempt {
         attempt: String,
         command: AttemptCommand,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShiftCommand {
+    Answer {
+        decision: String,
+        choice: String,
+        rationale: Option<String>,
+    },
+    Acknowledge {
+        incident: String,
+        note: String,
+    },
+    ResolveIncident {
+        incident: String,
+        resolution: String,
+    },
+    SetCordon {
+        host: String,
+        capability: String,
+        cause: String,
+    },
+    ClearCordon {
+        host: String,
+        capability: String,
+        cause: String,
+    },
+    ListReceipts {
+        task: Option<String>,
+    },
+    ShowReceipt {
+        receipt: String,
     },
 }
 

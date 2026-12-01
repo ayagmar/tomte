@@ -64,6 +64,7 @@ fn task(title: &str) -> NewTask {
         body: String::new(),
         acceptance: vec![],
         deps: vec![],
+        policy: Default::default(),
     }
 }
 

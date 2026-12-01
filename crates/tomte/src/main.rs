@@ -18,6 +18,7 @@
 mod attach;
 mod init;
 mod run;
+mod shift;
 mod stop;
 
 use std::env;
@@ -54,6 +55,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Shift(shift::Commands),
     /// Probe the host, accept the Confidentiality Disclosure and write tomte.toml.
     Init(init::InitArgs),
     /// Run the daemon in the foreground with the settings in tomte.toml.
@@ -216,8 +219,14 @@ struct AddArgs {
     #[arg(long = "accept")]
     acceptance: Vec<String>,
     /// A task id or #alias this task depends on; repeatable.
-    #[arg(long = "dep")]
+    #[arg(long = "depends-on", visible_alias = "dep")]
     deps: Vec<String>,
+    #[arg(long, value_parser=["product","maintenance"],default_value="product")]
+    lane: String,
+    #[arg(long = "write-path")]
+    write_paths: Vec<String>,
+    #[arg(long)]
+    dual_review: bool,
 }
 
 #[derive(Subcommand)]
@@ -279,6 +288,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     let mut config = Config::new(home, repo);
     config.quiescence_wait = Duration::from_millis(cli.quiescence_wait_ms);
     match cli.command {
+        Command::Shift(cmd) => return cmd.run(config),
         Command::Attempt(cmd) => {
             use tomted::control::{AttemptCommand as Wire, RecoveryRequest};
             let (attempt, command) = match cmd {
@@ -354,6 +364,25 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
                 body: args.body,
                 acceptance: args.acceptance,
                 deps: args.deps,
+                policy: tomted::task::TaskPolicy {
+                    lane: if args.lane == "product" {
+                        tomte_core::schedule::LaneKind::Product
+                    } else {
+                        tomte_core::schedule::LaneKind::Maintenance
+                    },
+                    write_paths: tomte_core::write_paths::WritePathSet::new(
+                        args.write_paths
+                            .into_iter()
+                            .map(tomte_core::write_paths::RepoPath::try_from)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| tomted::Error::Invalid(e.into()))?,
+                    ),
+                    review_seats: if args.dual_review {
+                        tomte_core::seat_review::ReviewSeatPolicy::Dual
+                    } else {
+                        tomte_core::seat_review::ReviewSeatPolicy::Single
+                    },
+                },
             })?;
             Ok(report_mutation(&engine, &mutation))
         }
@@ -386,6 +415,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         }
         // Handled above, without this engine.
         Command::Restore { .. }
+        | Command::Shift(_)
         | Command::Attach { .. }
         | Command::Stop { .. }
         | Command::Init(_)
@@ -510,6 +540,7 @@ fn task_json(view: &TaskView) -> String {
         "body": spec.body,
         "acceptance": spec.acceptance,
         "deps": spec.deps,
+        "lane":spec.policy.lane,"write_paths":spec.policy.write_paths,"review_seats":spec.policy.review_seats,
         "tombstone": spec.tombstone,
         "head_oid": spec.head_oid,
         "op_count": spec.op_count,

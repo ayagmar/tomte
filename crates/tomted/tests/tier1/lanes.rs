@@ -101,6 +101,7 @@ impl Run {
             .ask(|e| {
                 e.add_task(NewTask {
                     title: "test lanes".into(),
+                    policy: Default::default(),
                     body: "change feature".into(),
                     acceptance: vec![],
                     deps: vec![],
@@ -464,6 +465,7 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
             r.d.ask(move |e| {
                 e.add_task(NewTask {
                     title: title.into(),
+                    policy: Default::default(),
                     body: String::new(),
                     acceptance: vec![],
                     deps: vec![],
@@ -694,6 +696,7 @@ fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
         r.d.ask(|e| {
             e.add_task(NewTask {
                 title: "unrelated".into(),
+                policy: Default::default(),
                 body: String::new(),
                 acceptance: vec![],
                 deps: vec![],

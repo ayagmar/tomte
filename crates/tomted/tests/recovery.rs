@@ -14,6 +14,183 @@ use tomted::config::{DisclosureAck, ForgeFile, RuntimeSettings, Settings};
 use tomted::engine::DB_FILE;
 use tomted::{codec, store};
 
+#[test]
+fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
+    use tomte_core::{
+        ids::{AttemptId, BootId, Generation, LaunchId, TaskId},
+        schedule::ScopeId,
+        shift::{BootInstant, IncidentKind, OutcomeReceipt, ReceiptState, Severity},
+    };
+    let f = Fixture::new();
+    let ok = |args: &[&str]| {
+        let o = f.run(args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let json = |args: &[&str]| {
+        let mut args = args.to_vec();
+        if !args.contains(&"--json") {
+            args.push("--json");
+        }
+        serde_json::from_str::<serde_json::Value>(&ok(&args)).unwrap()
+    };
+    ok(&["task", "add", "--title", "First"]);
+    assert!(
+        !f.run(&[
+            "task",
+            "add",
+            "--title",
+            "bad",
+            "--write-path",
+            "src/../secret"
+        ])
+        .status
+        .success()
+    );
+    ok(&[
+        "task",
+        "add",
+        "--title",
+        "Second",
+        "--depends-on",
+        "#1",
+        "--write-path",
+        "src",
+        "--write-path",
+        "docs",
+        "--lane",
+        "maintenance",
+        "--dual-review",
+    ]);
+    let path = f.home.join(DB_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM task_deps", []).unwrap();
+    ok(&["tasks", "reindex"]);
+    let task = json(&["task", "show", "#2", "--json"]);
+    assert_eq!(task["review_seats"], "dual");
+    assert_eq!(task["write_paths"], serde_json::json!(["docs", "src"]));
+    assert_eq!(task["lane"], "maintenance");
+    assert_eq!(
+        task["deps"][0],
+        json(&["task", "show", "#1", "--json"])["task_id"]
+    );
+    let t = task["task_id"].as_str().unwrap();
+    let oid = task["head_oid"].as_str().unwrap();
+    let tip = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["rev-parse", &format!("refs/tomte/tasks/{t}")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(tip.stdout).unwrap().trim(), oid);
+    assert_eq!(
+        db.query_row(
+            "SELECT spec_oid FROM task_deps WHERE task_id=?1",
+            [t],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        oid
+    );
+    let a = AttemptId::new("a-shift").unwrap();
+    let mut store = store::Store::open(&path).unwrap();
+    store.insert_attempt(&a, t, 0).unwrap();
+    store.set_attempt_budget(&a, 2, 0, 1).unwrap();
+    store
+        .open_decision(
+            "q",
+            &a,
+            &BootInstant {
+                boot_id: BootId::new("previous-boot").unwrap(),
+                elapsed_ms: 1,
+            },
+        )
+        .unwrap();
+    let scope = ScopeId {
+        launch: LaunchId::new("unreaped").unwrap(),
+        generation: Generation(3),
+    };
+    store
+        .open_incident(
+            "hazard",
+            Severity::Critical,
+            &IncidentKind::ReapUnconfirmed(scope),
+        )
+        .unwrap();
+    store
+        .open_incident(
+            "other",
+            Severity::Warning,
+            &IncidentKind::Other(TaskId::new(t).unwrap()),
+        )
+        .unwrap();
+    let receipt = OutcomeReceipt {
+        task_id: TaskId::new(t).unwrap(),
+        spec_oid: Oid::parse(oid).unwrap(),
+        final_state: ReceiptState::Parked,
+        pr_number: None,
+        head_oid: None,
+        landed_oid: None,
+        evidence: vec![],
+        launches_spent: 1,
+        reworks_spent: 0,
+        open_decisions: vec!["q".into()],
+        open_incidents: vec!["hazard".into()],
+        why_summary: "Waiting for confirmation".into(),
+    };
+    store.record_receipt("morning", &receipt).unwrap();
+    assert!(store.record_receipt("morning", &receipt).is_err());
+    drop(store);
+    assert_eq!(
+        json(&["decision", "answer", "q", "--choice", "go", "--json"])["status"],
+        "expired_defaulted"
+    );
+    let _daemon = f.serve();
+    for id in ["hazard", "other"] {
+        assert_eq!(
+            json(&["incident", "ack", id, "--note", "seen"])["status"],
+            "acknowledged"
+        );
+    }
+    let refusal = f.run(&["incident", "resolve", "hazard", "--resolution", "seen"]);
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("MissingProof"));
+    assert_eq!(
+        json(&["incident", "resolve", "other", "--resolution", "reviewed"])["status"],
+        "resolved"
+    );
+    for cause in ["thermal", "disk"] {
+        ok(&["cordon", "set", "heavy", "--host", "test", "--cause", cause]);
+    }
+    ok(&[
+        "cordon", "clear", "heavy", "--host", "test", "--cause", "thermal",
+    ]);
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(cause_key) FROM host_cordons",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "disk"
+    );
+    assert_eq!(
+        json(&["receipt", "list", "--task", t, "--json"])[0],
+        json(&["receipt", "show", "morning"])
+    );
+    assert_eq!(
+        json(&["receipt", "show", "morning"])["receipt"],
+        serde_json::to_value(receipt).unwrap()
+    );
+    assert_eq!(
+        json(&["receipt", "list", "--task", "absent"]),
+        serde_json::json!([])
+    );
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     home: PathBuf,

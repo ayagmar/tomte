@@ -62,6 +62,11 @@ pub fn serve(home: &Path, dashboard: Option<u16>) -> Result<ExitCode, Error> {
 /// Fall back to a single writer only if no connection was established.
 /// A lost reply after sending a mutation must never cause a second dispatch.
 pub fn recover(config: Config, request: control::RecoveryRequest) -> Result<ExitCode, Error> {
+    println!("{}", recovery_reply(config, request)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn recovery_reply(config: Config, request: control::RecoveryRequest) -> Result<Value, Error> {
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
     let socket = control::owner_socket(&config.home);
@@ -81,6 +86,9 @@ pub fn recover(config: Config, request: control::RecoveryRequest) -> Result<Exit
             ) =>
         {
             match request {
+                control::RecoveryRequest::Shift { command } => {
+                    Engine::open(config)?.shift_command(command)?
+                }
                 control::RecoveryRequest::Resolve { op, resolution } => {
                     let intent = Engine::open(config)?
                         .owner_resolve(&tomte_core::ids::OpId::new(op)?, &resolution)?;
@@ -109,8 +117,7 @@ pub fn recover(config: Config, request: control::RecoveryRequest) -> Result<Exit
     if let Some(error) = answer.get("error").and_then(Value::as_str) {
         return Err(Error::Invalid(error.to_owned()));
     }
-    println!("{answer}");
-    Ok(ExitCode::SUCCESS)
+    Ok(answer)
 }
 
 /// Read access: the engine (recovery first), or the database read-only

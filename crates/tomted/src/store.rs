@@ -28,6 +28,7 @@ mod permits;
 mod push_children;
 mod recording;
 mod review_rounds;
+pub mod shift;
 pub(crate) mod submissions;
 mod waits;
 
@@ -437,6 +438,7 @@ CREATE VIEW confirmed_launch_absence AS
 ",
     "ALTER TABLE review_rounds ADD COLUMN rework_cause TEXT CHECK(rework_cause IN ('required_leaf','workflow_gate','review_findings'));",
     "ALTER TABLE attempts ADD COLUMN admission TEXT NOT NULL DEFAULT 'owner' CHECK(admission IN ('owner','scheduler'));",
+    include_str!("store/schema-v12.sql"),
 ];
 
 /// The newest schema version this build knows.
@@ -837,9 +839,9 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT s.task_id, s.title, s.body, s.acceptance, s.deps, s.tombstone,
-                        s.head_oid, s.op_count, a.alias
-                 FROM task_specs s LEFT JOIN task_aliases a USING (task_id)
+                "SELECT s.task_id, s.title, s.body, s.acceptance, d.depends_on, s.tombstone,
+                        s.head_oid, s.op_count, a.alias, json_object('lane',d.lane,'write_paths',json(d.write_paths),'review_seats',CASE d.dual_review WHEN 1 THEN 'dual' ELSE 'single' END)
+                 FROM task_specs s JOIN task_deps d ON d.task_id=s.task_id AND d.spec_oid=s.head_oid LEFT JOIN task_aliases a USING (task_id)
                  WHERE s.task_id = ?1",
                 [task_id],
                 |r| {
@@ -853,12 +855,23 @@ impl Store {
                         r.get::<_, String>(6)?,
                         r.get::<_, u32>(7)?,
                         r.get::<_, Option<i64>>(8)?.map(uint),
+                        r.get::<_, String>(9)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((task_id, title, body, acceptance, deps, tombstone, head_oid, op_count, alias)) =
-            row
+        let Some((
+            task_id,
+            title,
+            body,
+            acceptance,
+            deps,
+            tombstone,
+            head_oid,
+            op_count,
+            alias,
+            policy,
+        )) = row
         else {
             return Ok(None);
         };
@@ -871,6 +884,7 @@ impl Store {
         let spec = TaskSpec {
             acceptance: list(&acceptance)?,
             deps: list(&deps)?,
+            policy: serde_json::from_str(&policy).map_err(|e| Error::Invalid(e.to_string()))?,
             task_id: task_id.clone(),
             title,
             body,
@@ -918,7 +932,7 @@ impl Store {
     pub fn task_heads(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT task_id, head_oid FROM task_specs ORDER BY task_id")?;
+            .prepare("SELECT t.task_id,t.head_oid FROM task_specs t JOIN task_deps d ON d.task_id=t.task_id AND d.spec_oid=t.head_oid ORDER BY t.task_id")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -983,6 +997,12 @@ pub fn upsert_task(conn: &Connection, spec: &TaskSpec) -> Result<()> {
             spec.op_count
         ],
     )?;
+    let policy = serde_json::to_string(&spec.policy).map_err(|e| Error::Invalid(e.to_string()))?;
+    conn.execute("INSERT INTO task_deps(task_id,spec_oid,depends_on,lane,write_paths,dual_review,version)
+         VALUES(?1,?2,?3,json_extract(?4,'$.lane'),json_extract(?4,'$.write_paths'),
+                json_extract(?4,'$.review_seats')='dual',coalesce((SELECT seq FROM sqlite_sequence WHERE name='sse_events'),0)+1)
+         ON CONFLICT(task_id) DO UPDATE SET spec_oid=excluded.spec_oid,depends_on=excluded.depends_on,
+            lane=excluded.lane,write_paths=excluded.write_paths,dual_review=excluded.dual_review,version=excluded.version", params![spec.task_id,spec.head_oid,list(&spec.deps),policy])?;
     Ok(())
 }
 
@@ -1093,6 +1113,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                     tx.execute("INSERT INTO broker_poll_queue VALUES (?1)", [op.as_str()])?;
                 }
             }
+        }
+        if index == 11 {
+            shift::install_cursor_triggers(&tx)?;
         }
         if index == 7 {
             let pending = op_ids(
@@ -1323,7 +1346,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

@@ -14,14 +14,29 @@ use crate::git::Git;
 
 /// The operation file inside every task commit.
 pub const OP_FILE: &str = "op.json";
-/// The only operation schema this build reads and writes.
-pub const OP_SCHEMA: u32 = 1;
+/// Legacy/default operations retain schema 1. Extended scheduling policy requires schema 2.
+pub const OP_SCHEMA: u32 = 2;
 /// Task refs live under this prefix.
 pub const TASK_PREFIX: &str = "refs/tomte/tasks/";
 
 /// The ref of `task_id`.
 pub fn task_ref(task_id: &str) -> Result<RefName> {
     Ok(RefName::new(format!("{TASK_PREFIX}{task_id}"))?)
+}
+
+/// Scheduling inputs from the Git task log. Older refs use the conservative whole-tree reservation.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPolicy {
+    pub lane: tomte_core::schedule::LaneKind,
+    pub write_paths: tomte_core::write_paths::WritePathSet,
+    pub review_seats: tomte_core::seat_review::ReviewSeatPolicy,
+}
+
+impl TaskPolicy {
+    fn legacy(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// One task operation.
@@ -39,7 +54,10 @@ pub enum TaskOp {
         /// Acceptance criteria, in order.
         acceptance: Vec<String>,
         /// Task ids this task depends on.
+        #[serde(alias = "depends_on")]
         deps: Vec<String>,
+        #[serde(default, skip_serializing_if = "TaskPolicy::legacy")]
+        policy: TaskPolicy,
     },
     /// Retires the task. Nothing may follow it.
     Tombstone {
@@ -51,6 +69,13 @@ pub enum TaskOp {
 }
 
 impl TaskOp {
+    fn schema(&self) -> u32 {
+        match self {
+            Self::Create { policy, .. } if !policy.legacy() => OP_SCHEMA,
+            Self::Create { .. } | Self::Tombstone { .. } => 1,
+        }
+    }
+
     fn task_id(&self) -> &str {
         match self {
             Self::Create { task_id, .. } | Self::Tombstone { task_id, .. } => task_id,
@@ -85,6 +110,7 @@ pub struct TaskSpec {
     pub acceptance: Vec<String>,
     /// Dependencies.
     pub deps: Vec<String>,
+    pub policy: TaskPolicy,
     /// The tombstone reason, once retired.
     pub tombstone: Option<String>,
     /// The ref's commit the spec was folded from.
@@ -97,7 +123,7 @@ pub struct TaskSpec {
 /// commit is unreferenced until a journaled CAS (or the staging pin) names it.
 pub fn write_op_commit(git: &Git, op: &TaskOp, parent: Option<&Oid>) -> Result<Oid> {
     let file = OpFile {
-        schema: OP_SCHEMA,
+        schema: op.schema(),
         op: op.clone(),
     };
     let mut json = serde_json::to_vec_pretty(&file)
@@ -162,6 +188,7 @@ pub fn fold(git: &Git, ref_name: &RefName, tip: &Oid) -> Result<TaskSpec> {
                     body,
                     acceptance,
                     deps,
+                    policy,
                 },
             ) => TaskSpec {
                 task_id,
@@ -169,6 +196,7 @@ pub fn fold(git: &Git, ref_name: &RefName, tip: &Oid) -> Result<TaskSpec> {
                 body,
                 acceptance,
                 deps,
+                policy,
                 tombstone: None,
                 head_oid,
                 op_count,
@@ -203,15 +231,18 @@ fn parse_op(raw: &[u8]) -> Result<TaskOp, String> {
     let value: serde_json::Value =
         serde_json::from_slice(raw).map_err(|e| format!("invalid JSON: {e}"))?;
     let schema = value.get("schema").and_then(serde_json::Value::as_u64);
-    if schema != Some(u64::from(OP_SCHEMA)) {
+    if schema != Some(1) && schema != Some(u64::from(OP_SCHEMA)) {
         return Err(format!(
-            "unsupported operation schema {}; this tomted reads schema {OP_SCHEMA}",
+            "unsupported operation schema {}; this tomted reads schemas 1 through {OP_SCHEMA}",
             value
                 .get("schema")
                 .map_or_else(|| "(missing)".to_owned(), ToString::to_string)
         ));
     }
-    serde_json::from_value::<OpFile>(value)
-        .map(|file| file.op)
-        .map_err(|e| format!("invalid operation: {e}"))
+    let file =
+        serde_json::from_value::<OpFile>(value).map_err(|e| format!("invalid operation: {e}"))?;
+    if file.schema != file.op.schema() {
+        return Err("operation has the wrong schema for its scheduling policy".into());
+    }
+    Ok(file.op)
 }

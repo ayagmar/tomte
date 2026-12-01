@@ -656,6 +656,7 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
     use crate::control::RecoveryRequest;
     use tomte_core::ids::OpId;
     match request {
+        RecoveryRequest::Shift { command } => daemon.ask(move |e| e.shift_command(command)),
         RecoveryRequest::Attempt { attempt, command } => {
             let id = tomte_core::ids::AttemptId::new(attempt)?;
             let key = id.clone();
