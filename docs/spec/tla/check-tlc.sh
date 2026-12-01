@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-check IntentJournal.tla and LaunchFencing.tla with a pinned TLC, then prove the safety
+# Model-check the registered modules with a pinned TLC, then prove the safety
 # invariants are not vacuous: removing each MUTATION-POINT guard must make
 # TLC report the named invariant violation. Exits non-zero on any surprise.
 #
@@ -149,6 +149,40 @@ check_module LaunchFencing \
   'replacement-known|RestartSafety|d|exclusive' \
   'report-fence|RestartSafety|d' \
   "revoke-fence|RestartSafety|s/fence' = {}/UNCHANGED fence/"
+
+check_module ShiftSafety \
+  'pinned-index|DagReadinessSafety|d' \
+  'present-refs|DagReadinessSafety|d' \
+  'acyclic|DagReadinessSafety|d' \
+  'human-landed|DagReadinessSafety|d' \
+  'landed-revision|DagReadinessSafety|d' \
+  'prerequisite-base|DagReadinessSafety|d' \
+  'reserve-disjoint|WritePathDisjointness|d' \
+  'tree-edits|AcceptedChangesWithinAuthorizedWriteSet|d' \
+  'rename-source|AcceptedChangesWithinAuthorizedWriteSet|d' \
+  'rename-destination|AcceptedChangesWithinAuthorizedWriteSet|d' \
+  'confirmed-reap|UnresolvedLaunchHazardSafety|d' \
+  'settled-intent|UnresolvedLaunchHazardSafety|d' \
+  'acknowledge-only|UnresolvedLaunchHazardSafety|s/!.hazards = host.hazards/!.hazards = {}/' \
+  'durable-hazards|UnresolvedLaunchHazardSafety|s/!.hazards = host.hazards/!.hazards = {}/' \
+  'clear-one|CordonAdmissionSafety|s/host.causes .* {k}/{}/' \
+  'healthy-cooldown|CordonAdmissionSafety|s/host.sample = "fresh"/TRUE/' \
+  'all-causes|CordonAdmissionSafety|d' \
+  'fresh-sample|CordonAdmissionSafety|d' \
+  'timely-answer|DecisionDeadlineSafety|s/InTime(question.now, question.deadline)/TRUE/' \
+  'discontinuity-default|DecisionDeadlineSafety|s/Default(q)/q/' \
+  'timer-terminal-cas|DecisionTerminalOutcomeUnique|s/question.outcomes = {}/TRUE/' \
+  'timer-due|DecisionDeadlineSafety|d' \
+  'atomic-park|DecisionDeadlineSafety|s/!.parked = TRUE/!.parked = FALSE/' \
+  'terminal-cas|DecisionTerminalOutcomeUnique|s/question.outcomes = {}/TRUE/' \
+  'draft-ci|DualSeatJoinSafety|d' \
+  'complete-round|DualSeatJoinSafety|s/round.frozen/round.policy/' \
+  'verdict-pass|DualSeatJoinSafety|d' \
+  'exact-review|DualSeatJoinSafety|d' \
+  'one-rework|BudgetConservation|d' \
+  'replay-debit|BudgetConservation|s/IF l .* ELSE @ + 1/@ + 1/' \
+  'restore-round|RestartRecoverySafety|s/= round /= EmptyRound /' \
+  'recover-first|RestartRecoverySafety|d'
 
 echo
 if [[ $overall_fail -ne 0 ]]; then echo "RESULT: FAIL"; exit 1; fi
