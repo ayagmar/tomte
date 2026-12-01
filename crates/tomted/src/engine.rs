@@ -338,6 +338,104 @@ impl Engine {
         self.store.intent_for(target)
     }
 
+    pub(crate) fn finish_drain(&mut self, id: &AttemptId) -> Result<()> {
+        let r = crate::status::attempt_report(&self.store, id.clone())?;
+        if matches!(
+            r.attempt.state(),
+            tomte_core::attempt::AttemptState::DrainingLaunch(_)
+        ) && self.undrained(&r.launches)?.is_empty()
+        {
+            self.store.apply_attempt_event(
+                id,
+                tomte_core::attempt::AttemptEvent::AllLaunchesTerminal,
+                now_ms(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn undrained(&self, launches: &[Launch]) -> Result<Vec<ScopeId>> {
+        let mut scopes = Vec::new();
+        for l in launches {
+            if !l.state().is_terminal()
+                || (!crate::lanes::reaped(l) && !self.store.scope_absent(l.id())?)
+            {
+                scopes.push(ScopeId {
+                    launch: l.id().clone(),
+                    generation: l.generation(),
+                });
+            }
+        }
+        Ok(scopes)
+    }
+
+    pub fn attempt_offline(
+        &mut self,
+        id: &AttemptId,
+        command: crate::control::AttemptCommand,
+    ) -> Result<()> {
+        self.owner_attempt(id, command, None).map(|_| ())
+    }
+
+    /// Apply an owner request under the writer lock. Only the live daemon can
+    /// fence scopes and carry out the stop effects of a draining transition.
+    pub(crate) fn owner_attempt(
+        &mut self,
+        id: &AttemptId,
+        command: crate::control::AttemptCommand,
+        supervisor: Option<&crate::supervisor::Supervisor>,
+    ) -> Result<Vec<tomte_core::ids::LaunchId>> {
+        use crate::control::AttemptCommand;
+        use tomte_core::attempt::{AttemptEffect, AttemptEvent, AttemptState};
+        let report = crate::status::attempt_report(&self.store, id.clone())?;
+        let scopes = self.undrained(&report.launches)?;
+        let (event, note) = match command {
+            AttemptCommand::Park { reason } => {
+                if let Some(note) = &reason {
+                    crate::store::guard_text("park reason", note)?;
+                    if note.trim().is_empty() {
+                        return Err(Error::Admission("empty park reason".into()));
+                    }
+                }
+                (AttemptEvent::OwnerParked, reason)
+            }
+            AttemptCommand::Resume { ack } => {
+                let AttemptState::Parked(reason) = report.attempt.state() else {
+                    return Err(Error::Admission("attempt is not parked".into()));
+                };
+                if !self.store.is_latest_attempt(id)? {
+                    return Err(Error::Admission("a newer attempt owns this task".into()));
+                }
+                if ack != report.park_ack(&self.store)?.unwrap_or_default() {
+                    return Err(Error::Admission("park reason not acknowledged".into()));
+                }
+                (AttemptEvent::OwnerResumed(*reason), None)
+            }
+            AttemptCommand::Rework => (AttemptEvent::OwnerRequestedRework, None),
+        };
+        if !scopes.is_empty()
+            && (supervisor.is_none()
+                || event != AttemptEvent::OwnerParked
+                || report
+                    .launches
+                    .iter()
+                    .any(|l| l.state().is_terminal() && !crate::lanes::reaped(l)))
+        {
+            return Err(Error::Admission(
+                "owned launch scope not confirmed gone; stop it through tomted".into(),
+            ));
+        }
+        let step = self.store.apply_with_note(id, event, note, now_ms())?;
+        if let Some(sup) = supervisor {
+            sup.fences().revoke_scopes(&scopes);
+        }
+        Ok(step
+            .effects
+            .into_iter()
+            .map(|AttemptEffect::StopLaunch(id)| id)
+            .collect())
+    }
+
     /// Starts an Attempt on an active task. Refused while any earlier
     /// Attempt on it still holds it (`status::task_hold`): at most one
     /// Attempt that can act, and at most one open PR, per task.

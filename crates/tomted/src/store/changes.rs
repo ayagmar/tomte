@@ -23,6 +23,26 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn is_latest_attempt(&self, id: &AttemptId) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT attempt_id=?1 FROM attempts WHERE task_id=(SELECT task_id FROM attempts WHERE attempt_id=?1) ORDER BY created_at DESC,rowid DESC LIMIT 1",[id.as_str()],|r|r.get(0))?)
+    }
+
+    pub(crate) fn scheduler_owned(&self, id: &AttemptId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT admission='scheduler' FROM attempts WHERE attempt_id=?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn scope_absent(&self, id: &LaunchId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM confirmed_launch_absence WHERE launch_id=?1)",
+            [id.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// `task_id`'s Attempts, newest first.
     pub fn attempts(&self, task_id: &str) -> Result<Vec<AttemptId>> {
         let mut stmt = self.conn.prepare(
@@ -72,7 +92,7 @@ impl Store {
     pub fn close_orphan_attempts(&mut self, why: &str, now: u64) -> Result<usize> {
         self.immediate(|store|{let mut query=store.conn.prepare(
             "UPDATE attempts SET setup_failed = ?1
-             WHERE setup_failed IS NULL
+             WHERE setup_failed IS NULL AND admission='owner'
                AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.attempt_id = attempts.attempt_id) RETURNING attempt_id")?;
         let ids=query.query_map([why],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;drop(query);
         for id in &ids {store.settle_lane_attempt(&AttemptId::new(id.clone())?,now)?;}Ok(ids.len())})

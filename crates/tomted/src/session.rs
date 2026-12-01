@@ -51,14 +51,28 @@ impl Daemon {
         let (attempt, view) = self.ask(move |e| {
             let pair = e.begin_attempt(&task)?;
             if lanes {
-                e.store
-                    .set_attempt_budget(&pair.0, 4, 1, crate::ids::now_ms())?;
+                e.store.set_attempt_budget(
+                    &pair.0,
+                    crate::scheduler::LAUNCH_LIMIT,
+                    crate::scheduler::REWORK_LIMIT,
+                    crate::ids::now_ms(),
+                )?;
             }
             Ok(pair)
         })?;
+        self.run_builder(&runtime, attempt, view, send)
+    }
+
+    pub(crate) fn run_builder(
+        &self,
+        runtime: &crate::config::RuntimeSettings,
+        attempt: AttemptId,
+        view: TaskView,
+        send: &mut dyn FnMut(TryMessage),
+    ) -> Result<TryOutcome> {
         let launch = crate::ids::new_launch_id()?;
         let mut credential = None;
-        let started = self.start_launch(&runtime, &attempt, &view, &launch, &mut credential, send);
+        let started = self.start_launch(runtime, &attempt, &view, &launch, &mut credential, send);
         let (running, taps) = match started {
             Ok(started) => started,
             Err(err) => {

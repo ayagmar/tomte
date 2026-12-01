@@ -57,6 +57,7 @@ pub mod quiescence;
 pub mod reconcile;
 pub mod recorder;
 pub mod sandbox;
+mod scheduler;
 pub mod session;
 pub mod status;
 pub mod store;

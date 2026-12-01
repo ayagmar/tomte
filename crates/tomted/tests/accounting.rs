@@ -27,7 +27,7 @@ use tomte_core::evidence::{
     ReviewVerdict, SeatId, TestedPair,
 };
 use tomte_core::fence::FenceTable;
-use tomte_core::ids::{AttemptId, Generation, LaunchId, Oid, OpId};
+use tomte_core::ids::{AttemptId, Generation, LaunchId, ObservedAt, Oid, OpId};
 use tomte_core::launch::{Launch, LaunchEvent};
 use tomte_core::review::{ReviewRoundState, RiskPolicy, RoundParkReason};
 use tomte_core::schedule::{BudgetEvent, ScopeId};
@@ -741,6 +741,145 @@ fn review_evidence_recompiles_each_ingestion_across_restart() {
             .iter()
             .all(|r| r.status() == EvidenceStatus::Superseded)
     );
+}
+
+/// An old green check must not look current in the owner's diagnostics, and
+/// asking for rework on a prepared attempt must not reset its launch budget.
+#[test]
+fn owner_rework_and_status_use_the_persisted_round_and_budget() {
+    use tomted::control::AttemptCommand;
+    let fx = Submitted::new("owner-rework");
+    let mut store = prepared(&fx);
+    store
+        .start_review_round(&attempt(), RiskPolicy::Standard)
+        .unwrap();
+    let change = fx.change(&store);
+    store
+        .record_ci_observation(&ci(&change, Some((1, 1)), LeafVerdict::Passed), 5)
+        .unwrap();
+    store
+        .record_review(
+            &report(
+                &change,
+                &reviewer(&change),
+                ReviewVerdict::Pass,
+                &reviewer_fences(),
+            ),
+            5,
+        )
+        .unwrap();
+    let render = |store: &Store| {
+        let mut r = tomted::status::attempt_report(store, attempt()).unwrap();
+        r.enrich(store, Some(&policy()), ObservedAt(6)).unwrap();
+        (r.render(), r.explain(), r.to_json())
+    };
+    let (text, why, json) = render(&store);
+    assert_eq!(json["review_round"]["number"], 1);
+    assert!(
+        text.contains("draft CI: DraftCi(Pass)")
+            && text.contains("independent review: Review(Pass)"),
+        "{text}"
+    );
+    assert!(
+        why.contains(
+            &tomte_core::why::Why::review_round(&store.review_round(&attempt()).unwrap().unwrap())
+                .render()
+        )
+    );
+    drop(store);
+    let mut e = Engine::open(Config::new(
+        fx._tmp.path().join("state"),
+        fx._tmp.path().join("repo"),
+    ))
+    .unwrap();
+    e.attempt_offline(&attempt(), AttemptCommand::Rework)
+        .unwrap();
+    assert_eq!(
+        tomted::status::attempt_report(e.store(), attempt())
+            .unwrap()
+            .park_ack(e.store())
+            .unwrap()
+            .as_deref(),
+        Some("OwnerRequestedRework")
+    );
+    e.attempt_offline(
+        &attempt(),
+        AttemptCommand::Resume {
+            ack: "OwnerRequestedRework".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        e.store()
+            .attempt_budget(&attempt())
+            .unwrap()
+            .remaining_launches(),
+        7
+    );
+    drop(e);
+    let mut store = fx.open();
+    base_moved(&mut store, &fx, 1);
+    let (stale, _, _) = render(&store);
+    assert!(
+        stale.contains("draft CI: Superseded") && stale.contains("independent review: Superseded"),
+        "{stale}"
+    );
+}
+
+/// A correct acknowledgement is not evidence that an ambiguous owned push
+/// settled. Guard against checking only the latest PR or the park text.
+#[test]
+fn matching_owner_ack_cannot_resume_past_an_unknown_push() {
+    use tomte_core::{
+        fence::Admission,
+        ids::BranchName,
+        intent::{Intent, IntentEvent, IntentTarget},
+    };
+    use tomted::control::AttemptCommand;
+    let fx = Submitted::new("resume-unknown");
+    let store = fx.open();
+    let mut sub = store.submission(&fx.push).unwrap().unwrap();
+    let mut target = store.intent(&fx.push).unwrap().unwrap().target().clone();
+    let IntentTarget::RemotePush { branch, .. } = &mut target else {
+        panic!("not a push")
+    };
+    sub.branch = BranchName::new("another").unwrap();
+    *branch = sub.branch.clone();
+    sub.push_op = op(9);
+    sub.pr_op = None;
+    drop(store);
+    let mut e = Engine::open(Config::new(
+        fx._tmp.path().join("state"),
+        fx._tmp.path().join("repo"),
+    ))
+    .unwrap();
+    e.journal_push(Intent::new(op(9), target, None), &sub)
+        .unwrap();
+    e.record_intent(&op(9), &IntentEvent::Dispatch(Admission::Admitted))
+        .unwrap();
+    e.record_intent(&op(9), &IntentEvent::TimedOut).unwrap();
+    drop(e);
+    let mut store = fx.open();
+    store.insert_attempt(&attempt(), "tm-01", 1).unwrap();
+    store.set_attempt_budget(&attempt(), 3, 1, 1).unwrap();
+    completed_launch(&mut store, &fx.launch);
+    drop(store);
+    let mut e = Engine::open(Config::new(
+        fx._tmp.path().join("state"),
+        fx._tmp.path().join("repo"),
+    ))
+    .unwrap();
+    e.attempt_offline(&attempt(), AttemptCommand::Park { reason: None })
+        .unwrap();
+    let err = e
+        .attempt_offline(
+            &attempt(),
+            AttemptCommand::Resume {
+                ack: "OwnerParked".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("IntentsUnresolved"), "{err}");
 }
 
 /// Bug caught: corrupt journal or round rows replayed as truth: a summary

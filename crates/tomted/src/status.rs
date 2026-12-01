@@ -52,11 +52,150 @@ pub struct AttemptReport {
     pub setup_failed: Option<String>,
     /// Its current durable review round, if it has one.
     pub review_round: Option<ReviewRound>,
+    details: Details,
     intents: Vec<Intent>,
     change: Change,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct Details {
+    resume_ack: Option<String>,
+    #[serde(skip)]
+    join: Option<tomte_core::why::Why>,
+    draft_ci: Option<String>,
+    independent_review: Option<String>,
+    permits: std::collections::BTreeMap<String, Vec<&'static str>>,
+    waits: Vec<WaitInfo>,
+}
+#[derive(Debug, Clone, serde::Serialize)]
+struct WaitInfo {
+    class: String,
+    age_ms: u64,
+    position: Option<usize>,
+    #[serde(skip)]
+    work: tomte_core::schedule::WorkId,
+}
+
 impl AttemptReport {
+    /// Populate owner-facing diagnostics separately from the guard view. The
+    /// latter is also loaded inside write transactions and never reads a clock.
+    pub fn enrich(
+        &mut self,
+        store: &Store,
+        policy: Option<&tomte_core::evidence::DraftCiPolicy>,
+        now: tomte_core::ids::ObservedAt,
+    ) -> Result<()> {
+        use tomte_core::{
+            evidence::EvidenceRecord,
+            schedule::{Resource, ScopeId, rank_finish_first},
+        };
+        let mut d = Details {
+            resume_ack: self.park_ack(store)?,
+            ..Details::default()
+        };
+        let mut ledger = store.wait_ledger()?;
+        let queue = rank_finish_first(&mut ledger, now, crate::scheduler::CADENCE);
+        let snap = ledger.snapshot();
+        for (id, since) in snap.waits.into_iter().filter(|(w, _)| w.attempt == self.id) {
+            d.waits.push(WaitInfo {
+                class: format!("{:?}", id.class),
+                age_ms: snap.high_water.saturating_sub(since.0),
+                position: queue.iter().position(|w| w == &id).map(|i| i + 1),
+                work: id,
+            });
+        }
+        let table = store.permits(Default::default())?;
+        for l in &self.launches {
+            if let Some(resources) = table.reservation(&ScopeId {
+                launch: l.id().clone(),
+                generation: l.generation(),
+            }) {
+                d.permits.insert(
+                    l.id().to_string(),
+                    resources
+                        .iter()
+                        .map(|r| match r {
+                            Resource::Heavy => "heavy",
+                            Resource::Browser => "browser",
+                        })
+                        .collect(),
+                );
+            }
+        }
+        if let Some(round) = &self.review_round {
+            use tomte_core::evidence::{
+                DraftCiVerdict, EvidenceStatus, EvidenceVerdict, ReviewVerdict, compile_join,
+            };
+            let ci = policy
+                .map(|p| store.ci_lane(&self.id, round.binding(), p))
+                .transpose()?;
+            let review = store.review_evidence(&self.id, round.binding())?.pop();
+            let label = |r: &EvidenceRecord| match (r.status(), r.verdict()) {
+                (EvidenceStatus::Superseded, v) => {
+                    format!("Superseded: {v:?} belongs to an earlier candidate binding")
+                }
+                (_, EvidenceVerdict::DraftCi(DraftCiVerdict::Unknown)) => {
+                    "Unknown: CI did not verify the trusted workflow, tested pair and required jobs"
+                        .into()
+                }
+                (_, EvidenceVerdict::Review(ReviewVerdict::Unknown)) => {
+                    "Unknown: review ingestion did not establish an independent verdict".into()
+                }
+                (_, v) => format!("{v:?}"),
+            };
+            d.draft_ci = Some(match &ci {
+                Some(c) => c
+                    .current()
+                    .map_or_else(|| "Unknown: no CI observation".into(), label),
+                None => "Unknown: no trusted CI policy".into(),
+            });
+            d.independent_review = Some(
+                review
+                    .as_ref()
+                    .map_or_else(|| "Unknown: no reviewer verdict".into(), label),
+            );
+            d.join = Some(tomte_core::why::Why::evidence_join(
+                round.binding().pr_number,
+                compile_join(
+                    &self.change,
+                    round,
+                    ci.as_ref(),
+                    review.as_ref(),
+                    &self.intents,
+                    &table,
+                ),
+            ));
+        }
+        self.details = d;
+        Ok(())
+    }
+
+    /// Exact text required by `attempt resume --ack`.
+    pub fn park_ack(&self, store: &Store) -> Result<Option<String>> {
+        use tomte_core::attempt::ParkReason;
+        let AttemptState::Parked(reason) = self.attempt.state() else {
+            return Ok(None);
+        };
+        if *reason == ParkReason::OwnerParked
+            && let Some(note) = store
+                .attempt_records(&self.id)?
+                .into_iter()
+                .rev()
+                .find_map(|record| match record {
+                    crate::store::AttemptRecord::Lifecycle {
+                        event: AttemptEvent::OwnerParked,
+                        reason,
+                        ..
+                    } => Some(reason),
+                    _ => None,
+                })
+                .flatten()
+        {
+            return Ok(Some(note));
+        }
+        Ok(Some(format!("{reason:?}")))
+    }
+
     /// The view the Attempt machine judges.
     pub fn view(&self) -> AttemptView<'_> {
         AttemptView {
@@ -100,15 +239,19 @@ pub fn task_report(store: &Store, task: &str) -> Result<TaskReport> {
 
 /// The report for the whole home.
 pub fn report(store: &Store) -> Result<Report> {
-    let mut tasks = Vec::new();
-    for (task_id, _) in store.task_heads()? {
-        tasks.push(task_report(store, &task_id)?);
-    }
     Ok(Report {
-        tasks,
+        tasks: task_reports(store)?,
         unresolved: store.unresolved()?,
         divergences: store.all_divergences()?,
     })
+}
+
+pub(crate) fn task_reports(store: &Store) -> Result<Vec<TaskReport>> {
+    store
+        .task_heads()?
+        .into_iter()
+        .map(|(id, _)| task_report(store, &id))
+        .collect()
 }
 
 /// The report for one Attempt.
@@ -144,6 +287,7 @@ pub fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
         .unwrap_or_default();
     let journaled = store.journaled_attempt(&id)?;
     let mut report = AttemptReport {
+        details: Details::default(),
         journaled: journaled.is_some(),
         attempt: journaled.unwrap_or_else(|| Attempt::new(id.clone())),
         setup_failed: store.setup_failed(&id)?,
@@ -255,6 +399,13 @@ fn intent_line(kind: &str, intent: Option<&Intent>) -> String {
     }
 }
 
+fn round_number(r: &ReviewRound) -> u8 {
+    match r.kind() {
+        tomte_core::review::RoundKind::First => 1,
+        tomte_core::review::RoundKind::ScopedRecheck => 2,
+    }
+}
+
 fn change_text(change: &Change) -> String {
     match change.state().candidate() {
         Some(c) => format!(
@@ -282,9 +433,40 @@ impl AttemptReport {
         );
         if let Some(round) = &self.review_round {
             out.push_str(&format!(
-                "  review epoch {}: {}\n",
+                "  review epoch {} (round {}): {}\n",
                 round.binding().epoch.0,
+                round_number(round),
                 tomte_core::why::Why::review_round(round).state
+            ));
+        }
+        if self.journaled {
+            let b = self.attempt.budget();
+            out.push_str(&format!(
+                "  budget: {} launches and {} rework rounds remaining\n",
+                b.remaining_launches(),
+                b.remaining_reworks()
+            ));
+        }
+        let d = &self.details;
+        if let Some(ack) = &d.resume_ack {
+            out.push_str(&format!("  resume acknowledgement: {ack}\n"));
+        }
+        if let Some(ci) = &d.draft_ci {
+            out.push_str(&format!("  draft CI: {ci}\n"));
+        }
+        if let Some(review) = &d.independent_review {
+            out.push_str(&format!("  independent review: {review}\n"));
+        }
+        for (id, permits) in &d.permits {
+            out.push_str(&format!("  launch {id} permits: {}\n", permits.join(", ")));
+        }
+        for w in &d.waits {
+            let pos = w
+                .position
+                .map_or_else(|| "not due".into(), |n| n.to_string());
+            out.push_str(&format!(
+                "  waiting {}: {} ms (queue {pos})\n",
+                w.class, w.age_ms
             ));
         }
         if let Some(why) = &self.setup_failed {
@@ -314,6 +496,12 @@ impl AttemptReport {
     /// The `why` trees of the Attempt, its Launches and Changes.
     pub fn explain(&self) -> String {
         let mut out = self.attempt.why(&self.view()).render();
+        if let Some(join) = &self.details.join {
+            out.push_str(&join.render());
+        }
+        for w in &self.details.waits {
+            out.push_str(&tomte_core::why::Why::finish_first(&w.work).render());
+        }
         if let Some(round) = &self.review_round {
             out.push_str(&tomte_core::why::Why::review_round(round).render());
         }
@@ -337,7 +525,9 @@ impl AttemptReport {
             "attempt": self.id.as_str(),
             "state": self.attempt.why(&self.view()).state,
             "journaled": self.journaled,
-            "review_round":self.review_round.as_ref().map(|r|json!({"epoch":r.binding().epoch.0,"state":tomte_core::why::Why::review_round(r).state})),
+            "budget":self.journaled.then(||json!({"launches_remaining":self.attempt.budget().remaining_launches(),"reworks_remaining":self.attempt.budget().remaining_reworks()})),
+            "scheduling": self.details,
+            "review_round":self.review_round.as_ref().map(|r|json!({"epoch":r.binding().epoch.0,"number":round_number(r),"state":tomte_core::why::Why::review_round(r).state})),
             "setup_failed": self.setup_failed,
             "launches": self.launches.iter().map(|l| json!({
                 "launch": l.id().as_str(),
@@ -494,6 +684,7 @@ mod tests {
     /// submissions).
     fn report(launches: &[Launch], intents: &[Intent], setup_failed: bool) -> AttemptReport {
         let mut report = AttemptReport {
+            details: Default::default(),
             id: AttemptId::new("att-1").unwrap(),
             launches: launches.to_vec(),
             submissions: Vec::new(),

@@ -82,6 +82,9 @@ enum Command {
     /// Recover the PR step of an already-pushed submission.
     #[command(subcommand)]
     Submission(SubmissionCommand),
+    /// Park, resume or request rework on a journaled Attempt.
+    #[command(subcommand)]
+    Attempt(AttemptCommand),
     /// Native task operations.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -135,6 +138,23 @@ const ATTACH_USAGE: &str = "usage: tomte attach <launch-id> [--state-dir <dir>]"
 enum SubmissionCommand {
     /// Create or recover the PR without pushing the branch again.
     Finish { submission_id: String },
+}
+
+#[derive(Subcommand)]
+enum AttemptCommand {
+    Park {
+        attempt_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Resume {
+        attempt_id: String,
+        #[arg(long)]
+        ack: String,
+    },
+    Rework {
+        attempt_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -255,6 +275,15 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     let mut config = Config::new(home, repo);
     config.quiescence_wait = Duration::from_millis(cli.quiescence_wait_ms);
     match cli.command {
+        Command::Attempt(cmd) => {
+            use tomted::control::{AttemptCommand as Wire, RecoveryRequest};
+            let (attempt, command) = match cmd {
+                AttemptCommand::Park { attempt_id, reason } => (attempt_id, Wire::Park { reason }),
+                AttemptCommand::Resume { attempt_id, ack } => (attempt_id, Wire::Resume { ack }),
+                AttemptCommand::Rework { attempt_id } => (attempt_id, Wire::Rework),
+            };
+            return run::recover(config, RecoveryRequest::Attempt { attempt, command });
+        }
         Command::Intent(IntentCommand::Resolve {
             op_id,
             decision,
@@ -356,6 +385,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         | Command::Attach { .. }
         | Command::Stop { .. }
         | Command::Init(_)
+        | Command::Attempt(_)
         | Command::Intent(_)
         | Command::Submission(_)
         | Command::Serve
@@ -370,6 +400,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
 /// its divergences, and for a task its latest Attempt with its Launches,
 /// submission intents and Change.
 fn why(config: Config, target: &str) -> Result<ExitCode, tomted::Error> {
+    let policy = run::reporting_policy(&config.home)?;
     let access = run::Access::open(config)?;
     if let run::Access::Engine(engine) = &access {
         report_recovery(engine);
@@ -398,8 +429,13 @@ fn why(config: Config, target: &str) -> Result<ExitCode, tomted::Error> {
     let projected =
         !tomted::ids::is_op_id(target) && store.task(&store.resolve_task(target)?)?.is_some();
     if projected {
-        let report = tomted::status::task_report(store, target)?;
-        if report.attempt.is_some() {
+        let mut report = tomted::status::task_report(store, target)?;
+        if let Some(attempt) = &mut report.attempt {
+            attempt.enrich(
+                store,
+                policy.as_ref(),
+                tomte_core::ids::ObservedAt(tomted::ids::now_ms()),
+            )?;
             println!();
             print!("{}", report.render());
             print!("{}", report.explain());

@@ -61,6 +61,8 @@ pub enum AttemptRecord {
     Budget(BudgetEvent),
     /// A lifecycle event the core machine accepted, and the state it reached.
     Lifecycle {
+        /// Optional acknowledgement text supplied when the owner parked.
+        reason: Option<String>,
         /// The accepted event.
         event: AttemptEvent,
         /// The state after it.
@@ -83,6 +85,8 @@ enum RecordDto {
         op_id: String,
     },
     Lifecycle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         event: EventDto,
         state: StateDto,
     },
@@ -306,7 +310,12 @@ fn encode(record: &AttemptRecord) -> Result<String> {
                 op_id: op.to_string(),
             }
         }
-        AttemptRecord::Lifecycle { event, state } => RecordDto::Lifecycle {
+        AttemptRecord::Lifecycle {
+            event,
+            state,
+            reason,
+        } => RecordDto::Lifecycle {
+            reason: reason.clone(),
             event: event_out(*event),
             state: state_out(state),
         },
@@ -331,7 +340,12 @@ fn decode(json: &str) -> std::result::Result<AttemptRecord, String> {
         RecordDto::ReworkAccepted { epoch, op_id } => AttemptRecord::Budget(
             BudgetEvent::ReworkAccepted(CandidateEpoch(epoch), OpId::new(op_id).map_err(id_err)?),
         ),
-        RecordDto::Lifecycle { event, state } => AttemptRecord::Lifecycle {
+        RecordDto::Lifecycle {
+            event,
+            state,
+            reason,
+        } => AttemptRecord::Lifecycle {
+            reason,
             event: event_in(event),
             state: state_in(state)?,
         },
@@ -497,7 +511,7 @@ pub(super) fn load(conn: &Connection, attempt: &AttemptId) -> Result<Option<Jour
                 a.accept_budget(&event)
                     .map_err(|r| corrupt(format!("event {seq} refused on replay: {r:?}")))?
             }
-            (Some(a), AttemptRecord::Lifecycle { event, state }) => {
+            (Some(a), AttemptRecord::Lifecycle { event, state, .. }) => {
                 let bound = match &state {
                     AttemptState::PreparedForHuman(c) => c.pr.0 > 0,
                     AttemptState::Active
@@ -647,6 +661,7 @@ impl Store {
                     &AttemptRecord::Lifecycle {
                         event,
                         state: current.state().clone(),
+                        reason: None,
                     },
                     now,
                 )?;
@@ -654,6 +669,28 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Create the scheduled first attempt and its budget together. Before
+    /// registration a crash can safely leave this attempt queued.
+    pub(crate) fn queue_first(&mut self, id: &AttemptId, task: &str, now: u64) -> Result<()> {
+        self.immediate(|store| {
+            store.conn.execute(
+                "INSERT INTO attempts (attempt_id,task_id,created_at,admission) VALUES (?1,?2,?3,'scheduler')",
+                rusqlite::params![id.as_str(), task, sql_int("tick", now)?],
+            )?;
+            append(
+                &store.conn,
+                id,
+                0,
+                &AttemptRecord::BudgetLimits {
+                    max_launches: crate::scheduler::LAUNCH_LIMIT,
+                    max_rework_rounds: crate::scheduler::REWORK_LIMIT,
+                },
+                now,
+            )?;
+            super::waits::first_ready(&store.conn,id,tomte_core::ids::ObservedAt(now))
+        })
     }
 
     /// Sets the budget limits of `attempt` as its first journal event,
@@ -746,6 +783,16 @@ impl Store {
         event: AttemptEvent,
         now: u64,
     ) -> Result<AttemptStep> {
+        self.apply_with_note(attempt, event, None, now)
+    }
+
+    pub(crate) fn apply_with_note(
+        &mut self,
+        attempt: &AttemptId,
+        event: AttemptEvent,
+        reason: Option<String>,
+        now: u64,
+    ) -> Result<AttemptStep> {
         self.immediate(|store| {
             let journaled = load_v6(&store.conn, attempt)?;
             let report = crate::status::attempt_report(store, attempt.clone())?;
@@ -758,9 +805,16 @@ impl Store {
             if step.attempt.state() != journaled.attempt.state() {
                 let record = AttemptRecord::Lifecycle {
                     event,
+                    reason,
                     state: step.attempt.state().clone(),
                 };
                 append(&store.conn, attempt, journaled.seq, &record, now)?;
+                if !matches!(
+                    step.attempt.state(),
+                    AttemptState::Active | AttemptState::PreparedForHuman(_)
+                ) {
+                    super::waits::withdraw_attempt(&store.conn, attempt)?;
+                }
             }
             Ok(step)
         })

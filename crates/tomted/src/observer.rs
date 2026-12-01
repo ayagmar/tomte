@@ -14,14 +14,26 @@ use crate::store::change_label;
 
 /// One pass for a running daemon; returns log lines.
 pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let selected = match daemon
+        .scheduler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tick(daemon)
+    {
+        Ok(work) => work,
+        Err(err) => {
+            lines.push(format!("scheduler: {err}"));
+            None
+        }
+    };
     let Some(broker) = &daemon.broker else {
-        return Vec::new();
+        return lines;
     };
     let open = match daemon.ask(|e| e.open_changes()) {
         Ok(open) => open,
         Err(err) => return vec![format!("observer: {err}")],
     };
-    let mut lines = Vec::new();
     for (op, change) in open {
         if daemon.draft_ci.is_some()
             && let Err(err) = broker.lane_source(&op)
@@ -45,7 +57,9 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
             Ok(Some(event)) => crate::lanes::record_observed(daemon, op.clone(), change, event)
                 .map(|c| c.map(|c| change_label(c.state()))),
             Ok(None) => {
-                if let Err(err) = crate::lanes::advance(daemon, &op, &change, None) {
+                if let Err(err) =
+                    crate::lanes::advance(daemon, &op, &change, None, selected.as_ref())
+                {
                     lines.push(format!("lanes of {op}: {err}"));
                 }
                 if let (Some(policy), Some(binding)) = (
@@ -64,14 +78,14 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
                             daemon
                                 .ask(move |e| e.store.record_lane_ci(&key, &obs, &ci_policy, now))
                                 .and_then(|()| {
-                                    crate::lanes::advance(daemon, &op, &change, Some(policy))
+                                    crate::lanes::advance(daemon, &op, &change, Some(policy), None)
                                 })
                                 .map(|()| None)
                         }
                         Err(err) => {
                             lines.push(format!("draft CI of {op}: {err}"));
                             // The reviewer may have exited during the CI read.
-                            crate::lanes::advance(daemon, &op, &change, None).map(|()| None)
+                            crate::lanes::advance(daemon, &op, &change, None, None).map(|()| None)
                         }
                     }
                 } else {

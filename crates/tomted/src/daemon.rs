@@ -142,6 +142,7 @@ pub struct Daemon {
     pub(crate) runtime: Option<RuntimeSettings>,
     observe_interval: Duration,
     recovery: Option<thread::JoinHandle<()>>,
+    pub(crate) scheduler: std::sync::Mutex<crate::scheduler::Scheduler>,
 }
 
 /// Runs the daemon. Returns only when startup fails.
@@ -264,6 +265,7 @@ impl Daemon {
             sup,
             journal: writer_log,
             recovery: Some(recovery),
+            scheduler: Default::default(),
             low_risk_paths,
             draft_ci,
             broker,
@@ -330,16 +332,16 @@ impl Daemon {
     /// owner requests until the process ends.
     pub fn serve(mut self) -> Result<()> {
         let owner = bind(&owner_socket(&self.home))?;
+        let recovery = self.recovery.take();
+        let (ready, recovered) = mpsc::channel();
+        let needs_broker = self.broker.is_some();
         if let Some(broker) = self.broker.clone() {
             let journal = self.journal.clone();
             let interval = self.observe_interval.max(Duration::from_secs(1));
             let (mut cursor, mut change_cursor) = (String::new(), String::new());
-            // Startup may still be probing. Wait off the owner/stop paths,
-            // then poll at most one record per interval, even after errors.
-            let recovery = self.recovery.take();
+            // Bounded maintenance for submissions outside a projected task.
             thread::spawn(move || {
-                if recovery.is_some_and(|job| job.join().is_err()) {
-                    log("broker polling stopped: startup recovery panicked");
+                if recovered.recv().is_err() {
                     return;
                 }
                 loop {
@@ -373,6 +375,13 @@ impl Daemon {
         {
             let daemon = Arc::clone(&daemon);
             thread::spawn(move || {
+                if recovery.is_some_and(|job| job.join().is_err()) {
+                    log("scheduler stopped: startup recovery panicked");
+                    return;
+                }
+                if needs_broker {
+                    let _ = ready.send(());
+                }
                 let mut cursor = String::new();
                 loop {
                     if let Err(err) = daemon.reconcile_terminal_permit(&mut cursor) {
@@ -638,6 +647,20 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
     use crate::control::RecoveryRequest;
     use tomte_core::ids::OpId;
     match request {
+        RecoveryRequest::Attempt { attempt, command } => {
+            let id = tomte_core::ids::AttemptId::new(attempt)?;
+            let key = id.clone();
+            let sup = daemon.sup.clone();
+            let stops = daemon.ask(move |e| e.owner_attempt(&key, command, Some(&sup)))?;
+            if !stops.is_empty() {
+                for launch in stops {
+                    crate::scheduler::stop_owned(daemon, &launch)?;
+                }
+                let key = id.clone();
+                daemon.ask(move |e| e.finish_drain(&key))?;
+            }
+            daemon.ask(move |e| Ok(crate::status::attempt_report(e.store(), id)?.to_json()))
+        }
         RecoveryRequest::Finish { submission } => {
             finish_submission(daemon.broker.as_deref().ok_or_else(no_forge)?, &submission)
         }
@@ -964,6 +987,85 @@ mod tests {
             .unwrap();
         assert!(init.success());
         Engine::open(Config::new(home, repo)).unwrap()
+    }
+
+    /// Exercise the owner socket and journal writer with only the OS scope
+    /// probe faked. A clean reply requires both fence revocation and reap.
+    #[test]
+    fn owner_socket_parks_only_after_draining_the_registered_scope() {
+        use std::os::unix::fs::PermissionsExt;
+        use tomte_core::{
+            attempt::{AttemptEvent, AttemptState},
+            launch::LaunchEvent,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        drop(engine(dir.path()));
+        let systemctl = dir.path().join("systemctl");
+        fs::write(
+            &systemctl,
+            "#!/bin/sh\nprintf 'LoadState=not-found\\nActiveState=inactive\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = parse_args(
+            [
+                "--home".into(),
+                dir.path().join("home").into(),
+                "--repo".into(),
+                dir.path().join("repo").into(),
+            ],
+            dir.path().join("helper"),
+        )
+        .unwrap();
+        cfg.tools.systemctl = systemctl;
+        let daemon = Arc::new(Daemon::start(cfg).unwrap());
+        let l = launch("owner-stop");
+        let unit = daemon.sup.scope_unit(l.id());
+        let key = l.clone();
+        let name = unit.clone();
+        let live = daemon
+            .ask(move |e| {
+                e.store.insert_attempt(key.attempt(), "task", 1)?;
+                e.store.set_attempt_budget(key.attempt(), 3, 1, 1)?;
+                e.store.register_launch(&key, &name, "[]", 2)?;
+                e.record_launch_event(key.id(), LaunchEvent::ScopeSpawned)
+            })
+            .unwrap();
+        daemon.sup.adopt(live, unit).unwrap();
+        daemon
+            .sup
+            .fences()
+            .authorize(l.id(), l.generation())
+            .unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let d = daemon.clone();
+        let handler = thread::spawn(move || owner_connection(server, &d));
+        let answer=crate::control::request_on(client,r#"recover {"action":"attempt","attempt":"att-owner-stop","command":{"operation":"park","reason":"pause"}}"#).unwrap();
+        handler.join().unwrap().unwrap();
+        assert_eq!(answer["state"], "Parked", "{answer}");
+        assert!(matches!(
+            daemon.sup.fences().rule().entry(l.id()),
+            Some(tomte_core::fence::FenceEntry::Fenced(_))
+        ));
+        daemon
+            .ask(move |e| {
+                assert!(e.launch(l.id())?.unwrap().state().is_terminal());
+                assert!(
+                    e.store
+                        .attempt_records(l.attempt())?
+                        .iter()
+                        .any(|r| matches!(
+                            r,
+                            crate::store::AttemptRecord::Lifecycle {
+                                event: AttemptEvent::OwnerParked,
+                                state: AttemptState::DrainingLaunch(_),
+                                ..
+                            }
+                        ))
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn reopen(dir: &Path) -> Engine {

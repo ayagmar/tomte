@@ -84,6 +84,12 @@ pub fn recover(config: Config, request: control::RecoveryRequest) -> Result<Exit
                         .owner_resolve(&tomte_core::ids::OpId::new(op)?, &resolution)?;
                     control::resolution_reply(&intent)
                 }
+                control::RecoveryRequest::Attempt { attempt, command } => {
+                    let mut e = Engine::open(config)?;
+                    let id = tomte_core::ids::AttemptId::new(attempt)?;
+                    e.attempt_offline(&id, command)?;
+                    status::attempt_report(e.store(), id)?.to_json()
+                }
                 control::RecoveryRequest::Finish { submission } => {
                     let settings =
                         Settings::require(&config.home)?.daemon_config(&config.home, helper()?);
@@ -242,6 +248,12 @@ fn finish(outcome: &TryOutcome, report: &AttemptReport, json: bool) -> ExitCode 
     }
 }
 
+pub fn reporting_policy(home: &Path) -> Result<Option<tomte_core::evidence::DraftCiPolicy>, Error> {
+    Ok(Settings::load(home)?
+        .and_then(|s| s.forge?.draft_ci)
+        .map(|p| p.policy()))
+}
+
 /// `tomte status`.
 pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Error> {
     let home = config.home.clone();
@@ -266,7 +278,12 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
             engine.record_change(op, event)
         });
     }
-    let report = status::report(access.store())?;
+    let mut report = status::report(access.store())?;
+    let policy = reporting_policy(&home)?;
+    let now = tomte_core::ids::ObservedAt(tomted::ids::now_ms());
+    for attempt in report.tasks.iter_mut().filter_map(|t| t.attempt.as_mut()) {
+        attempt.enrich(access.store(), policy.as_ref(), now)?;
+    }
     if json {
         println!(
             "{}",

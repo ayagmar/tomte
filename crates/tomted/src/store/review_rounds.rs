@@ -498,6 +498,7 @@ impl Store {
                 attempt,
                 journaled.seq,
                 &AttemptRecord::Lifecycle {
+                    reason: None,
                     event: AttemptEvent::CandidateReplaced,
                     state: step.attempt.state().clone(),
                 },

@@ -60,6 +60,26 @@ impl Store {
         Ok(ranked)
     }
 
+    /// Replace eligibility and rank in a single SQLite snapshot. A crash
+    /// cannot publish only half of a scheduler tick.
+    pub(crate) fn schedule_tick(
+        &mut self,
+        ids: &BTreeSet<WorkId>,
+        now: ObservedAt,
+        cadence: NonZeroU64,
+    ) -> Result<Option<WorkId>> {
+        let (_, first) = self.with_ledger(|ledger| {
+            for old in ledger.snapshot().waits.keys().filter(|w| !ids.contains(*w)) {
+                ledger.ineligible(old);
+            }
+            for id in ids {
+                ledger.eligible(id.clone(), now);
+            }
+            rank_finish_first(ledger, now, cadence).into_iter().next()
+        })?;
+        Ok(first)
+    }
+
     fn with_ledger<T>(&mut self, f: impl FnOnce(&mut WaitLedger) -> T) -> Result<(WaitLedger, T)> {
         let tx = self
             .conn
@@ -122,7 +142,52 @@ fn corrupt(what: &str) -> Error {
     Error::Invalid(format!("wait ledger row: invalid {what}"))
 }
 
-fn load(conn: &rusqlite::Transaction<'_>) -> Result<WaitLedger> {
+/// Registration, budget charge and release of the scheduling turn commit
+/// together. A crash before spawn cannot leave the turn yielded indefinitely.
+pub(super) fn launch_dispatched(
+    conn: &Connection,
+    attempt: &AttemptId,
+    now: ObservedAt,
+) -> Result<()> {
+    let mut ledger = load(conn)?;
+    let before = ledger.snapshot();
+    for w in before
+        .waits
+        .keys()
+        .filter(|w| &w.attempt == attempt && w.class != WorkClass::Reconcile)
+    {
+        ledger.dispatched(w, now);
+    }
+    save(conn, &before, &ledger.snapshot())
+}
+
+pub(super) fn first_ready(conn: &Connection, attempt: &AttemptId, now: ObservedAt) -> Result<()> {
+    let mut ledger = load(conn)?;
+    let before = ledger.snapshot();
+    ledger.eligible(
+        WorkId {
+            attempt: attempt.clone(),
+            class: WorkClass::Ready,
+        },
+        now,
+    );
+    save(conn, &before, &ledger.snapshot())
+}
+
+pub(super) fn withdraw_attempt(conn: &Connection, attempt: &AttemptId) -> Result<()> {
+    let mut ledger = load(conn)?;
+    let before = ledger.snapshot();
+    for w in before
+        .waits
+        .keys()
+        .filter(|w| &w.attempt == attempt && w.class != WorkClass::Reconcile)
+    {
+        ledger.ineligible(w);
+    }
+    save(conn, &before, &ledger.snapshot())
+}
+
+fn load(conn: &Connection) -> Result<WaitLedger> {
     let mut snapshot = WaitSnapshot::default();
     let clock = conn
         .query_row(
