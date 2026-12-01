@@ -449,6 +449,17 @@ fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
         .unwrap()
         .pr_number;
     r.forge.unavailable(&format!("pulls/{}", pr.0)).release();
+    // Witness the actual dispatch boundary, not just select() in isolation.
+    // A crash immediately before this INSERT must still find the Ready wait.
+    let db = rusqlite::Connection::open(r.cfg.home.join(tomted::engine::DB_FILE)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE registration_witness(since INTEGER);
+        CREATE TRIGGER capture_ready BEFORE INSERT ON launches
+        WHEN (SELECT admission FROM attempts WHERE attempt_id=NEW.attempt_id)='scheduler'
+        BEGIN INSERT INTO registration_witness VALUES ((SELECT wait_started_at FROM wait_ledger
+            WHERE attempt_id=NEW.attempt_id AND class='ready')); END;",
+    )
+    .unwrap();
     let task =
         r.d.ask(|e| {
             e.add_task(NewTask {
@@ -494,6 +505,15 @@ fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
         r.report().launches.len(),
         1,
         "unreadable review was dispatched"
+    );
+    let original: Option<i64> = db
+        .query_row("SELECT since FROM registration_witness", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        original.is_some(),
+        "Ready wait was consumed before launch registration"
     );
 }
 

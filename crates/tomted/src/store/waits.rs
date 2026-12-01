@@ -65,17 +65,27 @@ impl Store {
     pub(crate) fn schedule_tick(
         &mut self,
         ids: &BTreeSet<WorkId>,
+        preparing: &BTreeSet<AttemptId>,
         now: ObservedAt,
         cadence: NonZeroU64,
     ) -> Result<Option<WorkId>> {
         let (_, first) = self.with_ledger(|ledger| {
-            for old in ledger.snapshot().waits.keys().filter(|w| !ids.contains(*w)) {
+            let staging =
+                |w: &WorkId| w.class == WorkClass::Ready && preparing.contains(&w.attempt);
+            for old in ledger
+                .snapshot()
+                .waits
+                .keys()
+                .filter(|w| !ids.contains(*w) && !staging(w))
+            {
                 ledger.ineligible(old);
             }
             for id in ids {
                 ledger.eligible(id.clone(), now);
             }
-            rank_finish_first(ledger, now, cadence).into_iter().next()
+            tomte_core::schedule::rank_available(ledger, now, cadence, |w| !staging(w))
+                .into_iter()
+                .next()
         })?;
         Ok(first)
     }

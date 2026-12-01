@@ -95,7 +95,7 @@ values and a `required_leaves` list of exact job names. Use a trusted workflow
 that runs on the PR's test merge commit. A green run on the head alone does
 not prove which base it tested. See [the CI observer contract](docs/spec/broker.md#draft-ci-observation).
 
-With Pi and draft CI configured, serving a home also admits fresh tasks automatically once their dependencies have landed. The scheduler gives due reconciliation one turn before yielding to other eligible work. Rework and second reviews come before first reviews, which come before fresh tasks. Within a priority band the longest wait wins.
+With Pi and draft CI configured, serving a home also admits fresh tasks automatically once their dependencies have landed. The scheduler gives due reconciliation one turn before yielding to other eligible work. Rework and second reviews come before first reviews, which come before fresh tasks. Within a priority band the longest wait wins. A review whose PR cannot be read does not block a fresh task. A fresh builder keeps its wait age until its Launch registers.
 
 With Pi and draft CI configured, `tomte serve` runs an independent review of
 new Attempts while it polls CI. A standard change gets at most one repair and

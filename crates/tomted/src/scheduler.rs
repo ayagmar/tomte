@@ -181,7 +181,7 @@ fn select(
     }
     let first = e
         .store
-        .schedule_tick(&work.keys().cloned().collect(), now, CADENCE)?;
+        .schedule_tick(&work.keys().cloned().collect(), running, now, CADENCE)?;
     Ok(first.and_then(|id| work.remove(&id).map(|action| (id, action))))
 }
 
@@ -217,7 +217,6 @@ impl Scheduler {
             Action::Lane => return Ok(Some(work)),
             Action::Ready(task) => {
                 if let Some(runtime) = d.runtime.clone() {
-                    dispatched(d, work)?;
                     let daemon = d.clone();
                     self.builders.insert(
                         id.clone(),
@@ -367,5 +366,55 @@ mod tests {
             Some(ObservedAt(100))
         );
         assert_eq!(e.store.attempts(&ready).unwrap().len(), 1);
+        // The builder worker is staging: no second worker may take the turn,
+        // but neither a tick nor the loss of that worker can consume its age.
+        let staging = BTreeSet::from([queued.attempt.clone()]);
+        let next = select(
+            &mut e,
+            true,
+            true,
+            &staging,
+            &BTreeSet::new(),
+            ObservedAt(12000),
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(next.class, WorkClass::Reconcile);
+        drop(e);
+        let mut e = open();
+        e.close_orphan_attempts().unwrap();
+        assert_eq!(
+            e.store.wait_ledger().unwrap().wait_since(&queued),
+            Some(ObservedAt(100))
+        );
+        assert_eq!(tick(&mut e, 13000), queued);
+        let builder = Launch::registered(
+            LaunchId::new("builder").unwrap(),
+            queued.attempt.clone(),
+            Generation(1),
+        );
+        let mut claims = crate::store::LaunchClaims {
+            resources: [tomte_core::schedule::Resource::Heavy].into(),
+            capacity: crate::store::PermitCapacity {
+                heavy: 0,
+                browser: 0,
+            },
+            artifact_role: Some(ReviewRole::Builder),
+        };
+        assert!(
+            e.store
+                .register_launch_with(&builder, "builder.scope", "[]", &claims, 14000)
+                .is_err()
+        );
+        assert_eq!(
+            e.store.wait_ledger().unwrap().wait_since(&queued),
+            Some(ObservedAt(100))
+        );
+        claims.capacity.heavy = 1;
+        e.store
+            .register_launch_with(&builder, "builder.scope", "[]", &claims, 15000)
+            .unwrap();
+        assert_eq!(e.store.wait_ledger().unwrap().wait_since(&queued), None);
     }
 }
