@@ -61,7 +61,7 @@ file names that are not plain file names.
 
 ## The Pi adapter
 
-Configure a trusted, standalone Pi 1.7.0 executable, not a shell wrapper around an installation in your home directory. Before signaling readiness, the sandbox helper runs `pi --version` from `/` with an empty environment and checks the exact reply. This is a compatibility check, not binary authentication. Do not configure an untrusted executable. The adapter currently requires `/bin/sh`, `/usr/bin/sh` and `/bin/bash` to resolve to `/usr/bin/bash`; otherwise it cannot interpose on all shell paths and refuses the manifest.
+Configure a trusted, standalone Pi 1.7.0 executable, not a shell wrapper around an installation in your home directory. Before signaling readiness, the sandbox helper runs `pi --version` from `/` with an empty environment and checks the exact reply. The version process must exit and its stdout must close within the same ten-second budget. This is a compatibility check, not binary authentication. Do not configure an untrusted executable. The adapter currently requires `/bin/sh`, `/usr/bin/sh` and `/bin/bash` to resolve to `/usr/bin/bash`; otherwise it cannot interpose on all shell paths and refuses the manifest.
 
 Pi starts in an empty `HOME` outside `/work`. It gets only the selected provider's literal API key or OAuth entry from a private owner-supplied `auth.json`. The adapter rejects symlinks, non-regular files, group/other access and dynamic key commands. A guard removes the private agent directory on exit; daemon startup sweeps copies left by a crash. Use a dedicated credential: OAuth refreshes in a Launch are not written back to your source file.
 

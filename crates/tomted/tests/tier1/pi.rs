@@ -253,10 +253,22 @@ test -z "${TOMTE_BROKER_TOKEN:-}" && test ! -e /run/tomte/token && test ! -e /ru
 /// loosely.
 #[test]
 fn pi_launch_refuses_an_unsupported_version() {
+    assert_version_refused("echo 1.7.0-dev");
+}
+
+/// A matching reply and a successful child exit do not establish EOF if
+/// a descendant inherited stdout. The version check, not the supervisor's
+/// longer setup watchdog, must refuse the Launch and its scope must drain.
+#[test]
+fn pi_version_deadline_includes_stdout_held_after_child_exit() {
+    assert_version_refused("sleep 20 & echo 1.7.0");
+}
+
+fn assert_version_refused(version_reply: &str) {
     require_tier1();
     let tmp = TempDir::new("piv");
     let repo = fixture_repo(tmp.path());
-    let (runtime, _) = runtime(tmp.path(), &MOCK_PI.replace("echo 1.7.0", "echo 1.7.0-dev"));
+    let (runtime, _) = runtime(tmp.path(), &MOCK_PI.replace("echo 1.7.0", version_reply));
     let sup = Supervisor::new(tools(), tmp.path().join("state")).unwrap();
     let id = launch_id("Piv");
     let plan = runtime.plan(&id, GEN, ReviewRole::Reviewer).unwrap();

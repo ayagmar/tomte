@@ -52,7 +52,7 @@ pub const RUNTIME_VERSION_FLAG: &str = "--runtime-version";
 /// Budget for the runtime version check, well inside the setup timeout.
 const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Most bytes of `--version` output read.
-const VERSION_OUTPUT_MAX: u64 = 64;
+const VERSION_OUTPUT_MAX: usize = 64;
 
 /// `sandbox-exec` flag: export the broker token (see [`SandboxArgs::token_env`]).
 pub const TOKEN_ENV_FLAG: &str = "--broker-token-env";
@@ -404,9 +404,11 @@ fn version_is_plain(v: &str) -> bool {
 /// is the configured runtime); the check refuses one that is not the
 /// version this adapter was audited against, and names no agent path.
 pub fn check_runtime_version(program: &Path, version: &str) -> Result<(), HelperError> {
-    use std::io::Read as _;
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{ErrorKind, Read as _};
     use std::process::Stdio;
     let refuse = |why: String| HelperError::RuntimeVersion(why);
+    let deadline = std::time::Instant::now() + VERSION_TIMEOUT;
     let mut child = Command::new(program)
         .arg("--version")
         .env_clear()
@@ -416,37 +418,54 @@ pub fn check_runtime_version(program: &Path, version: &str) -> Result<(), Helper
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| refuse(format!("{}: {e}", program.display())))?;
-    let deadline = std::time::Instant::now() + VERSION_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+    let result = (|| {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| refuse("missing version pipe".into()))?;
+        fcntl_getfl(&stdout)
+            .and_then(|flags| fcntl_setfl(&stdout, flags | OFlags::NONBLOCK))
+            .map_err(|err| refuse(err.to_string()))?;
+        let mut out = Vec::new();
+        let mut buf = [0; VERSION_OUTPUT_MAX + 1];
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 return Err(refuse(format!(
                     "--version timed out after {VERSION_TIMEOUT:?}"
                 )));
             }
-            Err(err) => return Err(refuse(err.to_string())),
+            match stdout.read(&mut buf) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait().map_err(|err| refuse(err.to_string()))? {
+                        let printed = out.strip_suffix(b"\n").unwrap_or(&out);
+                        return if status.success() && printed == version.as_bytes() {
+                            Ok(())
+                        } else {
+                            Err(refuse(format!(
+                                "--version did not confirm {version:?} ({status})"
+                            )))
+                        };
+                    }
+                }
+                Ok(n) => {
+                    if out.len() + n > VERSION_OUTPUT_MAX {
+                        return Err(refuse("--version output too long".into()));
+                    }
+                    out.extend(buf.iter().take(n).copied());
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(e) => return Err(refuse(e.to_string())),
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
         }
-    };
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(VERSION_OUTPUT_MAX)
-            .read_to_end(&mut out)
-            .map_err(|e| refuse(e.to_string()))?;
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let printed = out.strip_suffix(b"\n").unwrap_or(&out);
-    if !status.success() || printed != version.as_bytes() {
-        return Err(refuse(format!(
-            "--version did not confirm {version:?} ({status})"
-        )));
-    }
-    Ok(())
+    result
 }
 
 /// Names the one file under [`SOCK_DIR`] the workspace shell may also
