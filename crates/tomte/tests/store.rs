@@ -121,6 +121,35 @@ fn offline_attempt_commands_keep_acknowledgement_and_charges_across_reopens() {
     );
 }
 
+#[test]
+fn rollback_cannot_make_an_older_parked_attempt_latest() {
+    use tomte_core::{attempt::AttemptEvent, ids::AttemptId};
+    let f = Fixture::new();
+    let task = first_word(&f.ok(&["task", "add", "--title", "Two parked attempts"]));
+    let mut store = tomted::store::Store::open(&f.home.join(tomted::engine::DB_FILE)).unwrap();
+    for (id, at) in [("older", 200), ("newer", 100)] {
+        let id = AttemptId::new(id).unwrap();
+        store.insert_attempt(&id, &task, at).unwrap();
+        store.set_attempt_budget(&id, 1, 0, at).unwrap();
+        store
+            .apply_attempt_event(&id, AttemptEvent::OwnerParked, at)
+            .unwrap();
+    }
+    drop(store);
+    assert!(
+        f.ok(&["status", "--offline"])
+            .contains("attempt newer: Parked")
+    );
+    assert!(
+        f.fails(&["attempt", "resume", "older", "--ack", "OwnerParked"])
+            .contains("a newer attempt owns this task")
+    );
+    assert!(
+        f.ok(&["attempt", "resume", "newer", "--ack", "OwnerParked"])
+            .contains("Active")
+    );
+}
+
 /// The CAS child paused by the wrapper.
 struct Paused {
     pid: String,

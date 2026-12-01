@@ -24,7 +24,7 @@ impl Store {
     }
 
     pub(crate) fn is_latest_attempt(&self, id: &AttemptId) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT attempt_id=?1 FROM attempts WHERE task_id=(SELECT task_id FROM attempts WHERE attempt_id=?1) ORDER BY created_at DESC,rowid DESC LIMIT 1",[id.as_str()],|r|r.get(0))?)
+        Ok(self.conn.query_row("SELECT attempt_id=?1 FROM attempts WHERE task_id=(SELECT task_id FROM attempts WHERE attempt_id=?1) ORDER BY rowid DESC LIMIT 1",[id.as_str()],|r|r.get(0))?)
     }
 
     pub(crate) fn scheduler_owned(&self, id: &AttemptId) -> Result<bool> {
@@ -43,11 +43,11 @@ impl Store {
         )?)
     }
 
-    /// `task_id`'s Attempts, newest first.
+    /// `task_id`'s Attempts in reverse insertion order, independent of clock rollback.
     pub fn attempts(&self, task_id: &str) -> Result<Vec<AttemptId>> {
         let mut stmt = self.conn.prepare(
             "SELECT attempt_id FROM attempts WHERE task_id = ?1
-             ORDER BY created_at DESC, rowid DESC",
+             ORDER BY rowid DESC",
         )?;
         let ids = stmt
             .query_map([task_id], |r| r.get::<_, String>(0))?
