@@ -9,6 +9,21 @@ tests: `crates/tomted/tests/broker.rs` (Scenarios 7 and 9, any host) and
 `crates/tomted/tests/tier1/broker.rs` (Scenarios 6 and 10 inside real
 Launches).
 
+## Draft CI observation
+
+`[forge.draft_ci]` selects one GitHub Actions workflow ID, its check suite's
+app ID, and the required job names. The observer verifies the PR's test merge
+commit has exactly the candidate base and head as parents, in that order.
+It reads jobs for the latest `(run_number, run_attempt)` on that commit.
+A head-only run, a missing required job, or an ambiguous job name cannot pass.
+A partial API page or a transport error aborts that poll.
+
+A trusted workflow can distinguish an intentional draft refusal by running a
+job named `tomte-draft-policy-refused` to success only on that condition. The
+PR must be a draft, `tomte-landing-gate` must be the sole failing job, and
+all other jobs must have succeeded. Required leaves still take precedence.
+Neither job logs nor PR text can attest to a refusal.
+
 ## Submission
 
 A Launch calls its broker socket with the verb `submit:<commit-oid>`

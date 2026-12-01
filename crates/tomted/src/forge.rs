@@ -20,6 +20,8 @@ use tomte_core::intent::{IntentTarget, PrLookup};
 
 use crate::error::{Error, Result, io_at};
 
+mod draft_ci;
+
 /// Largest response body read.
 const MAX_BODY: u64 = 4 << 20;
 /// PRs asked for per lookup. A full page means the lookup may be incomplete,
@@ -106,10 +108,14 @@ pub struct PullRequest {
     pub base_branch: BranchName,
     /// The head commit (at merge time, once merged).
     pub head: Oid,
+    /// Current base tip, not evidence that a CI run tested it.
+    pub base: Option<Oid>,
     /// The description.
     pub body: String,
     /// Open, as opposed to closed or merged.
     pub open: bool,
+    /// Explicit draft status, absent on older forge responses.
+    pub draft: Option<bool>,
     /// Merged.
     pub merged: bool,
     /// The commit the merge produced, once merged.
@@ -314,12 +320,18 @@ fn parse_pull(value: &Value) -> Result<PullRequest, ForgeError> {
         head_branch: BranchName::new(text(&["head", "ref"])?).map_err(|_| malformed("head"))?,
         base_branch: BranchName::new(text(&["base", "ref"])?).map_err(|_| malformed("base"))?,
         head: Oid::parse(&text(&["head", "sha"])?).map_err(|_| malformed("head sha"))?,
+        base: field(&["base", "sha"])
+            .and_then(Value::as_str)
+            .map(Oid::parse)
+            .transpose()
+            .map_err(|_| malformed("base sha"))?,
         body: field(&["body"])
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
         open: text(&["state"])? == "open",
         merged,
+        draft: field(&["draft"]).and_then(Value::as_bool),
         merge_commit,
     })
 }
@@ -369,6 +381,20 @@ pub fn observe_change(
     change: &ChangeState,
     observed_at: ObservedAt,
 ) -> Result<Option<ChangeEvent>, ForgeError> {
+    if change.is_terminal() {
+        return Ok(None);
+    }
+    let Some(candidate) = change.candidate() else {
+        return Ok(None);
+    };
+    observed_pull(change, forge.pull(candidate.pr_number)?, observed_at)
+}
+
+pub(crate) fn observed_pull(
+    change: &ChangeState,
+    pr: PullRequest,
+    observed_at: ObservedAt,
+) -> Result<Option<ChangeEvent>, ForgeError> {
     let last_head = match change {
         ChangeState::OpenPrepared(candidate) => &candidate.pr_head_oid,
         ChangeState::StaleSuperseded { observed_head, .. } => observed_head,
@@ -380,7 +406,6 @@ pub fn observe_change(
     let Some(candidate) = change.candidate() else {
         return Ok(None);
     };
-    let pr = forge.pull(candidate.pr_number)?;
     if pr.repo != candidate.repo || pr.number != candidate.pr_number {
         return Err(ForgeError::Malformed(format!(
             "asked for {} {}, got {} {}",
@@ -405,6 +430,18 @@ pub fn observe_change(
     }
     if !pr.open {
         return Ok(Some(ChangeEvent::ForgeObservedClosed));
+    }
+    if candidate.target_ref.as_str() != format!("refs/heads/{}", pr.base_branch) {
+        return Err(ForgeError::Malformed("PR was retargeted".into()));
+    }
+    let base = pr
+        .base
+        .ok_or_else(|| ForgeError::Malformed("missing base.sha".into()))?;
+    // Invalidate the admission before accepting a matching replacement-head poll.
+    if base != candidate.target_base_oid {
+        return Ok(Some(ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: base,
+        }));
     }
     Ok((&pr.head != last_head).then_some(ChangeEvent::ForgeObservedHeadMoved(pr.head)))
 }

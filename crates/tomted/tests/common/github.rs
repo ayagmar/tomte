@@ -59,6 +59,7 @@ pub struct MockPr {
 
 #[derive(Debug)]
 struct State {
+    resources: BTreeMap<String, Value>,
     prs: Vec<MockPr>,
     posts: u32,
     requests: u32,
@@ -83,6 +84,7 @@ impl MockGitHub {
             url: format!("http://{}", listener.local_addr().unwrap()),
             remote: remote.to_owned(),
             state: Arc::new(Mutex::new(State {
+                resources: BTreeMap::new(),
                 prs: Vec::new(),
                 posts: 0,
                 requests: 0,
@@ -102,6 +104,14 @@ impl MockGitHub {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn resource(&self, path: &str, json: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .resources
+            .insert(format!("/repos/{REPO}/{path}"), json);
     }
 
     pub fn set_mode(&self, mode: CreateMode) {
@@ -165,7 +175,9 @@ impl MockGitHub {
         let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let base = format!("/repos/{REPO}/pulls");
+        let resource = self.state.lock().unwrap().resources.get(target).cloned();
         let (status, reply) = match (method, path.strip_prefix(&base)) {
+            ("GET", _) if let Some(resource) = resource => (200, resource),
             ("POST", Some("")) => match self.create(&body) {
                 Some(answer) => answer,
                 None => return,
@@ -264,7 +276,7 @@ impl MockGitHub {
             "title": "t",
             "body": pr.body,
             "head": {"ref": pr.head_ref, "sha": head},
-            "base": {"ref": pr.base_ref, "repo": {"full_name": REPO}},
+            "base": {"ref": pr.base_ref, "sha": branch_head(&self.remote, &pr.base_ref), "repo": {"full_name": REPO}},
         }))
     }
 }

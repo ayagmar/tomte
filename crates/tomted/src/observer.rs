@@ -21,10 +21,67 @@ pub fn observe(daemon: &Daemon) -> Vec<String> {
         Ok(open) => open,
         Err(err) => return vec![format!("observer: {err}")],
     };
-    observe_with(broker.forge(), open, |op, event| {
-        let (op, event) = (op.clone(), event.clone());
-        daemon.ask(move |e| e.record_change(&op, &event))
-    })
+    let mut lines = Vec::new();
+    for (op, change) in open {
+        let forge = broker.forge();
+        let now = now_ms();
+        let Some(candidate) = change.state().candidate() else {
+            continue;
+        };
+        let pr = match forge.pull(candidate.pr_number) {
+            Ok(pr) => pr,
+            Err(err) => {
+                lines.push(format!("change of {op}: forge poll failed: {err}"));
+                continue;
+            }
+        };
+        let result = match forge::observed_pull(change.state(), pr.clone(), ObservedAt(now)) {
+            Ok(Some(event)) => {
+                let key = op.clone();
+                daemon.ask(move |e| {
+                    if e.store().change(&key)?.as_ref() != Some(&change) {
+                        return Ok(None);
+                    }
+                    e.record_change(&key, &event)
+                        .map(|c| Some(change_label(c.state())))
+                })
+            }
+            Ok(None) => {
+                if let (Some(policy), Some(binding)) = (
+                    &daemon.draft_ci,
+                    tomte_core::evidence::EvidenceBinding::current(&change),
+                ) {
+                    match forge.draft_ci_for_pull(
+                        pr,
+                        &binding,
+                        candidate.target_ref.as_str(),
+                        policy,
+                    ) {
+                        Ok(obs) => daemon.ask(move |e| {
+                            e.store.record_ci_observation(&obs, now)?;
+                            Ok(None)
+                        }),
+                        Err(err) => {
+                            lines.push(format!("draft CI of {op}: {err}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => {
+                lines.push(format!("change of {op}: forge poll failed: {err}"));
+                continue;
+            }
+        };
+        match result {
+            Ok(Some(label)) => lines.push(format!("change of {op}: {label}")),
+            Ok(None) => {}
+            Err(err) => lines.push(format!("change of {op}: {err}")),
+        }
+    }
+    lines
 }
 
 /// One pass over `open` Changes, recording each event through `record`.

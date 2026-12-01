@@ -350,6 +350,109 @@ fn scenario_7b_absent_or_ambiguous_lookup_stays_unknown() {
     }
 }
 
+/// A green run on the wrong pair, from the wrong workflow, or missing a
+/// required job must never certify the candidate.
+#[test]
+fn draft_ci_requires_verified_parents_workflow_and_complete_jobs() {
+    use serde_json::json;
+    use tomte_core::evidence::{DraftCiPolicy, DraftCiVerdict, EvidenceBinding, EvidenceVerdict};
+    let fx = Fixture::new("lanes", SLOW, SLOW);
+    let head = commit(&fx.work, "feature.txt", "new\n");
+    let push = reply_op(&fx.submit(&head), "push");
+    let candidate = fx.broker.candidate_evaluated(&push).unwrap();
+    let change = Change::drafting()
+        .apply(&ChangeEvent::PrCreated(candidate.clone()))
+        .unwrap();
+    let b = EvidenceBinding::current(&change).unwrap();
+    let base = b.base_oid.as_str();
+    let merge = "cccccccccccccccccccccccccccccccccccccccc";
+    let policy = DraftCiPolicy {
+        producer: "4".into(),
+        workflow: "2".into(),
+        required_leaves: vec!["test".into()],
+    };
+    let verdict = || {
+        fx.broker
+            .forge()
+            .draft_ci(&b, candidate.target_ref.as_str(), &policy)
+            .unwrap()
+            .compile(&policy)
+            .verdict()
+    };
+    let ci = EvidenceVerdict::DraftCi;
+    let runs = format!("actions/workflows/2/runs?head_sha={merge}&per_page=100");
+    let run = |workflow, gate| json!({"workflow_runs":[{"id":7,"workflow_id":workflow,"check_suite_id":8,"repository":{"full_name":b.repo.as_str()},"head_sha":merge,"run_number":6,"run_attempt":3,"status":"completed","conclusion":gate}],"total_count":1});
+    let job = |name, conclusion| json!({"name":name,"status":"completed","conclusion":conclusion,"run_attempt":3,"run_id":7,"head_sha":merge});
+    let jobs = |items: Vec<serde_json::Value>| {
+        fx.github.resource(
+            "actions/runs/7/attempts/3/jobs?per_page=100",
+            json!({"total_count":items.len(),"jobs":items}),
+        )
+    };
+    fx.github.resource("pulls/1",json!({"number":1,"state":"open","draft":true,"head":{"ref":"pr","sha":head.as_str()},"base":{"ref":"main","sha":base,"repo":{"full_name":b.repo.as_str()}},"merge_commit_sha":merge}));
+    let parents = |base| {
+        fx.github.resource(
+            &format!("commits/{merge}"),
+            json!({"sha":merge,"parents":[{"sha":base},{"sha":head.as_str()}]}),
+        )
+    };
+    parents(head.as_str());
+    assert_eq!(verdict(), ci(DraftCiVerdict::Unknown));
+    parents(base);
+    fx.github.resource(&runs, run(1, "success"));
+    assert_eq!(verdict(), ci(DraftCiVerdict::Unknown));
+    fx.github.resource(&runs, run(2, "success"));
+    fx.github.resource(
+        "check-suites/8",
+        json!({"id":8,"app":{"id":4},"head_sha":merge}),
+    );
+    jobs(vec![]);
+    assert_eq!(verdict(), ci(DraftCiVerdict::Unknown));
+    jobs(vec![job("test", "success")]);
+    assert_eq!(verdict(), ci(DraftCiVerdict::Pass));
+    fx.github.resource(&runs, run(2, "failure"));
+    for (leaf, expected) in [
+        ("success", DraftCiVerdict::DraftPolicyRefused),
+        ("failure", DraftCiVerdict::LeafFailure),
+    ] {
+        jobs(vec![
+            job("test", leaf),
+            job("tomte-draft-policy-refused", "success"),
+            job("tomte-landing-gate", "failure"),
+        ]);
+        assert_eq!(verdict(), ci(expected));
+    }
+}
+
+#[test]
+fn base_only_push_advances_epoch_without_changing_pr_head() {
+    let fx = Fixture::new("base", SLOW, SLOW);
+    let head = commit(&fx.work, "feature.txt", "new\n");
+    let push = reply_op(&fx.submit(&head), "push");
+    let candidate = fx.broker.candidate_evaluated(&push).unwrap();
+    let change = Change::drafting()
+        .apply(&ChangeEvent::PrCreated(candidate))
+        .unwrap();
+    git(
+        &fx.work,
+        &[
+            "push",
+            fx.remote.to_str().unwrap(),
+            &format!("{head}:refs/heads/main"),
+        ],
+    );
+    let event = forge::observe_change(fx.broker.forge(), change.state(), ObservedAt(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event,
+        ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: head.clone()
+        }
+    );
+    assert!(change.apply(&event).unwrap().epoch() > change.epoch());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Merge {
     Matching,
