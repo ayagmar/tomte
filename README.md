@@ -3,8 +3,10 @@
 Tomte (`tomte`, alias `tm`) is an evidence-driven change authorization engine
 that employs coding agents. It is pre-release: `0.0.1` is Slice 1, a durable,
 sandboxed, crash-recoverable single-task flow that ends in a PR a human
-lands. See [docs/plan/s1.md](docs/plan/s1.md);
-releases are described in [docs/release.md](docs/release.md).
+lands. The [Slice 1 plan](docs/plan/s1.md) covers that flow. The
+[Slice 2 plan](docs/plan/s2.md) adds independent review, draft CI and bounded
+rework. See the [S2 engine acceptance results](docs/spec/s2-acceptance.md)
+for the tested failure cases and [release notes](docs/release.md) for packaging.
 
 ## Install
 

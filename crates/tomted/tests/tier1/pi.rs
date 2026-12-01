@@ -245,6 +245,33 @@ test -z "${TOMTE_BROKER_TOKEN:-}" && test ! -e /run/tomte/token && test ! -e /ru
             .exists()
     );
     assert_eq!(units_left(&scope.launch), "");
+
+    // The same working runtime must refuse a later Launch if the source
+    // credential permissions change. No second scope may be registered.
+    fs::set_permissions(
+        tmp.path().join("auth.json"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let err = daemon
+        .review(
+            &AttemptId::new("review-attempt").unwrap(),
+            Generation(8),
+            "Retry",
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("must not be readable by group or others"),
+        "{err}"
+    );
+    let db =
+        rusqlite::Connection::open(tmp.path().join("state").join(tomted::engine::DB_FILE)).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM launches", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 /// A `pi` binary that is not the audited release is refused inside the

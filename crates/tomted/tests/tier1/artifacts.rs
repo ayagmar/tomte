@@ -65,7 +65,8 @@ fn failed_stage_and_live_predecessor_never_publish_a_successor() {
         sup.prepare(launch).unwrap()
     };
     let fail = launch_id("fail");
-    let prepared = successor(&fail, "exit 99");
+    let prepared = successor(&fail, "touch /work/spawned");
+    let sentinel = prepared.manifest().dirs().work.join("spawned");
     let collision = prepared
         .manifest()
         .dirs()
@@ -75,6 +76,17 @@ fn failed_stage_and_live_predecessor_never_publish_a_successor() {
     assert!(prepared.stage_artifacts(b"not active").is_err());
     assert_eq!(fs::read_to_string(collision).unwrap(), "do not replace");
     assert_eq!(active(), a.as_str());
+    assert!(!sentinel.exists());
+    assert_eq!(units_left(&fail), "");
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM launches WHERE launch_id=?1",
+            [fail.as_str()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
     let b_prepared = successor(&b, "exit 99").stage_artifacts(b"staged").unwrap();
     let b_report = b_prepared.manifest().dirs().sock.join(names.report);
     assert!(b_prepared.spawn().is_err());
