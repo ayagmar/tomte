@@ -7,6 +7,8 @@ lands. The [Slice 1 plan](docs/plan/s1.md) covers that flow. The
 [Slice 2 plan](docs/plan/s2.md) adds independent review, draft CI and bounded
 rework. See the [S2 engine acceptance results](docs/spec/s2-acceptance.md)
 for the tested failure cases and [release notes](docs/release.md) for packaging.
+The [S3 shift admission rules](docs/spec/state-machines.md#7-shift-admission-s3-02)
+are implemented in `tomte-core`; the daemon does not yet run unattended shifts.
 
 ## Install
 

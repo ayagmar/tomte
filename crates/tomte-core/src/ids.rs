@@ -7,6 +7,24 @@ use core::fmt;
 
 pub use crate::record::InvalidId;
 
+// Persistence must go through the same parser as live input.
+macro_rules! text_serde {
+    ($ty:ident, $parse:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let text = <String as serde::Deserialize>::deserialize(d)?;
+                $parse(&text)
+                    .map_err(|_| serde::de::Error::custom(concat!("invalid ", stringify!($ty))))
+            }
+        }
+    };
+}
+
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -103,6 +121,14 @@ impl Oid {
         &self.0
     }
 }
+
+text_serde!(Oid, Oid::parse);
+string_id!(TaskId);
+text_serde!(TaskId, TaskId::new);
+text_serde!(LaunchId, LaunchId::new);
+string_id!(HostId);
+string_id!(CauseKey);
+string_id!(BootId);
 
 impl fmt::Display for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

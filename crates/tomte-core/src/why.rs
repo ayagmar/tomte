@@ -122,6 +122,7 @@ pub enum OwnerAction {
 /// Something that moves an entity out of its current state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wake {
+    ShiftObservation(&'static str),
     /// The dispatch gate at the atomic ordering point.
     DispatchGate,
     /// An authoritative response to the dispatch (or its timeout).
@@ -172,6 +173,7 @@ pub enum Wake {
 /// holds the wording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
+    Shift(ShiftReason),
     /// Intent journaled, not yet dispatched.
     AwaitingDispatch,
     /// Intent journaled at the ordering point; the effect may be under way.
@@ -259,6 +261,22 @@ pub enum Reason {
     PermitBlocked(PermitRefusal),
     /// Eligible work, ordered by Finish-First.
     FinishFirst(WorkClass),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum ShiftReason {
+    Dag(crate::task_graph::DagBlock),
+    Path(crate::task_graph::PathBlock),
+    Host(crate::shift::HostBlock),
+    DecisionOpen(crate::shift::BootInstant),
+    DecisionExpired,
+    DecisionAnswered,
+    DecisionCancelled,
+    IncidentOpen,
+    IncidentAcknowledged,
+    IncidentResolved,
+    Unresolved(crate::shift::IncidentKind),
+    Review(crate::seat_review::RoundStatus),
 }
 
 /// One node of the explanation tree.
@@ -752,6 +770,139 @@ impl Why {
         )
     }
 
+    pub fn decision(entity: Entity, decision: &crate::shift::Decision) -> Self {
+        use crate::shift::Decision;
+        Self::shift(
+            entity,
+            match decision {
+                Decision::Open { deadline, .. } => ShiftReason::DecisionOpen(deadline.clone()),
+                Decision::Answered { .. } => ShiftReason::DecisionAnswered,
+                Decision::Cancelled => ShiftReason::DecisionCancelled,
+                Decision::ExpiredDefaulted(_) => ShiftReason::DecisionExpired,
+            },
+        )
+    }
+
+    pub fn incident(entity: Entity, incident: &crate::shift::Incident) -> Self {
+        use crate::shift::Incident;
+        let reason = match incident {
+            Incident::Open { .. } => ShiftReason::IncidentOpen,
+            Incident::Acknowledged { .. } => ShiftReason::IncidentAcknowledged,
+            Incident::Resolved { .. } => ShiftReason::IncidentResolved,
+        };
+        let mut node = Self::shift(entity.clone(), reason);
+        if let Some(hazard) = incident.unresolved_hazard() {
+            node.blocked_by
+                .push(Self::shift(entity, ShiftReason::Unresolved(hazard.clone())));
+        }
+        node
+    }
+
+    /// A shift guard can be a child of any affected Attempt's explanation.
+    pub fn shift(entity: Entity, reason: ShiftReason) -> Self {
+        use crate::{
+            seat_review::RoundStatus,
+            shift::{HostBlock, IncidentKind},
+            task_graph::{DagBlock, PathBlock},
+        };
+        use Consumer::{
+            AuthoritativeReconciler, ForgeObserver, Owner, OwningAttempt, Scheduler, StopSupervisor,
+        };
+        let (state, consumer, wake) = match &reason {
+            ShiftReason::Dag(
+                DagBlock::Cycle
+                | DagBlock::Stale(_)
+                | DagBlock::Missing(_)
+                | DagBlock::Unindexed(_),
+            ) => (
+                "InvalidGraph",
+                Scheduler,
+                Some("task ref or reconciled index changes"),
+            ),
+            ShiftReason::Dag(DagBlock::AliasedRoot(_)) => (
+                "AliasedRoot",
+                Owner,
+                Some("declare the canonical Git tree path"),
+            ),
+            ShiftReason::Dag(DagBlock::Dependency(_)) => (
+                "DependencyBlocked",
+                ForgeObserver,
+                Some("matching landing and builder base ancestry"),
+            ),
+            ShiftReason::Path(PathBlock::EarlierTicket(_) | PathBlock::Ineligible) => {
+                ("TicketBlocked", Scheduler, Some("eligible queue changes"))
+            }
+            ShiftReason::Path(PathBlock::Reserved(_)) => (
+                "PathConflict",
+                StopSupervisor,
+                Some("confirmed release of the conflicting grant"),
+            ),
+            ShiftReason::Host(HostBlock::Active(..)) => {
+                ("Cordoned", Scheduler, Some("the named cause clears"))
+            }
+            ShiftReason::Host(HostBlock::Unknown) => {
+                ("Unknown", Scheduler, Some("fresh healthy telemetry"))
+            }
+            ShiftReason::Host(HostBlock::Hazard(h)) | ShiftReason::Unresolved(h) => match h {
+                IncidentKind::ReapUnconfirmed(_) => (
+                    "UnresolvedHazard",
+                    StopSupervisor,
+                    Some("scope confirmed gone"),
+                ),
+                IncidentKind::OutcomeUnknown(_) => (
+                    "UnresolvedHazard",
+                    AuthoritativeReconciler,
+                    Some("observer settlement"),
+                ),
+                IncidentKind::Other(_) => ("Incident", Owner, Some("operator resolution")),
+            },
+            ShiftReason::DecisionOpen(_) => (
+                "Open",
+                Owner,
+                Some("owner answer, cancellation, deadline or continuity loss"),
+            ),
+            ShiftReason::DecisionAnswered => ("Answered", OwningAttempt, None),
+            ShiftReason::DecisionCancelled => ("Cancelled", OwningAttempt, None),
+            ShiftReason::IncidentOpen => ("Open", Owner, Some("operator acknowledgement")),
+            ShiftReason::IncidentAcknowledged => {
+                ("Acknowledged", Owner, Some("guarded resolution"))
+            }
+            ShiftReason::IncidentResolved => ("Resolved", Owner, None),
+            ShiftReason::DecisionExpired => ("ExpiredDefaulted", OwningAttempt, None),
+            ShiftReason::Review(RoundStatus::Disagreement | RoundStatus::Changes(_)) => (
+                "ChangesRequested",
+                OwningAttempt,
+                Some("guarded rework or park"),
+            ),
+            ShiftReason::Review(RoundStatus::InfraFault(_)) => {
+                ("InfraFault", Owner, Some("investigate reviewer launch"))
+            }
+            ShiftReason::Review(RoundStatus::Waiting(_)) => {
+                ("WaitingForSeat", OwningAttempt, Some("frozen seat reports"))
+            }
+            ShiftReason::Review(RoundStatus::CiWaiting | RoundStatus::CiBlocked(_)) => (
+                "WaitingForCi",
+                ForgeObserver,
+                Some("current Draft CI observation"),
+            ),
+            ShiftReason::Review(RoundStatus::Stale) => {
+                ("Stale", Scheduler, Some("admit current candidate"))
+            }
+            ShiftReason::Review(RoundStatus::Passed) => (
+                "Passed",
+                ForgeObserver,
+                Some("candidate or evidence changes"),
+            ),
+        };
+        leaf(
+            entity,
+            state,
+            Reason::Shift(reason),
+            consumer,
+            wake.into_iter().map(Wake::ShiftObservation).collect(),
+        )
+    }
+
     pub fn finish_first(work: &WorkId) -> Self {
         leaf(
             Entity::Attempt(work.attempt.clone()),
@@ -867,6 +1018,7 @@ impl fmt::Display for OwnerAction {
 impl fmt::Display for Wake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ShiftObservation(text) => f.write_str(text),
             Self::DispatchGate => f.write_str("dispatch gate (refused if the launch is fenced)"),
             Self::AuthoritativeResponse => {
                 f.write_str("authoritative response; a timeout makes the outcome unknown")
@@ -1134,6 +1286,7 @@ impl fmt::Display for Reason {
                 PermitRefusal::NoReservation => "scope has no durable reservation",
                 PermitRefusal::NotSpawnable => "scope is not eligible to spawn",
             }),
+            Self::Shift(reason) => write!(f,"{reason:?}"),
             Self::FinishFirst(class) => f.write_str(match class {
                 WorkClass::Reconcile => "reconciliation due before new work",
                 WorkClass::Rework => "older eligible rework before first review",

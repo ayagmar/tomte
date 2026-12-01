@@ -100,7 +100,7 @@ pub struct DraftCiObservation {
     pub gate: CiGate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DraftCiVerdict {
     Unknown,
     Pass,
@@ -163,7 +163,7 @@ pub enum ReviewRole {
     Reviewer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReviewVerdict {
     Unknown,
     Pass,
@@ -228,7 +228,7 @@ impl ReviewObservation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceVerdict {
     DraftCi(DraftCiVerdict),
     Review(ReviewVerdict),

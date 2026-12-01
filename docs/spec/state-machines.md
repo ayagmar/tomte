@@ -399,3 +399,53 @@ Attempt children: `DrainingLaunch` lists non-terminal Launches (and unresolved i
 The tree is deterministic: the same inputs give the same tree, and nothing reads a clock.
 
 S2 adds structured `EvidenceJoin`, `ReviewRound`, `BudgetBlocked`, `PermitBlocked` and `FinishFirst` reasons. `Why` constructors consume the compiled verdict, round state or typed refusal, rather than recomputing their guards. Evidence wakes on observations, reconciliation or owner action; permit blocks wake on authoritative occupancy or capacity release; eligible work wakes on dispatch.
+
+## 7. Shift admission (S3-02)
+
+[ShiftSafety](tla/ShiftSafety.tla) and its [TLC results](tla/README.md) cover the guards below. These are domain rules, not new daemon commands. The caller supplies trusted Git, broker, forge and supervisor observations from one admission snapshot. S3-05 must commit the grant, quota, permits, budget and launch intent together. A local `Ok` is not permission to spawn before that commit.
+
+### DAG, paths and FIFO
+
+| Event | Guard and result | Refusal and wake |
+|---|---|---|
+| Reconcile Git specs and index | Every key, OID, dependency and declaration agrees. Remove roots until the graph is empty. Keep the immutable Git snapshot. | Missing ref or dependency, unindexed task, stale row, or cycle: scheduler waits for a ref edit or rebuilt index. |
+| Evaluate task against builder base | Each prerequisite's exact `(task, spec_oid)` has a human forge observation and `LandedMatchingCandidate` on this repo and target. The resulting **landed SHA**, not necessarily the PR head, must be the base or its ancestor. No prerequisites means no landing guard. Reject a declared root below a symlink entry in the base's Git tree (`AliasedRoot`); wake on a corrected declaration or new base. | Missing task, any other Change state, automated/unknown actor, wrong target/base/revision or absent proof blocks. Wake on a new base, landing or reconciliation. |
+| Rank a lane | From eligible waits, choose one Finish-First turn with a known Product or Maintenance lane and positive remaining quota for it. | Missing or full quota takes no turn. Recompute after each grant or quota change. |
+| Consider a ticket | Supply all currently eligible contenders, in arrival order, after checking the other non-path guards. Remove absent, already held and superseded contenders; retain existing eligible FIFO order and append newcomers. A prior ticket blocks only conflicting paths. | `Ineligible`, `EarlierTicket(task)` or `Reserved(task)`. Scheduler wakes on eligibility, queue change or confirmed release. Persist the updated queue even when a contender must wait. |
+| Grant | No earlier conflicting ticket, no held overlapping paths, no reuse of a held launch. Consume the ticket and reserve the whole set for the scope. Pin base and all task revisions. Later Git edits do not rewrite that grant. | Restore queue **and held grants** before ranking after restart. Re-evaluate eligibility; serialized queue entries alone prove nothing. |
+| Release | Same launch and generation; permit table confirms the scope drained. | Missing, foreign or undrained scope: retain grant, including across park, acknowledgement and timeout. Stop supervisor wakes on confirmed absence. |
+| Broker accepts full tree diff | Every changed entry, including source **and** destination of a rename, equals or descends from a declared root. Empty declarations cover the repository and conflict with every grant. | Any path outside the set refuses the whole diff. Wake on corrected candidate. The broker supplies Git tree components, never follows a worktree symlink or substitutes a builder list. Unrepresentable paths or aliases must fail before calling the checker. |
+
+A root is a nonempty repo-relative path with no `.` or `..` components, empty components, NUL or backslash. `src` conflicts with `src/lib` but not `src2`. Checks apply when decoding paths from storage too.
+
+### Decisions and incidents (`shift.rs`)
+
+| From | Event and guard | Result / wake |
+|---|---|---|
+| `Decision::Open` | Answer(choice, rationale) or Cancel before the same-boot deadline, with continuity known | `Answered` or `Cancelled`. A timer tick here refuses `NotDue`; wait for owner action or deadline. |
+| `Open` | **Any** event at or after deadline, boot mismatch, or no continuous clock reading | `ExpiredDefaulted(ParkAttempt)` **and** the park effect. Persist both in one transaction. An answer cannot win this race. Use the Attempt's guarded resume separately. |
+| Answered, Cancelled, ExpiredDefaulted | Any event | `Terminal`; no repeated park or other effect. |
+| `Incident::Open(severity, kind/entity)` | Acknowledge(note) | `Acknowledged` retains severity and affected entity. A direct resolve refuses `NotAcknowledged`. Owner wakes on notification. |
+| `Acknowledged` | Resolve(resolution) | `ReapUnconfirmed(scope)` requires that exact scope drained. `OutcomeUnknown(op)` requires the same intent observed applied or observed not applied, not owner resolution. `Other(task)` needs no external proof. Missing proof refuses; wake on reap or authoritative settlement. A second ack refuses `NotOpen`. |
+| `Resolved` | Any event | `Terminal`. No further wake. |
+
+Both open and acknowledged hazards block affected admissions. Clearing a host cause does not resolve an incident. Resolving an incident does not itself release a path reservation.
+
+### HostCordon (`shift.rs`)
+
+One `HostCordon` owns one immutable host ID. Each `(capability, cause key)` has its own entry. Assert inserts or updates only that entry. Clear removes only that entry: manual causes on explicit clear, cooldown causes on a fresh healthy sample **after assertion**, sampled at or after the same-boot cooldown deadline. An absent key or insufficient observation changes nothing. After reboot the monitor must reassess a cooldown and establish its deadline on the new boot; old elapsed times are incomparable.
+
+Telemetry starts `Unknown`. Observe takes a healthy host sample with boot, elapsed time and sequence. A future or wrong-boot sample invalidates telemetry. Same-boot duplicate or older sequences and older elapsed times do not replace it. Restart, missing telemetry or continuity loss invalidates the observation, retaining causes and the last sample key. Admission checks freshness against the caller's current boot and maximum age. Missing, stale or discontinuous observations enter `Unknown` and block until a new healthy sample. Otherwise an unresolved affected hazard or any cause on `All` or a required capability blocks. None of these checks accepts a budget event. The monitor wakes on a new sample, cause change or hazard settlement, not simply the passage of cooldown time.
+
+### Frozen seat review (`seat_review.rs`)
+
+| Event | Guard / transition | Refused or wake |
+|---|---|---|
+| Admit round | Open current Change; freeze Primary for Single, Primary and Secondary for Dual. Both assignments bind to the candidate, have reviewer roles and nonempty workspaces. Dual requires different launch IDs, seat numbers and workspaces. | Stale candidate or wrong assignments/policy. No policy change event exists on an admitted round. |
+| Report to a waiting seat | Current compiled evidence matches frozen repo, PR, head, base, epoch, seat, launch and generation. `Pass` records Pass; `Findings` records Changes. | Foreign, stale, builder or unknown evidence cannot fill a seat. Wake on authenticated report. |
+| Supervisor reports launch failure | Exact assigned scope; record InfraFault, not Changes. | Wrong scope or seat refuses. Investigate launch; no rework debit. |
+| Replay seat result | Same operation, seat and result is a no-op. | Different result or operation on a filled seat, or reuse of the operation by another seat, refuses. |
+| Compile join | Stale Change blocks first. Any Changes blocks, including a Pass/Changes disagreement. Next, any InfraFault blocks. Otherwise every frozen seat and the current exact CI lane must pass. | Missing seat or CI waits. Superseded or wrong CI binding, unknown CI, gate or leaf failure and draft-policy refusal do not pass this shift join. Recompute on CI observation, report or Change movement; never reuse a cached pass on a new epoch. |
+| Debit rework | Current candidate, frozen seat and the operation that actually recorded its Changes verdict. Apply the existing Attempt budget's epoch/op acceptance. | Other seats, ops, verdicts and candidates cannot debit. Identical replay spends nothing; a second op that epoch or exhausted budget refuses. Wake on guarded rework or owner park, not a second charge. |
+
+S3-03 persists the frozen assignments, operations and budget; S3-05 drains obsolete scopes before dispatch. `OutcomeReceipt` is the serializable summary for a parked, succeeded or exhausted Attempt. It is not evidence of landing or authority to resume.
