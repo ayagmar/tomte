@@ -489,11 +489,15 @@ pub fn workspace_shell(args: impl IntoIterator<Item = OsString>) -> HelperError 
         return err;
     }
     let mut cmd = Command::new(REAL_SHELL);
+    // Inherit the actual cwd (not $PWD) for nested shells. Only a shell
+    // entering from the agent directory or outside /work needs a chdir.
+    if !std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(WORK_DIR)) {
+        cmd.current_dir(WORK_DIR);
+    }
     cmd.arg0("bash")
         .args(args)
-        .current_dir(WORK_DIR)
         .env("HOME", WORK_DIR)
-        .env("PWD", WORK_DIR)
+        .env_remove("PWD")
         .env_remove("PI_CODING_AGENT_DIR");
     HelperError::Exec(cmd.exec())
 }

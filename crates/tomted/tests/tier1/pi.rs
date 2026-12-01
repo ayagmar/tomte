@@ -166,6 +166,7 @@ fn pi_launch_keeps_credentials_from_workspace_commands() {
         "spoofed_argv0_still_a_shell",
         "sh_confined",
         "shell_writes_work",
+        "nested_shell_relative_write",
     ]
     .map(str::to_owned)
     .to_vec();

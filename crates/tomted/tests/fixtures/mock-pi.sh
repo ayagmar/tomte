@@ -58,6 +58,7 @@ kill -0 $$; r shell_signals_itself $?
 [ "$(exec -a notbash /usr/bin/bash -c "echo hi")" = hi ]; r spoofed_argv0_still_a_shell $?
 [ "$(/bin/sh -c "cat /run/tomte-agent/auth.json 2>/dev/null; echo end")" = end ]; r sh_confined $?
 echo w >/work/inner-write && [ "$(cat /work/inner-write)" = w ]; r shell_writes_work $?
+(mkdir -p subproject && cd subproject && PWD=/work /bin/sh -c "echo nested > relative.txt" && test -f relative.txt && test ! -e ../relative.txt); r nested_shell_relative_write $?
 while IFS= read -r q; do
   [ ! -e "$q" ]; r "shell_no_host_path:$q" $?
 done </work/host-paths.txt
