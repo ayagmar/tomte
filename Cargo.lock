@@ -717,7 +717,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tomte"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "rusqlite",
@@ -730,14 +730,14 @@ dependencies = [
 
 [[package]]
 name = "tomte-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "tomted"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "close_fds",
  "constant_time_eq",
