@@ -5,20 +5,20 @@
 export const repoUrl = "https://github.com/ayagmar/tomte";
 
 export const release = {
-  version: "v0.0.1",
-  published: false,
+  version: "v0.0.2",
+  published: true,
 } as const;
 
-// What exists today, what v0.0.1 must prove, and what later slices add.
+// What exists today, what the current release proves, and what later slices add.
 // Backticks mark code spans.
 export const status = [
   {
     stage: "Now",
-    text: "Early Slice 1. The CLI implements `tomte --version` and nothing else yet.",
+    text: `Slice 1 (${release.version}). Sandboxed Linux Tier-1 runtime, SQLite WAL + Git task refs, durable journaled PR submission, and \`tomte init\`/\`try\`/\`status\`/\`why\`/\`stop\`/\`attach\`/\`backup\`/\`restore\`.`,
   },
   {
-    stage: `${release.version} target`,
-    text: "A single-task Linux core, verified against 12 crash and reconciliation scenarios on a disposable synthetic Git fixture. A human lands every change.",
+    stage: "Verified",
+    text: "166 tests including 12 crash and reconciliation scenarios on a disposable Git fixture. A human lands every change.",
   },
   {
     stage: "Later",
