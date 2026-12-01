@@ -196,6 +196,7 @@ mod tests {
             body: "body words".into(),
             acceptance: vec!["criterion words".into()],
             deps: Vec::new(),
+            policy: Default::default(),
             tombstone: None,
             head_oid: "a".repeat(40),
             op_count: 1,

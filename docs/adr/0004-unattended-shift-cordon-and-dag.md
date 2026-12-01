@@ -50,4 +50,4 @@ Slice 2 proved a single-host parallel review + Draft CI engine with durable pinn
 
 ## Consequences
 - **Positive:** Closes every critical concurrency, clock-discontinuity, write-path, and CSRF gap before S3 code is written; keeps unattended shifts fail-closed and auditable.
-- **Trade-offs:** Adds SQLite schema v7 and `ShiftSafety.tla`; remote Tailscale pairing and Web Push remain parked to S3b/S4 so S3 stays strictly loopback-only.
+- **Trade-offs:** Adds SQLite schema v12 and `ShiftSafety.tla`; remote Tailscale pairing and Web Push remain parked to S3b/S4 so S3 stays strictly loopback-only.

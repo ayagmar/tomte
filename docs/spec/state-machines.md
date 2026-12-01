@@ -423,8 +423,10 @@ A root is a nonempty repo-relative path with no `.` or `..` components, empty co
 
 | From | Event and guard | Result / wake |
 |---|---|---|
+| No question | Open on a journaled, nonterminal Attempt | `Decision::Open`. Refuse if the Attempt has already reached `Succeeded` or `Exhausted`. |
+| `Decision::Open` | Owning Attempt commits `Succeeded` or `Exhausted` first | Cancel all its open questions in the same transaction. A later answer cannot park a terminal Attempt. |
 | `Decision::Open` | Answer(choice, rationale) or Cancel before the same-boot deadline, with continuity known | `Answered` or `Cancelled`. A timer tick here refuses `NotDue`; wait for owner action or deadline. |
-| `Open` | **Any** event at or after deadline, boot mismatch, or no continuous clock reading | `ExpiredDefaulted(ParkAttempt)` **and** the park effect. Persist both in one transaction. An answer cannot win this race. Use the Attempt's guarded resume separately. |
+| `Open` | **Any** event at or after deadline, boot mismatch, or no continuous clock reading | `ExpiredDefaulted(ParkAttempt)` **and** the park effect. Persist both in one transaction. Check expiry before validating answer text. Even a malformed late answer defaults and parks. Use the Attempt's guarded resume separately. |
 | Answered, Cancelled, ExpiredDefaulted | Any event | `Terminal`; no repeated park or other effect. |
 | `Incident::Open(severity, kind/entity)` | Acknowledge(note) | `Acknowledged` retains severity and affected entity. A direct resolve refuses `NotAcknowledged`. Owner wakes on notification. |
 | `Acknowledged` | Resolve(resolution) | `ReapUnconfirmed(scope)` requires that exact scope drained. `OutcomeUnknown(op)` requires the same intent observed applied or observed not applied, not owner resolution. `Other(task)` needs no external proof. Missing proof refuses; wake on reap or authoritative settlement. A second ack refuses `NotOpen`. |

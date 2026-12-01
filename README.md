@@ -80,10 +80,14 @@ repository than `tomte.toml` is refused.
 | `tomte why <task\|op>` | The `why` tree of an intent, or of a task's latest ref intent plus its Attempt, Launches, push and PR intents and Change. |
 | `tomte stop <launch>` / `--all` | Fences the Launch's broker token and stops its scope through the daemon's stop socket, without touching the database; reports what was fenced, stopped, and still unknown (`--json` for the daemon's answer). If the daemon is dead it prints the `systemctl --user stop` command. |
 | `tomte attach <launch> [--state-dir DIR]` | Attaches this terminal to a running Launch; `Ctrl-]` detaches without stopping it. `--state-dir` names the state home when it is not the default. |
-| `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--dep` (repeatable). Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
+| `tomte decision answer ID --choice CHOICE [--rationale TEXT]` | Answer before the deadline. A late answer or changed boot parks the attempt instead. |
+| `tomte incident ack ID --note TEXT` / `incident resolve ID --resolution TEXT` | Acknowledgement does not clear a hazard. Resolution requires proof for an unconfirmed reap or unsettled intent. |
+| `tomte cordon set CAPABILITY --cause KEY` / `cordon clear CAPABILITY --cause KEY` | Set or clear one manual cause. `--host` defaults to `local`. |
+| `tomte receipt list [--task ID]` / `receipt show ID` | Read immutable outcome receipts. Shift commands accept `--json` and use the owner socket when the daemon is serving. |
+| `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--depends-on` (`--dep`, repeatable), `--lane product\|maintenance`, `--write-path` (repeatable), `--dual-review`. Stores the scheduling policy in Git. An empty path set denotes the whole tree; shift admission and dual-seat enforcement are S3-05. Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
 | `tomte task show <task>` | The task spec; `--json` for the exact spec. |
 | `tomte task rm <task> --reason R` | Tombstones the task; refs are never deleted. |
-| `tomte tasks reindex` | Rebuilds task specs from the refs, keeping intents and aliases. |
+| `tomte tasks reindex` | Rebuilds task specs from the refs, keeping intents and aliases. Run this after upgrading from schema v11 or earlier: v12 leaves existing tasks unindexed until it reads their Git refs. |
 | `tomte capsule <task\|op>` | Seals and prints the replay capsule of an intent. |
 | `tomte backup <dir>` / `tomte restore <dir>` | Database plus a bundle of `refs/tomte/*`; restore into an empty state home and repository. |
 

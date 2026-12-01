@@ -14,6 +14,238 @@ use tomted::config::{DisclosureAck, ForgeFile, RuntimeSettings, Settings};
 use tomted::engine::DB_FILE;
 use tomted::{codec, store};
 
+#[test]
+fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
+    use tomte_core::{
+        ids::{AttemptId, BootId, Generation, LaunchId, TaskId},
+        schedule::ScopeId,
+        shift::{BootInstant, IncidentKind, OutcomeReceipt, ReceiptState, Severity},
+    };
+    let f = Fixture::new();
+    let ok = |args: &[&str]| {
+        let o = f.run(args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let json = |args: &[&str]| {
+        let mut args = args.to_vec();
+        if !args.contains(&"--json") {
+            args.push("--json");
+        }
+        serde_json::from_str::<serde_json::Value>(&ok(&args)).unwrap()
+    };
+    ok(&["task", "add", "--title", "First"]);
+    assert!(
+        !f.run(&[
+            "task",
+            "add",
+            "--title",
+            "bad",
+            "--write-path",
+            "src/../secret"
+        ])
+        .status
+        .success()
+    );
+    ok(&[
+        "task",
+        "add",
+        "--title",
+        "Second",
+        "--depends-on",
+        "#1",
+        "--write-path",
+        "src",
+        "--write-path",
+        "docs",
+        "--lane",
+        "maintenance",
+        "--dual-review",
+    ]);
+    let path = f.home.join(DB_FILE);
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM task_deps", []).unwrap();
+    ok(&["tasks", "reindex"]);
+    let task = json(&["task", "show", "#2", "--json"]);
+    assert_eq!(task["review_seats"], "dual");
+    assert_eq!(task["write_paths"], serde_json::json!(["docs", "src"]));
+    assert_eq!(task["lane"], "maintenance");
+    assert_eq!(
+        task["deps"][0],
+        json(&["task", "show", "#1", "--json"])["task_id"]
+    );
+    let t = task["task_id"].as_str().unwrap();
+    let oid = task["head_oid"].as_str().unwrap();
+    let tip = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["rev-parse", &format!("refs/tomte/tasks/{t}")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(tip.stdout).unwrap().trim(), oid);
+    assert_eq!(
+        db.query_row(
+            "SELECT spec_oid FROM task_deps WHERE task_id=?1",
+            [t],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        oid
+    );
+    let a = AttemptId::new("a-shift").unwrap();
+    let mut store = store::Store::open(&path).unwrap();
+    store.insert_attempt(&a, t, 0).unwrap();
+    store.set_attempt_budget(&a, 2, 0, 1).unwrap();
+    store
+        .open_decision(
+            "q",
+            &a,
+            &BootInstant {
+                boot_id: BootId::new("previous-boot").unwrap(),
+                elapsed_ms: 1,
+            },
+        )
+        .unwrap();
+    let scope = ScopeId {
+        launch: LaunchId::new("unreaped").unwrap(),
+        generation: Generation(3),
+    };
+    store
+        .open_incident(
+            "hazard",
+            Severity::Critical,
+            &IncidentKind::ReapUnconfirmed(scope),
+        )
+        .unwrap();
+    store
+        .open_incident(
+            "other",
+            Severity::Warning,
+            &IncidentKind::Other(TaskId::new(t).unwrap()),
+        )
+        .unwrap();
+    let receipt = OutcomeReceipt {
+        task_id: TaskId::new(t).unwrap(),
+        spec_oid: Oid::parse(oid).unwrap(),
+        final_state: ReceiptState::Parked,
+        pr_number: None,
+        head_oid: None,
+        landed_oid: None,
+        evidence: vec![],
+        launches_spent: 1,
+        reworks_spent: 0,
+        open_decisions: vec!["q".into()],
+        open_incidents: vec!["hazard".into()],
+        why_summary: "Waiting for confirmation".into(),
+    };
+    store.record_receipt("morning", &receipt).unwrap();
+    for malformed in ["a".repeat(39), "G".repeat(40), "0".repeat(64)] {
+        assert!(db.execute("INSERT INTO outcome_receipts(receipt_id,record) SELECT 'broken',json_set(record,'$.spec_oid',?1) FROM outcome_receipts WHERE receipt_id='morning'",[malformed]).is_err());
+    }
+    assert!(store.record_receipt("morning", &receipt).is_err());
+    drop(store);
+    assert_eq!(
+        json(&["decision", "answer", "q", "--choice", "go", "--json"])["status"],
+        "expired_defaulted"
+    );
+    let _daemon = f.serve();
+    for id in ["hazard", "other"] {
+        assert_eq!(
+            json(&["incident", "ack", id, "--note", "seen"])["status"],
+            "acknowledged"
+        );
+    }
+    let refusal = f.run(&["incident", "resolve", "hazard", "--resolution", "seen"]);
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("MissingProof"));
+    assert_eq!(
+        json(&["incident", "resolve", "other", "--resolution", "reviewed"])["status"],
+        "resolved"
+    );
+    for cause in ["thermal", "disk"] {
+        ok(&["cordon", "set", "heavy", "--host", "test", "--cause", cause]);
+    }
+    ok(&[
+        "cordon", "clear", "heavy", "--host", "test", "--cause", "thermal",
+    ]);
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(cause_key) FROM host_cordons",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "disk"
+    );
+    assert_eq!(
+        json(&["receipt", "list", "--task", t, "--json"])[0],
+        json(&["receipt", "show", "morning"])
+    );
+    assert_eq!(
+        json(&["receipt", "show", "morning"])["receipt"],
+        serde_json::to_value(receipt).unwrap()
+    );
+    assert_eq!(
+        json(&["receipt", "list", "--task", "absent"]),
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn migration_does_not_certify_old_dependencies_even_when_the_git_tip_matches() {
+    use tomted::{
+        git::Git,
+        task::{self, TaskOp},
+    };
+    let f = Fixture::new();
+    let git = Git::open(&f.repo).unwrap();
+    let id = "tm-0000000000000001";
+    let op = TaskOp::Create {
+        task_id: id.into(),
+        title: "First".into(),
+        body: String::new(),
+        acceptance: vec![],
+        deps: vec![],
+        policy: Default::default(),
+    };
+    let tip = task::write_op_commit(&git, &op, None).unwrap();
+    git.create_ref(&task::task_ref(id).unwrap(), &tip, "fixture")
+        .unwrap();
+    let db = Connection::open(f.home.join(DB_FILE)).unwrap();
+    db.execute(
+        "INSERT INTO task_specs VALUES(?1,'First','','[]','[\"wrong\"]',NULL,?2,1)",
+        params![id, tip.as_str()],
+    )
+    .unwrap();
+    let store = store::Store::open(&f.home.join(DB_FILE)).unwrap();
+    assert!(store.task_heads().unwrap().is_empty());
+    assert!(store.task(id).unwrap().is_none());
+    drop(store);
+    assert!(f.run(&["tasks", "reindex"]).status.success());
+    let store = store::Store::open_read_only(&f.home.join(DB_FILE)).unwrap();
+    let (spec, _) = store.task(id).unwrap().unwrap();
+    assert_eq!(spec.head_oid, tip.as_str());
+    assert!(spec.deps.is_empty());
+}
+
+#[test]
+fn receipt_list_exits_successfully_when_the_reader_closes_stdout() {
+    let f = Fixture::new();
+    for args in [vec!["receipt", "list"], vec!["receipt", "list", "--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = f.cmd().args(args).stdout(writer).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     home: PathBuf,

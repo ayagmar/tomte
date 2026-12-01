@@ -49,8 +49,10 @@ impl Daemon {
             child,
             home: home.to_owned(),
         };
-        wait_for("tomted control socket", SETTLE, || {
+        // Stop is deliberately available during recovery, before owner RPCs can run.
+        wait_for("tomted owner and stop sockets", SETTLE, || {
             control::request(&control::stop_socket(home), "status").is_ok()
+                && std::os::unix::net::UnixStream::connect(control::owner_socket(home)).is_ok()
         });
         daemon
     }

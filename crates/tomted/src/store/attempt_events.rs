@@ -569,6 +569,9 @@ pub(super) fn append(
             sql_int("timestamp", now)?
         ],
     )?;
+    if matches!(record, AttemptRecord::Lifecycle {state,..} if state.is_terminal()) {
+        conn.execute("UPDATE decisions SET status='cancelled',version=version+1 WHERE attempt_id=?1 AND status='open'",[attempt.as_str()])?;
+    }
     Ok(())
 }
 
@@ -793,31 +796,40 @@ impl Store {
         reason: Option<String>,
         now: u64,
     ) -> Result<AttemptStep> {
-        self.immediate(|store| {
-            let journaled = load_v6(&store.conn, attempt)?;
-            let report = crate::status::attempt_report(store, attempt.clone())?;
-            let step = journaled
-                .attempt
-                .apply(event, &report.view())
-                .map_err(|refusal| {
-                    Error::Admission(format!("attempt {attempt}: {event:?} refused: {refusal:?}"))
-                })?;
-            if step.attempt.state() != journaled.attempt.state() {
-                let record = AttemptRecord::Lifecycle {
-                    event,
-                    reason,
-                    state: step.attempt.state().clone(),
-                };
-                append(&store.conn, attempt, journaled.seq, &record, now)?;
-                if !matches!(
-                    step.attempt.state(),
-                    AttemptState::Active | AttemptState::PreparedForHuman(_)
-                ) {
-                    super::waits::withdraw_attempt(&store.conn, attempt)?;
-                }
+        self.immediate(|store| store.transition_attempt(attempt, event, reason, now))
+    }
+
+    /// Called only inside a writing transaction, including decision default + park.
+    pub(super) fn transition_attempt(
+        &self,
+        attempt: &AttemptId,
+        event: AttemptEvent,
+        reason: Option<String>,
+        now: u64,
+    ) -> Result<AttemptStep> {
+        let journaled = load_v6(&self.conn, attempt)?;
+        let report = crate::status::attempt_report(self, attempt.clone())?;
+        let step = journaled
+            .attempt
+            .apply(event, &report.view())
+            .map_err(|refusal| {
+                Error::Admission(format!("attempt {attempt}: {event:?} refused: {refusal:?}"))
+            })?;
+        if step.attempt.state() != journaled.attempt.state() {
+            let record = AttemptRecord::Lifecycle {
+                event,
+                reason,
+                state: step.attempt.state().clone(),
+            };
+            append(&self.conn, attempt, journaled.seq, &record, now)?;
+            if !matches!(
+                step.attempt.state(),
+                AttemptState::Active | AttemptState::PreparedForHuman(_)
+            ) {
+                super::waits::withdraw_attempt(&self.conn, attempt)?;
             }
-            Ok(step)
-        })
+        }
+        Ok(step)
     }
 
     /// Charges `launch` to the journaled budget of `attempt` before the

@@ -293,7 +293,8 @@ impl Engine {
 
         // Rebinding and reconciling run with the marker still present, so a
         // crash here is resumed by rerunning the restore.
-        let engine = Self::open_locked(config, locks, true)?;
+        let mut engine = Self::open_locked(config, locks, true)?;
+        engine.store.fork_cursor_epoch()?;
         let mismatches = engine.projection_mismatches()?;
         if !mismatches.is_empty() {
             return Err(Error::Backup(format!(

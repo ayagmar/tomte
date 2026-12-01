@@ -120,6 +120,7 @@ pub struct NewTask {
     pub acceptance: Vec<String>,
     /// Task ids or aliases this task depends on.
     pub deps: Vec<String>,
+    pub policy: task::TaskPolicy,
 }
 
 /// The result of one journaled task ref mutation.
@@ -284,6 +285,7 @@ impl Engine {
             title,
             body: new.body,
             acceptance: new.acceptance,
+            policy: new.policy,
             deps,
         };
         let commit = task::write_op_commit(&self.git, &op, None)?;
@@ -1139,9 +1141,21 @@ fn settlement_effects(
     let is_task = ref_name.as_str().starts_with(TASK_PREFIX);
     let newly_terminal = after.state().is_terminal() && !before.state().is_terminal();
     if is_task && newly_terminal && after.state().outcome() == Some(OwnerDecision::Applied) {
-        let spec = task::fold(git, ref_name, expected_new)?;
-        store::upsert_task(conn, &spec)?;
-        store::ensure_alias(conn, &spec.task_id)?;
+        // An owner resolution settles an intent, not the contents of its ref.
+        // Project the observed tip even when it differs from the CAS target.
+        match git.read_ref(ref_name)? {
+            RefValue::At(tip) => {
+                let spec = task::fold(git, ref_name, &tip)?;
+                store::upsert_task(conn, &spec)?;
+                store::ensure_alias(conn, &spec.task_id)?;
+            }
+            RefValue::Absent => {
+                conn.execute(
+                    "DELETE FROM task_specs WHERE task_id=?1",
+                    [ref_name.as_str().trim_start_matches(TASK_PREFIX)],
+                )?;
+            }
+        }
     }
     let parked = |intent: &Intent| match intent.state() {
         IntentState::OutcomeUnknown(Unknown {
