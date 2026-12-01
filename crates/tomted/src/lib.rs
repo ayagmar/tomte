@@ -31,6 +31,7 @@
 //!
 //! Stdout is never written (workspace lints and `crates/tomted/clippy.toml`).
 
+pub mod artifacts;
 pub mod backup;
 pub mod broker;
 pub mod capsule;
@@ -50,6 +51,7 @@ pub mod host;
 pub mod ids;
 pub mod manifest;
 pub mod observer;
+pub mod pi;
 pub mod quiescence;
 pub mod reconcile;
 pub mod recorder;

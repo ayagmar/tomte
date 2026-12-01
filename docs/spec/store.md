@@ -97,6 +97,8 @@ accepted it, in the same transaction as its effects. A partial unique index
 allows one non-terminal intent per serialization key, below the core's
 `check_journal_admission`.
 
+Schema 9 adds `active_launch_artifacts`, one `(launch_id, generation, role)` per Attempt. It also records a terminal scope's independently confirmed absence when there is no permit or Launch event to carry that proof. Migration does not infer absence from a terminal state. Registration publishes this reference after staging both files. Migration does not invent artifacts for older Launches. A binary that supports only schema 8 refuses an upgraded database; restore a pre-upgrade backup to downgrade.
+
 ## Task refs
 
 `refs/tomte/tasks/<task_id>` (`tm-` plus 16 lowercase Crockford base32

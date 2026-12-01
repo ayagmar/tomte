@@ -3,8 +3,9 @@
 //! abstract-socket, canary, broker socket and token isolation between two
 //! simultaneous Launches), descriptor sealing, readiness gating, PTY attach,
 //! and scope stop and reaping. [`fencing`] covers Scenario 10,
-//! [`restart`] Scenarios 8 and 11 against `tomted serve`, and [`closure`]
-//! the integrated S1 flow through the `tomte` CLI.
+//! [`restart`] Scenarios 8 and 11 against `tomted serve`, [`permits`] the
+//! durable resource permits across spawn failures and restarts, and
+//! [`closure`] the integrated S1 flow through the `tomte` CLI.
 //!
 //! Every test here needs `bwrap`, Landlock ABI >= 6 and a systemd user
 //! manager, and fails when they are missing. Hosts known to lack them run
@@ -20,11 +21,14 @@
     clippy::indexing_slicing
 )]
 
+mod artifacts;
 mod broker;
 mod closure;
 #[path = "../common/mod.rs"]
 mod common;
 mod fencing;
+mod permits;
+mod pi;
 mod restart;
 
 use std::fs;

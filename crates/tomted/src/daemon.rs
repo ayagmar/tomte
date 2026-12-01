@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
 use tomte_core::record::RawRecording;
 
-use crate::claude::ClaudeRuntime;
+use crate::config::RuntimeSettings;
 use crate::control::{
     CONTROL_DIR, MAX_REQUEST, StopAnswer, TryMessage, TryRequest, error_json, owner_socket,
     status_json, stop_socket,
@@ -41,6 +41,7 @@ use crate::gitbroker::{BrokerConfig, GitBroker, WriterLog};
 use crate::host::HostTools;
 use crate::manifest::ResourceLimits;
 use crate::reconcile::Deadlines;
+use crate::store::PermitCapacity;
 use crate::supervisor::{JournalEntry, LaunchSpec, Supervisor};
 use crate::trusted::CandidatePolicy;
 use crate::workspace;
@@ -62,11 +63,13 @@ pub struct DaemonConfig {
     /// The Git and forge broker; without it every broker call is refused.
     pub forge: Option<ForgeSettings>,
     /// The agent runtime `try` launches; without it `try` is refused.
-    pub runtime: Option<ClaudeRuntime>,
+    pub runtime: Option<RuntimeSettings>,
     /// Class 3 raw recording of Launch output.
     pub raw_recording: RawRecording,
     /// Pause between two polls of open PRs (with a forge).
     pub observe_interval: Duration,
+    /// Concurrent `heavy`/`browser` Launch scopes allowed.
+    pub permits: PermitCapacity,
 }
 
 /// `tomted serve` broker flags: trusted configuration only.
@@ -131,7 +134,7 @@ pub struct Daemon {
     pub(crate) sup: Arc<Supervisor>,
     pub(crate) journal: WriterLog,
     pub(crate) broker: Option<Arc<GitBroker>>,
-    pub(crate) runtime: Option<ClaudeRuntime>,
+    pub(crate) runtime: Option<RuntimeSettings>,
     observe_interval: Duration,
     recovery: Option<thread::JoinHandle<()>>,
 }
@@ -154,9 +157,11 @@ impl Daemon {
             runtime,
             raw_recording,
             observe_interval,
+            permits,
         } = config;
         let mut engine_config = Config::new(home.clone(), repo.clone());
         engine_config.raw_recording = raw_recording;
+        engine_config.permits = permits;
         let mut engine = Engine::open(engine_config)?;
         let restarted = engine.restart_launches()?;
         let (journal, entries) = mpsc::channel();
@@ -177,6 +182,10 @@ impl Daemon {
             None => None,
         };
         let sup = Arc::new(sup);
+        let sweep = crate::pi::sweep_agent_dirs(&home.join(crate::supervisor::LAUNCHES_DIR));
+        if let Some((path, err)) = sweep.failed.into_iter().next() {
+            return Err(io_at(&path)(err));
+        }
         thread::spawn(move || writer(engine, &entries));
         if let Some(broker) = &broker {
             // Before any Launch can submit: drop pins a crash left behind.
@@ -239,7 +248,7 @@ impl Daemon {
             let (sup, broker, writer) = (Arc::clone(&sup), broker.clone(), writer_log.clone());
             thread::spawn(move || recover_sessions(&sup, broker.as_deref(), &writer, settling))
         };
-        Ok(Self {
+        let daemon = Self {
             home,
             repo,
             sup,
@@ -248,7 +257,20 @@ impl Daemon {
             broker,
             runtime,
             observe_interval,
-        })
+        };
+        // `try` may use an in-process daemon without starting the periodic
+        // serve loop. Give every terminal scope its initial probe here too.
+        let mut cursor = String::new();
+        loop {
+            let previous = cursor.clone();
+            if let Err(err) = daemon.reconcile_terminal_permit(&mut cursor) {
+                log(&format!("terminal scope: {err}"));
+            }
+            if cursor.is_empty() || cursor == previous {
+                break;
+            }
+        }
+        Ok(daemon)
     }
 
     /// The supervisor.
@@ -272,6 +294,7 @@ impl Daemon {
         let Some((launch, unit)) =
             self.ask(move |engine| engine.store().terminal_permit(&after))?
         else {
+            cursor.clear();
             return Ok(());
         };
         *cursor = launch.id().to_string();
@@ -380,12 +403,21 @@ fn recover_sessions(
     for handle in settling {
         let Ok(launch) = handle.join() else { continue };
         let id = launch.clone();
-        let is_try = writer.ask(move |e| e.store().launch_has_attempt(&id));
-        // `report_consumed` acts only on `ExitedReportPending`.
-        if is_try.is_ok_and(|t| t)
-            && let Err(err) = sup.report_consumed(&launch)
-        {
-            log(&format!("{launch}: report: {err}"));
+        let recovery = writer.ask(move |e| {
+            if e.store().interrupted_reviewer(&id)? {
+                Ok(Some(false))
+            } else {
+                Ok(e.store().launch_has_attempt(&id)?.then_some(true))
+            }
+        });
+        match recovery {
+            Ok(Some(valid)) => {
+                if let Err(err) = sup.report_finished(&launch, valid) {
+                    log(&format!("{launch}: report: {err}"));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => log(&format!("{launch}: report recovery: {err}")),
         }
     }
     if let Some(broker) = broker {
@@ -506,6 +538,26 @@ struct StartRequest {
     attempt: String,
     generation: u64,
     command: Vec<String>,
+    /// Resource permits reserved with the registration.
+    #[serde(default)]
+    resources: Vec<ResourceName>,
+}
+
+/// A resource class on the owner socket: `heavy` or `browser`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResourceName {
+    Heavy,
+    Browser,
+}
+
+impl From<ResourceName> for tomte_core::schedule::Resource {
+    fn from(name: ResourceName) -> Self {
+        match name {
+            ResourceName::Heavy => Self::Heavy,
+            ResourceName::Browser => Self::Browser,
+        }
+    }
 }
 
 /// One owner connection: `try <json>` streams its messages; any other
@@ -653,7 +705,11 @@ fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
         limits: ResourceLimits::default(),
         extras: crate::manifest::LaunchExtras::default(),
     };
-    let running = match sup.prepare(spec).and_then(|prepared| prepared.spawn()) {
+    let resources = start.resources.into_iter().map(Into::into);
+    let running = match sup
+        .prepare(spec)
+        .and_then(|prepared| prepared.with_resources(resources).spawn())
+    {
         Ok(running) => running,
         Err(err) => return error_json(err),
     };
@@ -683,31 +739,75 @@ fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
                 launch,
                 scope_unit,
                 manifest,
+                resources,
+                artifact_role,
                 durable,
             } => {
                 let result = engine
-                    .register_launch(&launch, &scope_unit, &manifest)
+                    .register_launch(&launch, &scope_unit, &manifest, &resources, artifact_role)
                     .map_err(|err| err.to_string());
-                let _ = durable.send(result);
+                let fresh = result.is_ok();
+                // Only this registration is abandoned: a failed one (such
+                // as a duplicate of an existing Launch) wrote nothing here.
+                if durable.send(result).is_err() && fresh {
+                    abandon_registration(&mut engine, &launch);
+                }
             }
             JournalEntry::Event { launch, event } => {
-                let mut attempts = 0u64;
-                loop {
-                    match engine.record_launch_event(&launch, event) {
-                        Ok(_) => break,
-                        Err(err @ (Error::Admission(_) | Error::NotFound(_))) => {
-                            log(&format!("journal dropped {launch} {event:?}: {err}"));
-                            break;
-                        }
-                        Err(err) => {
-                            if attempts.is_multiple_of(20) {
-                                log(&format!("journal retrying {launch} {event:?}: {err}"));
-                            }
-                            attempts = attempts.saturating_add(1);
-                            thread::sleep(WRITE_RETRY);
-                        }
-                    }
+                retry(&format!("{launch} {event:?}"), || {
+                    engine.record_launch_event(&launch, event).map(|_| ())
+                });
+            }
+            JournalEntry::ScopeGone { scope } => {
+                let what = format!("{} {} gone", scope.launch, scope.generation);
+                retry(&what, || engine.confirm_scope_gone(scope.clone()));
+            }
+        }
+    }
+}
+
+/// The spawn stopped waiting before this writer committed its
+/// registration, so it never inserted the Launch where a stop could reach
+/// it and never started a launcher: the scope is known absent. End the
+/// `Preparing` Launch and release its permit, so neither an orphan Launch
+/// nor its reservation outlives the refused spawn.
+fn abandon_registration(engine: &mut Engine, launch: &tomte_core::launch::Launch) {
+    use tomte_core::launch::LaunchEvent;
+    let id = launch.id().clone();
+    log(&format!(
+        "{id}: registration committed after its spawn gave up"
+    ));
+    retry(&format!("{id} abandoned"), || {
+        engine
+            .record_launch_event(&id, LaunchEvent::SetupTimeout)
+            .map(|_| ())
+    });
+    let scope = tomte_core::schedule::ScopeId {
+        launch: id.clone(),
+        generation: launch.generation(),
+    };
+    retry(&format!("{id} gone"), || {
+        engine.confirm_scope_gone(scope.clone())
+    });
+}
+
+/// Runs `write` until SQLite takes it. A refusal retrying cannot change
+/// (`Admission`, `NotFound`) is dropped and logged.
+fn retry(what: &str, mut write: impl FnMut() -> Result<()>) {
+    let mut attempts = 0u64;
+    loop {
+        match write() {
+            Ok(()) => break,
+            Err(err @ (Error::Admission(_) | Error::NotFound(_))) => {
+                log(&format!("journal dropped {what}: {err}"));
+                break;
+            }
+            Err(err) => {
+                if attempts.is_multiple_of(20) {
+                    log(&format!("journal retrying {what}: {err}"));
                 }
+                attempts = attempts.saturating_add(1);
+                thread::sleep(WRITE_RETRY);
             }
         }
     }
@@ -715,6 +815,7 @@ fn writer(mut engine: Engine, entries: &mpsc::Receiver<JournalEntry>) {
 
 /// `tomted serve` arguments: `--home H --repo R [--tool name=path]...
 /// [--scope-probe-deadline-ms N] [--reauthorization-deadline-ms N]
+/// [--heavy-permits N] [--browser-permits N]
 /// [--remote URL --forge-repo OWNER/NAME [--base-branch B] [--forge-api URL]
 /// [--forge-token-file F] [--forbid-path P]... [--max-changed-files N]
 /// [--max-diff-bytes N]]`.
@@ -731,6 +832,7 @@ pub fn parse_args(
     let mut api_base = "https://api.github.com".to_owned();
     let mut policy = CandidatePolicy::default();
     let mut forbidden: Option<Vec<String>> = None;
+    let mut permits = PermitCapacity::DEFAULT;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or("non-UTF-8 flag")?.to_owned();
@@ -752,6 +854,17 @@ pub fn parse_args(
             "--forge-api" => api_base = utf8(value()?)?,
             "--forge-token-file" => token_file = Some(PathBuf::from(value()?)),
             "--forbid-path" => forbidden.get_or_insert_default().push(utf8(value()?)?),
+            "--heavy-permits" | "--browser-permits" => {
+                let n = value()?
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(format!("{flag} needs a number"))?;
+                if flag == "--heavy-permits" {
+                    permits.heavy = n;
+                } else {
+                    permits.browser = n;
+                }
+            }
             "--max-changed-files" | "--max-diff-bytes" => {
                 let n = value()?
                     .to_str()
@@ -806,6 +919,7 @@ pub fn parse_args(
         runtime: None,
         raw_recording: RawRecording::Disabled,
         observe_interval: Duration::from_secs(crate::config::OBSERVE_INTERVAL_SECS),
+        permits,
     })
 }
 
@@ -813,4 +927,137 @@ fn utf8(value: std::ffi::OsString) -> std::result::Result<String, String> {
     value
         .into_string()
         .map_err(|_| "non-UTF-8 value".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    use tomte_core::launch::{FailureReason, Launch, LaunchState};
+    use tomte_core::schedule::{Occupancy, Resource, ScopeId};
+
+    use super::*;
+
+    fn engine(dir: &Path) -> Engine {
+        let repo = dir.join("repo");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        Engine::open(Config::new(home, repo)).unwrap()
+    }
+
+    fn reopen(dir: &Path) -> Engine {
+        Engine::open(Config::new(dir.join("home"), dir.join("repo"))).unwrap()
+    }
+
+    fn launch(id: &str) -> Launch {
+        Launch::registered(
+            LaunchId::new(id).unwrap(),
+            AttemptId::new(format!("att-{id}")).unwrap(),
+            Generation(3),
+        )
+    }
+
+    fn scope(l: &Launch) -> ScopeId {
+        ScopeId {
+            launch: l.id().clone(),
+            generation: l.generation(),
+        }
+    }
+
+    /// A registration the writer commits after its spawn gave up: the
+    /// spawn's receiver is gone, as it is once `REGISTRATION_TIMEOUT`
+    /// expired. `waiting` instead keeps a spawn receiving the answer.
+    fn register(launch: &Launch, waiting: bool) -> (JournalEntry, Option<thread::JoinHandle<()>>) {
+        let (durable, done) = mpsc::sync_channel(0);
+        let receiver = if waiting {
+            Some(thread::spawn(move || {
+                assert_eq!(done.recv().unwrap(), Ok(()));
+            }))
+        } else {
+            drop(done);
+            None
+        };
+        let entry = JournalEntry::Register {
+            launch: launch.clone(),
+            scope_unit: format!("u-{}", launch.id()),
+            manifest: Vec::new(),
+            resources: [Resource::Heavy].into(),
+            artifact_role: None,
+            durable,
+        };
+        (entry, receiver)
+    }
+
+    fn run_writer(engine: Engine, entries: Vec<JournalEntry>) {
+        let (tx, rx) = mpsc::channel();
+        for entry in entries {
+            tx.send(entry).unwrap();
+        }
+        drop(tx);
+        writer(engine, &rx);
+    }
+
+    /// Catches a late registration commit that leaves a durable `Preparing`
+    /// Launch holding its heavy permit after the spawn was already refused
+    /// (an orphan only a restart would clear), and an abandonment that
+    /// ends a different, existing registration of the same Launch id: the
+    /// abandoned Launch is `Failed(SetupTimeout)` with its permit `gone`
+    /// and the next heavy Launch is admitted at capacity 1; a duplicate
+    /// registration whose spawn also gave up leaves the original untouched;
+    /// a spawn that took the answer keeps its registration.
+    #[test]
+    fn late_registration_commit_is_abandoned_without_touching_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (late, kept, next) = (launch("late"), launch("kept"), launch("next"));
+
+        let (late_entry, _) = register(&late, false);
+        let (kept_entry, receiver) = register(&kept, true);
+        run_writer(engine(dir.path()), vec![late_entry, kept_entry]);
+        receiver.unwrap().join().unwrap();
+
+        let mut engine = reopen(dir.path());
+        assert_eq!(
+            engine.launch(late.id()).unwrap().unwrap().state(),
+            LaunchState::Failed(FailureReason::SetupTimeout)
+        );
+        let permits = engine
+            .store()
+            .permits(crate::store::PermitCapacity::DEFAULT)
+            .unwrap();
+        assert_eq!(permits.occupancy(&scope(&late)), Some(Occupancy::Gone));
+        assert_eq!(permits.reservation(&scope(&late)), None);
+        assert_eq!(
+            engine.launch(kept.id()).unwrap().unwrap().state(),
+            LaunchState::Preparing
+        );
+        assert!(permits.reservation(&scope(&kept)).is_some());
+        // `kept` holds the only heavy permit; `late` released its own.
+        let heavy: BTreeSet<Resource> = [Resource::Heavy].into();
+        assert!(matches!(
+            engine.register_launch(&next, "u-next", &[], &heavy, None),
+            Err(Error::Admission(_))
+        ));
+        drop(engine);
+
+        // A duplicate of `kept` fails to register; its spawn is gone too.
+        let (duplicate, _) = register(&kept, false);
+        run_writer(reopen(dir.path()), vec![duplicate]);
+        let engine = reopen(dir.path());
+        assert_eq!(
+            engine.launch(kept.id()).unwrap().unwrap().state(),
+            LaunchState::Preparing
+        );
+        let permits = engine
+            .store()
+            .permits(crate::store::PermitCapacity::DEFAULT)
+            .unwrap();
+        assert!(permits.reservation(&scope(&kept)).is_some());
+    }
 }

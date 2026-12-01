@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::broker::TOKEN_FILE;
-use crate::manifest::SOCK_DIR;
+use crate::manifest::{HOST_SHELL, REAL_SHELL, SOCK_DIR, WORK_DIR, workspace_shell_roots};
 
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -44,6 +44,15 @@ pub const EXIT_EXEC: u8 = 94;
 pub const EXIT_FD_LEAK: u8 = 95;
 /// The readiness descriptor could not be opened or written.
 pub const EXIT_READY: u8 = 96;
+/// The runtime binary is not the supported version ([`SandboxArgs::runtime_version`]).
+pub const EXIT_RUNTIME_VERSION: u8 = 91;
+
+/// `sandbox-exec` flag: check the runtime version before readiness.
+pub const RUNTIME_VERSION_FLAG: &str = "--runtime-version";
+/// Budget for the runtime version check, well inside the setup timeout.
+const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Most bytes of `--version` output read.
+const VERSION_OUTPUT_MAX: usize = 64;
 
 /// `sandbox-exec` flag: export the broker token (see [`SandboxArgs::token_env`]).
 pub const TOKEN_ENV_FLAG: &str = "--broker-token-env";
@@ -74,6 +83,9 @@ pub enum HelperError {
     FdLeak(String),
     /// The readiness descriptor failed.
     Ready(std::io::Error),
+    /// `<command> --version` failed, timed out, or did not print exactly
+    /// the supported version.
+    RuntimeVersion(String),
 }
 
 impl HelperError {
@@ -86,6 +98,7 @@ impl HelperError {
             Self::Exec(_) => EXIT_EXEC,
             Self::FdLeak(_) => EXIT_FD_LEAK,
             Self::Ready(_) => EXIT_READY,
+            Self::RuntimeVersion(_) => EXIT_RUNTIME_VERSION,
         }
     }
 }
@@ -104,6 +117,7 @@ impl std::fmt::Display for HelperError {
             Self::Exec(err) => write!(f, "sandbox-exec: exec failed: {err}"),
             Self::FdLeak(why) => write!(f, "sandbox-exec: inherited descriptor: {why}"),
             Self::Ready(err) => write!(f, "sandbox-exec: readiness descriptor: {err}"),
+            Self::RuntimeVersion(why) => write!(f, "sandbox-exec: unsupported runtime: {why}"),
         }
     }
 }
@@ -121,6 +135,9 @@ pub struct SandboxArgs {
     /// the command as `TOMTE_BROKER_TOKEN`, so it never appears in the
     /// command line or the journaled manifest.
     pub token_env: bool,
+    /// Refuse before readiness unless `<command> --version`, run with an
+    /// empty environment in `/`, prints exactly this version.
+    pub runtime_version: Option<String>,
     /// The command and its arguments.
     pub command: Vec<OsString>,
 }
@@ -135,6 +152,10 @@ impl SandboxArgs {
         }
         if self.token_env {
             out.push(TOKEN_ENV_FLAG.into());
+        }
+        if let Some(version) = &self.runtime_version {
+            out.push(RUNTIME_VERSION_FLAG.into());
+            out.push(version.into());
         }
         for path in &self.read_only {
             out.push("--ro".into());
@@ -156,6 +177,7 @@ impl SandboxArgs {
             read_write: Vec::new(),
             ready_fd: None,
             token_env: false,
+            runtime_version: None,
             command: Vec::new(),
         };
         let mut args = args.into_iter();
@@ -181,6 +203,20 @@ impl SandboxArgs {
                 }
                 Some(TOKEN_ENV_FLAG) => {
                     parsed.token_env = true;
+                    continue;
+                }
+                Some(RUNTIME_VERSION_FLAG) => {
+                    let version = args.next().and_then(|v| v.into_string().ok());
+                    match version {
+                        Some(v) if parsed.runtime_version.is_none() && version_is_plain(&v) => {
+                            parsed.runtime_version = Some(v);
+                        }
+                        _ => {
+                            return Err(HelperError::Usage(format!(
+                                "{RUNTIME_VERSION_FLAG} needs one plain version"
+                            )));
+                        }
+                    }
                     continue;
                 }
                 Some("--ro") => &mut parsed.read_only,
@@ -220,16 +256,33 @@ pub fn check_landlock() -> Result<(), HelperError> {
 /// Restricts the calling process to `args`' roots with abstract-unix-socket
 /// and signal scoping, and fails unless fully enforced with `no_new_privs`.
 pub fn enforce(args: &SandboxArgs) -> Result<(), HelperError> {
+    enforce_with_file(args, None)
+}
+
+/// [`enforce`], plus read and write access to the single file `file`.
+fn enforce_with_file(args: &SandboxArgs, file: Option<&Path>) -> Result<(), HelperError> {
     let mut created = ruleset()?;
+    if let Some(path) = file {
+        let fd = PathFd::new(path).map_err(|e| HelperError::Rule(path.into(), e.to_string()))?;
+        let access = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
+        created = created
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(|e| HelperError::Rule(path.into(), e.to_string()))?;
+    }
     let rules = args
         .read_only
         .iter()
         .map(|p| (p, AccessFs::from_read(MIN_ABI)))
-        .chain(
-            args.read_write
-                .iter()
-                .map(|p| (p, AccessFs::from_all(MIN_ABI))),
-        );
+        .chain(args.read_write.iter().map(|p| {
+            (
+                p,
+                if p.is_file() {
+                    AccessFs::from_file(MIN_ABI)
+                } else {
+                    AccessFs::from_all(MIN_ABI)
+                },
+            )
+        }));
     for (path, access) in rules {
         let fd = PathFd::new(path).map_err(|e| HelperError::Rule(path.clone(), e.to_string()))?;
         created = created
@@ -310,6 +363,11 @@ pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
     if let Err(err) = seal_inherited_fds().and_then(|()| enforce(&parsed)) {
         return err;
     }
+    if let (Some(version), Some(program)) = (&parsed.runtime_version, parsed.command.first())
+        && let Err(err) = check_runtime_version(Path::new(program), version)
+    {
+        return err;
+    }
     if let Some(mut file) = ready.take()
         && let Err(err) = file.write_all(READY)
     {
@@ -331,6 +389,170 @@ pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
     HelperError::Exec(cmd.exec())
 }
 
+/// `[0-9A-Za-z.+-]+`: what [`SandboxArgs::runtime_version`] may hold.
+fn version_is_plain(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+}
+
+/// Runs `program --version` inside the enforced sandbox, before readiness:
+/// empty environment, working directory `/`, no stdin, stderr discarded,
+/// [`VERSION_TIMEOUT`]. Passes only on exit 0 with stdout exactly
+/// `version` and at most one trailing newline. The binary is trusted (it
+/// is the configured runtime); the check refuses one that is not the
+/// version this adapter was audited against, and names no agent path.
+pub fn check_runtime_version(program: &Path, version: &str) -> Result<(), HelperError> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::{ErrorKind, Read as _};
+    use std::process::Stdio;
+    let refuse = |why: String| HelperError::RuntimeVersion(why);
+    let deadline = std::time::Instant::now() + VERSION_TIMEOUT;
+    let mut child = Command::new(program)
+        .arg("--version")
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| refuse(format!("{}: {e}", program.display())))?;
+    let result = (|| {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| refuse("missing version pipe".into()))?;
+        fcntl_getfl(&stdout)
+            .and_then(|flags| fcntl_setfl(&stdout, flags | OFlags::NONBLOCK))
+            .map_err(|err| refuse(err.to_string()))?;
+        let mut out = Vec::new();
+        let mut buf = [0; VERSION_OUTPUT_MAX + 1];
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(refuse(format!(
+                    "--version timed out after {VERSION_TIMEOUT:?}"
+                )));
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => {
+                    if let Some(status) = child.try_wait().map_err(|err| refuse(err.to_string()))? {
+                        let printed = out.strip_suffix(b"\n").unwrap_or(&out);
+                        return if status.success() && printed == version.as_bytes() {
+                            Ok(())
+                        } else {
+                            Err(refuse(format!(
+                                "--version did not confirm {version:?} ({status})"
+                            )))
+                        };
+                    }
+                }
+                Ok(n) => {
+                    if out.len() + n > VERSION_OUTPUT_MAX {
+                        return Err(refuse("--version output too long".into()));
+                    }
+                    out.extend(buf.iter().take(n).copied());
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(e) => return Err(refuse(e.to_string())),
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+/// Names the one file under [`SOCK_DIR`] the workspace shell may also
+/// write: the generation's report.
+pub const REPORT_FILE_ENV: &str = "TOMTE_REPORT_FILE";
+
+/// The workspace shell: what `bash` is inside an agent-dir Launch
+/// (`crate::manifest::LaunchExtras::agent_dir`). Seals inherited
+/// descriptors, enters a nested Landlock domain without
+/// `crate::manifest::AGENT_DIR`, resets `HOME` to the workspace, then execs
+/// the real shell with `args`. Returns only on failure, and never runs the
+/// shell unrestricted.
+///
+/// The nested domain is what keeps the agent's credentials from workspace
+/// commands: besides the missing path, Landlock refuses a process in it
+/// `ptrace` access to the agent outside it (`/proc/<pid>/environ`, `mem`
+/// and `fd`), and its signal scope refuses `kill` across the boundary.
+///
+/// [`REPORT_FILE_ENV`], when set, names one file directly under
+/// [`SOCK_DIR`] that the domain may read and write. The value cannot widen
+/// anything: a nested domain only narrows the caller's.
+pub fn workspace_shell(args: impl IntoIterator<Item = OsString>) -> HelperError {
+    let (read_only, read_write) = workspace_shell_roots();
+    let rules = SandboxArgs {
+        read_only,
+        read_write,
+        ready_fd: None,
+        token_env: false,
+        runtime_version: None,
+        command: Vec::new(),
+    };
+    let report = match std::env::var_os(REPORT_FILE_ENV) {
+        None => None,
+        Some(path) if report_file(Path::new(&path)) => Some(PathBuf::from(path)),
+        Some(path) => return HelperError::Usage(format!("{REPORT_FILE_ENV} {path:?} refused")),
+    };
+    if let Err(err) =
+        seal_inherited_fds().and_then(|()| enforce_with_file(&rules, report.as_deref()))
+    {
+        return err;
+    }
+    let mut cmd = Command::new(REAL_SHELL);
+    // Inherit the actual cwd (not $PWD) for nested shells. Only a shell
+    // entering from the agent directory or outside /work needs a chdir.
+    if !std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(WORK_DIR)) {
+        cmd.current_dir(WORK_DIR);
+    }
+    cmd.arg0("bash")
+        .args(args)
+        .env("HOME", WORK_DIR)
+        .env_remove("PWD")
+        .env_remove("PI_CODING_AGENT_DIR");
+    HelperError::Exec(cmd.exec())
+}
+
+/// True if `path` is a plain file name directly under [`SOCK_DIR`].
+fn report_file(path: &Path) -> bool {
+    path.strip_prefix(SOCK_DIR)
+        .ok()
+        .and_then(Path::to_str)
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+/// True when this process was executed through the [`HOST_SHELL`] mount,
+/// whatever its `argv[0]`: inside an agent-dir Launch that path is this
+/// binary, and on a host it is never `tomted`.
+/// System shell binaries that an `agent_dir` Launch may replace with the
+/// workspace-shell wrapper (covers both Arch `/bin/sh -> bash` and Debian/Ubuntu
+/// `/bin/sh -> dash`).
+pub(crate) fn is_replaceable_shell(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(HOST_SHELL | "/bin/bash" | "/usr/bin/dash" | "/bin/dash" | "/usr/bin/sh" | "/bin/sh")
+    )
+}
+
+pub fn running_as_shell() -> std::io::Result<bool> {
+    std::fs::read_link("/proc/self/exe").map(|exe| is_replaceable_shell(&exe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +566,7 @@ mod tests {
             read_write: vec!["/work".into()],
             ready_fd: Some(7),
             token_env: true,
+            runtime_version: Some("1.7.0".into()),
             command: vec!["/bin/sh".into(), "-c".into(), "--ro".into()],
         };
         assert_eq!(SandboxArgs::parse(args.to_args()).unwrap(), args);
@@ -361,6 +584,16 @@ mod tests {
             vec!["--"],
             vec!["--ready-fd", "1", "--", "c"],
             vec!["--ready-fd", "x", "--", "c"],
+            vec!["--runtime-version", "--", "c"],
+            vec!["--runtime-version", "1 0", "--", "c"],
+            vec![
+                "--runtime-version",
+                "1",
+                "--runtime-version",
+                "2",
+                "--",
+                "c",
+            ],
         ] {
             let err = SandboxArgs::parse(bad.into_iter().map(OsString::from)).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_USAGE, "{err}");

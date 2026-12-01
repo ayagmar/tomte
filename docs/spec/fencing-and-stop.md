@@ -164,6 +164,14 @@ No PID is ever adopted or signalled; only the deterministic unit is probed
 or stopped. `tomted serve --scope-probe-deadline-ms` and
 `--reauthorization-deadline-ms` override the deadlines.
 
+Resource permits survive the restart. Every stored permit not yet `gone`
+awaits its probe, and until each one is confirmed live or gone `tomted`
+refuses every new Launch, with or without resources. A scope confirmed live
+keeps its permit, as does a `Failed(ReapUnconfirmed)` scope. Only a
+confirmed reap or absence releases a permit, never a deadline. The owner
+socket's `start` request takes an optional `"resources": ["heavy",
+"browser"]`, reserved with the registration.
+
 ## Limits
 
 - The daemon holds each Launch's PTY master. When `tomted` dies the terminal

@@ -38,7 +38,7 @@ fn mock_claude(dir: &Path) -> PathBuf {
             "#!/bin/sh\n\
              printf '\\033[1mmock claude\\033[0m in %s for %s\\n' \"$(pwd)\" \"$TOMTE_TASK_ID\"\n\
              test -n \"$TOMTE_BROKER_TOKEN\" && echo token-in-env\n\
-             head -n 1 /run/tomte/prompt.md\n\
+             head -n 1 /run/tomte/launch-*-g1-brief.md\n\
              test -s /run/tomte/anthropic-api-key && echo key-readable\n\
              echo \"debug: GITHUB_TOKEN={LEAKED}\"\n\
              echo \"$TOMTE_LAUNCH_ID\" > feature.txt\n\

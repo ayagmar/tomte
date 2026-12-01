@@ -32,13 +32,14 @@ impl Fixture {
         let forge = MockGitHub::start(&remote);
         Settings {
             repo: repo.clone(),
-            runtime: RuntimeSettings {
+            runtime: RuntimeSettings::Claude {
                 claude_bin: "/bin/false".into(),
                 model: None,
                 api_key_file: None,
             },
             disclosure: DisclosureAck::current(),
             recording: Default::default(),
+            resources: Default::default(),
             forge: Some(ForgeFile {
                 remote: remote.display().to_string(),
                 repo: REPO.into(),
@@ -394,6 +395,132 @@ fn restarted_push_guards_need_the_recorded_group_to_be_gone() {
             .state()
             .is_terminal()
     );
+}
+
+/// A crash between reap and report consumption never turns a review into
+/// a builder completion. A legacy scope with no permit must still get an
+/// authoritative absence probe before a staged successor can register.
+#[test]
+fn restart_invalidates_interrupted_reviews_and_probes_unreserved_predecessors() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tomte_core::{
+        evidence::ReviewRole,
+        ids::{AttemptId, Generation, LaunchId},
+        launch::{FailureReason, Launch, LaunchEvent, LaunchState},
+    };
+    use tomted::{
+        artifacts::ArtifactNames,
+        daemon::{Daemon, parse_args},
+        store::{LaunchClaims, Store},
+        supervisor::Supervisor,
+    };
+    let f = Fixture::new();
+    let tools = common::tools();
+    let sup = Supervisor::new(tools.clone(), f.home.clone()).unwrap();
+    let db = f.home.join(DB_FILE);
+    let launch = |name: &str, attempt: &str, gen_no| {
+        Launch::registered(
+            LaunchId::new(name).unwrap(),
+            AttemptId::new(attempt).unwrap(),
+            Generation(gen_no),
+        )
+    };
+    let legacy = launch("legacy", "legacy-attempt", 1);
+    let claims = LaunchClaims {
+        artifact_role: Some(ReviewRole::Reviewer),
+        ..LaunchClaims::NONE
+    };
+    let successor = launch("new", "legacy-attempt", 2);
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .register_launch(&legacy, &sup.scope_unit(legacy.id()), "[]", 0)
+            .unwrap();
+        std::fs::create_dir_all(sup.launch_dirs(legacy.id()).root).unwrap();
+        store
+            .record_launch_event(legacy.id(), LaunchEvent::CapabilityProbeFailed, 1)
+            .unwrap();
+        assert!(
+            store
+                .register_launch_with(
+                    &successor,
+                    &sup.scope_unit(successor.id()),
+                    "[]",
+                    &claims,
+                    2
+                )
+                .is_err()
+        );
+        for (name, report) in [
+            (
+                "valid",
+                "```tomte-review\n{\"version\":1,\"verdict\":\"pass\"}\n```",
+            ),
+            ("invalid", "trust me"),
+        ] {
+            let l = launch(name, name, 1);
+            let dir = sup.launch_dirs(l.id());
+            std::fs::create_dir_all(&dir.sock).unwrap();
+            std::fs::write(
+                dir.sock
+                    .join(ArtifactNames::new(l.id(), l.generation()).report),
+                report,
+            )
+            .unwrap();
+            store
+                .register_launch_with(&l, &sup.scope_unit(l.id()), "[]", &claims, 2)
+                .unwrap();
+            for event in [
+                LaunchEvent::ScopeSpawned,
+                LaunchEvent::ProcessExited(0),
+                LaunchEvent::ScopeReaped,
+            ] {
+                store.record_launch_event(l.id(), event, 3).unwrap();
+            }
+        }
+    }
+    let ctl = f.home.join("absent");
+    std::fs::write(&ctl, "#!/bin/sh\nprintf 'LoadState=not-found\\n'\n").unwrap();
+    std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = parse_args(
+        [
+            "--home".into(),
+            f.home.clone().into(),
+            "--repo".into(),
+            f.repo.clone().into(),
+        ],
+        tools.sandbox_helper,
+    )
+    .unwrap();
+    cfg.tools.systemctl = ctl;
+    let daemon = Daemon::start(cfg).unwrap();
+    for name in ["valid", "invalid"] {
+        let id = LaunchId::new(name).unwrap();
+        wait_for(
+            "interrupted reviewer invalidated",
+            Duration::from_secs(5),
+            || {
+                Store::open_read_only(&db)
+                    .unwrap()
+                    .launch(&id)
+                    .unwrap()
+                    .unwrap()
+                    .state()
+                    == LaunchState::Failed(FailureReason::ReportInvalid)
+            },
+        );
+    }
+    daemon
+        .ask(move |engine| {
+            engine.register_launch(
+                &successor,
+                &sup.scope_unit(successor.id()),
+                &[],
+                &claims.resources,
+                claims.artifact_role,
+            )
+        })
+        .unwrap();
 }
 
 #[test]

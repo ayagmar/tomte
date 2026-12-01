@@ -11,11 +11,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tomte_core::record::RawRecording;
 
-use crate::claude::{self, ClaudeRuntime};
+use crate::claude;
 use crate::daemon::{DaemonConfig, ForgeSettings};
 use crate::error::{Error, Result, io_at};
 use crate::host::HostTools;
 use crate::reconcile::Deadlines;
+use crate::store::PermitCapacity;
 use crate::trusted::CandidatePolicy;
 
 /// The settings file inside the state home.
@@ -41,22 +42,78 @@ pub struct Settings {
     /// What is recorded.
     #[serde(default)]
     pub recording: RecordingSettings,
+    /// Host resource permit capacities.
+    #[serde(default, skip_serializing_if = "ResourceSettings::is_default")]
+    pub resources: ResourceSettings,
 }
 
-/// `[runtime]`: the Claude Code runtime adapter.
+/// `[runtime]`: exactly one adapter. Existing Claude configurations retain their format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimeSettings {
-    /// The Claude Code executable (a single-file build), mounted read-only
-    /// into each Launch.
-    pub claude_bin: PathBuf,
-    /// `--model`, if set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// A file holding the Anthropic API key, handed to the Launch through
-    /// its private socket directory, never through its command line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_file: Option<PathBuf>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum RuntimeSettings {
+    /// Claude Code, using an optional Anthropic API key.
+    Claude {
+        /// A single-file executable mounted read-only.
+        claude_bin: PathBuf,
+        /// Model override.
+        model: Option<String>,
+        /// Host credential file.
+        api_key_file: Option<PathBuf>,
+    },
+    /// Pi, with an explicit provider/model and thinking level.
+    Pi {
+        /// Standalone Pi executable, mounted read-only.
+        pi_bin: PathBuf,
+        /// Provider-qualified model.
+        model: String,
+        /// Reasoning effort.
+        thinking: crate::pi::Thinking,
+        /// Optional reviewer model from the same provider.
+        reviewer_model: Option<String>,
+        /// Owner-only provider credential file.
+        credential_file: PathBuf,
+    },
+}
+
+impl RuntimeSettings {
+    /// The Pi seats selected by the owner, if this is a Pi runtime.
+    pub fn pi(&self) -> Option<crate::pi::PiRuntime> {
+        let Self::Pi {
+            pi_bin,
+            model,
+            thinking,
+            reviewer_model,
+            credential_file,
+        } = self
+        else {
+            return None;
+        };
+        let seat = |name: &str| crate::pi::PiModel {
+            model: name.into(),
+            thinking: *thinking,
+        };
+        Some(crate::pi::PiRuntime {
+            binary: pi_bin.clone(),
+            auth_file: credential_file.clone(),
+            builder: seat(model),
+            reviewer: seat(reviewer_model.as_ref().unwrap_or(model)),
+        })
+    }
+
+    /// The provider to which this runtime sends the task and source.
+    pub fn disclosure(&self) -> DisclosureAck {
+        match self {
+            Self::Claude { .. } => DisclosureAck::current(),
+            Self::Pi {
+                model,
+                reviewer_model,
+                ..
+            } => DisclosureAck {
+                provider: format!("pi:{};{}", model, reviewer_model.as_ref().unwrap_or(model)),
+                version: 1,
+            },
+        }
+    }
 }
 
 /// `[disclosure]`: which disclosure the owner accepted.
@@ -122,6 +179,52 @@ pub struct RecordingSettings {
     pub raw: bool,
 }
 
+/// `[resources]`: how many Launch scopes may hold each host resource class
+/// at once (ADR-0003 §4). Lowering a capacity never revokes a held permit;
+/// it only refuses new reservations until confirmed releases bring the
+/// count under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSettings {
+    /// Concurrent `heavy` scopes.
+    #[serde(default = "default_heavy")]
+    pub heavy: usize,
+    /// Concurrent `browser` scopes.
+    #[serde(default = "default_browser")]
+    pub browser: usize,
+}
+
+impl Default for ResourceSettings {
+    fn default() -> Self {
+        Self {
+            heavy: PermitCapacity::DEFAULT.heavy,
+            browser: PermitCapacity::DEFAULT.browser,
+        }
+    }
+}
+
+impl ResourceSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The capacity the store judges reservations against.
+    pub fn capacity(self) -> PermitCapacity {
+        PermitCapacity {
+            heavy: self.heavy,
+            browser: self.browser,
+        }
+    }
+}
+
+fn default_heavy() -> usize {
+    PermitCapacity::DEFAULT.heavy
+}
+
+fn default_browser() -> usize {
+    PermitCapacity::DEFAULT.browser
+}
+
 impl Settings {
     /// `<home>/tomte.toml`.
     pub fn path(home: &Path) -> PathBuf {
@@ -150,7 +253,7 @@ impl Settings {
                 home.display()
             ))
         })?;
-        if settings.disclosure != DisclosureAck::current() {
+        if settings.disclosure != settings.runtime.disclosure() {
             return Err(Error::Invalid(format!(
                 "the Confidentiality Disclosure accepted in {} is not the current one; \
                  run `tomte init --force` and accept it again",
@@ -184,15 +287,6 @@ impl Settings {
         fs::rename(&tmp, &path).map_err(io_at(&path))
     }
 
-    /// The runtime adapter.
-    pub fn runtime(&self) -> ClaudeRuntime {
-        ClaudeRuntime {
-            binary: self.runtime.claude_bin.clone(),
-            model: self.runtime.model.clone(),
-            api_key_file: self.runtime.api_key_file.clone(),
-        }
-    }
-
     /// The raw recording policy.
     pub fn raw_recording(&self) -> RawRecording {
         if self.recording.raw {
@@ -218,13 +312,14 @@ impl Settings {
                 token_file: f.token_file.clone(),
                 policy: CandidatePolicy::default(),
             }),
-            runtime: Some(self.runtime()),
+            runtime: Some(self.runtime.clone()),
             raw_recording: self.raw_recording(),
             observe_interval: Duration::from_secs(
                 self.forge
                     .as_ref()
                     .map_or(OBSERVE_INTERVAL_SECS, |f| f.observe_interval_secs.max(1)),
             ),
+            permits: self.resources.capacity(),
         }
     }
 }

@@ -49,6 +49,8 @@ agent's tools. Tomte isolates the agent from your home directory,
 credentials and other Launches; it does not inspect what the agent sends to
 its provider.
 
+To use Pi instead of Claude, replace `--api-key-file` in the example with `--pi-bin /path/to/standalone/pi --model openai-codex/gpt-6.2-sol --thinking medium --credential-file /path/to/private/auth.json`. Use an owner-only credential file for the selected provider, not your host agent directory. `--reviewer-model` selects a different model for reviewer plans. See [runtime adapters](docs/spec/runtime.md) for the isolation contract.
+
 A human lands the PR. Tomte notices the merge (`tomte serve` polls open PRs;
 without it, `tomte status` checks once) and credits the task only if the
 merged head is the exact candidate it prepared.

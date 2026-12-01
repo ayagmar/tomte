@@ -12,12 +12,13 @@
 //!
 //! The Attempt's state is never stored; `crate::status` derives it.
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tomte_core::evidence::ReviewRole;
 
 use std::path::PathBuf;
 
@@ -142,32 +143,63 @@ impl Daemon {
     /// any, is owned by `credential` from the moment it is written.
     fn start_launch(
         &self,
-        runtime: &ClaudeRuntime,
+        runtime: &crate::config::RuntimeSettings,
         attempt: &AttemptId,
         view: &TaskView,
         launch: &LaunchId,
         credential: &mut Option<Credential>,
         send: &mut dyn FnMut(TryMessage),
     ) -> Result<(RunningLaunch, TapReceiver)> {
-        let plan = runtime.plan(&view.spec, launch)?;
-        let spec = LaunchSpec {
-            launch: launch.clone(),
-            attempt: attempt.clone(),
-            generation: Generation(1),
-            source_repo: self.repo.clone(),
-            command: plan.command,
-            limits: ResourceLimits::default(),
-            extras: plan.extras,
+        let generation = Generation(1);
+        let prepare = |command, extras, brief: &str| {
+            self.sup
+                .prepare(LaunchSpec {
+                    launch: launch.clone(),
+                    attempt: attempt.clone(),
+                    generation,
+                    source_repo: self.repo.clone(),
+                    command,
+                    limits: ResourceLimits::default(),
+                    extras,
+                })
+                .and_then(|p| p.stage_artifacts(brief.as_bytes()))
+                .map_err(launch_error)
         };
-        let prepared = self.sup.prepare(spec).map_err(launch_error)?;
-        let sock = prepared.manifest().dirs().sock.clone();
-        for (name, contents) in &plan.files {
-            let path = sock.join(name);
-            if *name == claude::API_KEY_FILE {
-                *credential = Some(Credential(path.clone()));
+        let prepared = match runtime {
+            crate::config::RuntimeSettings::Claude {
+                claude_bin,
+                model,
+                api_key_file,
+            } => {
+                let plan = ClaudeRuntime {
+                    binary: claude_bin.clone(),
+                    model: model.clone(),
+                    api_key_file: api_key_file.clone(),
+                }
+                .plan(&view.spec, launch, generation)?;
+                let prepared = prepare(plan.command, plan.extras, &plan.brief)?;
+                for (name, contents) in plan.files {
+                    let path = prepared.manifest().dirs().sock.join(name);
+                    if name == claude::API_KEY_FILE {
+                        *credential = Some(Credential::Claude(path.clone()));
+                    }
+                    write_private(&path, &contents)?;
+                }
+                prepared
             }
-            write_private(&path, contents)?;
+            crate::config::RuntimeSettings::Pi { .. } => {
+                let (prepared, guard) = self.prepare_pi(
+                    attempt,
+                    launch,
+                    generation,
+                    ReviewRole::Builder,
+                    &claude::prompt(&view.spec),
+                )?;
+                *credential = Some(Credential::Pi { _dir: guard });
+                prepared
+            }
         }
+        .with_resources([tomte_core::schedule::Resource::Heavy]);
         let (tap, taps) = output_tap(TAP_QUEUE);
         let running = prepared.with_output(tap).spawn().map_err(launch_error)?;
         send(TryMessage::Started {
@@ -176,19 +208,115 @@ impl Daemon {
         });
         Ok((running, taps))
     }
+
+    fn prepare_pi(
+        &self,
+        attempt: &AttemptId,
+        launch: &LaunchId,
+        generation: Generation,
+        role: ReviewRole,
+        brief: &str,
+    ) -> Result<(crate::supervisor::PreparedLaunch, crate::pi::AgentDir)> {
+        let pi = self
+            .runtime
+            .as_ref()
+            .and_then(crate::config::RuntimeSettings::pi)
+            .ok_or_else(|| Error::Admission("no Pi runtime configured".into()))?;
+        // A second copy under a mounted system root or in the clone would
+        // bypass the agent-directory boundary regardless of file mode.
+        let source = fs::canonicalize(&self.repo).map_err(io_at(&self.repo))?;
+        let auth = fs::canonicalize(&pi.auth_file).map_err(io_at(&pi.auth_file))?;
+        if auth.starts_with(source)
+            || ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"]
+                .iter()
+                .any(|root| auth.starts_with(root))
+        {
+            return Err(Error::Admission(
+                "Pi credentials must be outside the repository and sandbox system mounts".into(),
+            ));
+        }
+        let plan = pi.plan(launch, generation, role)?;
+        let p = self
+            .sup
+            .prepare(LaunchSpec {
+                launch: launch.clone(),
+                attempt: attempt.clone(),
+                generation,
+                source_repo: self.repo.clone(),
+                command: plan.command.clone(),
+                limits: ResourceLimits::default(),
+                extras: plan.extras.clone(),
+            })
+            .and_then(|p| p.stage_artifacts(brief.as_bytes()))
+            .map_err(launch_error)?;
+        let credential = plan.stage(p.manifest().dirs())?;
+        Ok((p, credential))
+    }
+
+    /// Runs an independent reviewer in a fresh clone. The returned diagnostic
+    /// is scoped to the allocated Launch, not evidence that a candidate passed.
+    /// The evidence compiler separately requires a matching assignment and refs.
+    pub fn review(
+        &self,
+        attempt: &AttemptId,
+        generation: Generation,
+        brief: &str,
+    ) -> Result<(tomte_core::schedule::ScopeId, crate::pi::ReviewReport)> {
+        use tomte_core::launch::{ExitRecord, LaunchState};
+        let launch = crate::ids::new_launch_id()?;
+        let brief = format!("{brief}\n\n{}", crate::pi::REPORT_INSTRUCTIONS);
+        let (p, _credential) =
+            self.prepare_pi(attempt, &launch, generation, ReviewRole::Reviewer, &brief)?;
+        let path = p
+            .manifest()
+            .dirs()
+            .sock
+            .join(crate::artifacts::ArtifactNames::new(&launch, generation).report);
+        let outcome = p
+            .with_resources([tomte_core::schedule::Resource::Heavy])
+            .spawn()
+            .and_then(RunningLaunch::wait)
+            .map_err(launch_error)?;
+        if outcome.launch.state() != LaunchState::ExitedReportPending(ExitRecord::Exited(0)) {
+            self.sup
+                .report_finished(&launch, false)
+                .map_err(launch_error)?;
+            return Err(Error::Invalid(format!(
+                "review {launch} ended in {:?}",
+                outcome.launch.state()
+            )));
+        }
+        let mut bytes = Vec::new();
+        let read = fs::File::open(&path).and_then(|f| {
+            f.take(crate::pi::MAX_REPORT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        });
+        let report = crate::pi::parse_report(&bytes);
+        self.sup
+            .report_finished(&launch, read.is_ok() && report.defect.is_none())
+            .map_err(launch_error)?;
+        read.map_err(io_at(&path))?;
+        Ok((tomte_core::schedule::ScopeId { launch, generation }, report))
+    }
 }
 
 /// A runtime credential file, removed when dropped: when the Launch ends,
 /// and on every error or unwinding path before that. A crash is covered by
 /// the sweep at daemon start.
-struct Credential(PathBuf);
+enum Credential {
+    Claude(PathBuf),
+    Pi { _dir: crate::pi::AgentDir },
+}
 
 impl Drop for Credential {
     fn drop(&mut self) {
-        match fs::remove_file(&self.0) {
+        let Self::Claude(path) = self else {
+            return;
+        };
+        match fs::remove_file(&*path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => log(&format!("removing {}: {err}", self.0.display())),
+            Err(err) => log(&format!("removing {}: {err}", path.display())),
         }
     }
 }
@@ -201,9 +329,9 @@ fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(io_at(path))?;
-    fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(io_at(path))?;
     file.write_all(contents).map_err(io_at(path))
 }
 
