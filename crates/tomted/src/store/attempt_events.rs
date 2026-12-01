@@ -569,6 +569,9 @@ pub(super) fn append(
             sql_int("timestamp", now)?
         ],
     )?;
+    if matches!(record, AttemptRecord::Lifecycle {state,..} if state.is_terminal()) {
+        conn.execute("UPDATE decisions SET status='cancelled',version=version+1 WHERE attempt_id=?1 AND status='open'",[attempt.as_str()])?;
+    }
     Ok(())
 }
 

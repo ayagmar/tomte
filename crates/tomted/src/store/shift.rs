@@ -138,8 +138,19 @@ impl Store {
         deadline: &BootInstant,
     ) -> Result<()> {
         tomte_core::record::check_identifier(id)?;
-        self.conn.execute("INSERT INTO decisions(decision_id,attempt_id,boot_id,deadline_elapsed_ms,status) VALUES(?1,?2,?3,?4,'open')",params![id,attempt.as_str(),deadline.boot_id.as_str(),super::attempt_events::sql_int("deadline",deadline.elapsed_ms)?])?;
-        Ok(())
+        self.immediate(|s| {
+            let journal = super::attempt_events::load_v6(&s.conn, attempt)?;
+            if journal.attempt.state().is_terminal() {
+                return Err(refused("cannot open a decision on a terminal attempt"));
+            }
+            let elapsed = super::attempt_events::sql_int("deadline", deadline.elapsed_ms)?;
+            s.conn.execute(
+                "INSERT INTO decisions(decision_id,attempt_id,boot_id,deadline_elapsed_ms,status)
+                 VALUES(?1,?2,?3,?4,'open')",
+                params![id, attempt.as_str(), deadline.boot_id.as_str(), elapsed],
+            )?;
+            Ok(())
+        })
     }
     pub fn open_incident(
         &mut self,
@@ -167,20 +178,43 @@ impl Store {
         self.conn.execute("INSERT INTO incidents(incident_id,severity,kind,entity,generation,status) VALUES(?1,?2,?3,?4,?5,'open')",params![id,level,label,entity,generation])?;
         Ok(())
     }
-    /// The clock observation is taken after the transaction acquires its write lock.
+    pub fn answer_decision(
+        &mut self,
+        id: &str,
+        choice: String,
+        rationale: Option<String>,
+        clock: impl FnOnce() -> Option<BootInstant>,
+    ) -> Result<Value> {
+        self.immediate(|s| {
+            s.transition_decision(
+                id,
+                || {
+                    Ok(DecisionEvent::Answer {
+                        choice: text(choice)?,
+                        rationale: text(
+                            rationale.unwrap_or_else(|| "No rationale supplied".into()),
+                        )?,
+                    })
+                },
+                clock(),
+            )
+        })
+    }
+
+    /// Observe the clock under the write lock. Only read operator input for an open, unexpired question.
     pub fn apply_decision(
         &mut self,
         id: &str,
         event: DecisionEvent,
         clock: impl FnOnce() -> Option<BootInstant>,
     ) -> Result<Value> {
-        self.immediate(|s| s.transition_decision(id, event, clock()))
+        self.immediate(|s| s.transition_decision(id, || Ok(event), clock()))
     }
 
     fn transition_decision(
         &self,
         id: &str,
-        event: DecisionEvent,
+        event: impl FnOnce() -> Result<DecisionEvent>,
         now: Option<BootInstant>,
     ) -> Result<Value> {
         let (attempt,status,boot,elapsed): (String,String,String,i64) = self.conn.query_row(
@@ -197,7 +231,12 @@ impl Store {
             },
             default: SafeDefault::ParkAttempt,
         };
-        if let Some(SafeDefault::ParkAttempt) = state.apply(now.as_ref(), event).map_err(refused)? {
+        let effect = match state.apply(now.as_ref(), DecisionEvent::Tick) {
+            Err(tomte_core::shift::DecisionRefusal::NotDue) => state.apply(now.as_ref(), event()?),
+            outcome => outcome,
+        }
+        .map_err(refused)?;
+        if let Some(SafeDefault::ParkAttempt) = effect {
             let attempt = AttemptId::new(attempt)?;
             let already_parking = self.journaled_attempt(&attempt)?.is_some_and(|a| {
                 matches!(
@@ -296,14 +335,7 @@ impl Store {
                 decision,
                 choice,
                 rationale,
-            } => self.apply_decision(
-                &decision,
-                DecisionEvent::Answer {
-                    choice: text(choice)?,
-                    rationale: text(rationale.unwrap_or_else(|| "No rationale supplied".into()))?,
-                },
-                instant,
-            ),
+            } => self.answer_decision(&decision, choice, rationale, instant),
             ShiftCommand::Acknowledge { incident, note } => {
                 self.incident(&incident, IncidentInput::Ack(text(note)?))
             }

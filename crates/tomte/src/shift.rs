@@ -1,4 +1,5 @@
 use clap::{Args, Subcommand};
+use std::io::{self, Write};
 use tomted::control::ShiftCommand;
 
 #[derive(Subcommand)]
@@ -89,29 +90,40 @@ impl Commands {
                 command: self.into(),
             },
         )?;
-        if json {
-            println!("{reply}");
+        let mut out = io::stdout().lock();
+        let result = if json {
+            writeln!(out, "{reply}")
         } else {
-            render(&reply);
+            render(&mut out, &reply)
+        }
+        .and_then(|()| out.flush());
+        if let Err(source) = result
+            && source.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(tomted::Error::Io {
+                path: "stdout".into(),
+                source,
+            });
         }
         Ok(std::process::ExitCode::SUCCESS)
     }
 }
 
-fn render(value: &serde_json::Value) {
+fn render(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
     match value {
-        serde_json::Value::Array(rows) if rows.is_empty() => println!("No receipts."),
-        serde_json::Value::Array(rows) => rows.iter().for_each(render),
+        serde_json::Value::Array(rows) if rows.is_empty() => writeln!(out, "No receipts."),
+        serde_json::Value::Array(rows) => rows.iter().try_for_each(|v| render(out, v)),
         serde_json::Value::Object(fields) => {
             for (key, v) in fields {
                 match v {
-                    serde_json::Value::Object(_) => render(v),
-                    serde_json::Value::String(s) => println!("{key}: {s}"),
-                    _ => println!("{key}: {v}"),
-                }
+                    serde_json::Value::Object(_) => render(out, v),
+                    serde_json::Value::String(s) => writeln!(out, "{key}: {s}"),
+                    _ => writeln!(out, "{key}: {v}"),
+                }?;
             }
+            Ok(())
         }
-        v => println!("{v}"),
+        v => writeln!(out, "{v}"),
     }
 }
 

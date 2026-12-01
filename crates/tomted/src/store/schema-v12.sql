@@ -1,14 +1,14 @@
 -- One revision-tagged row per folded Git spec, including leaves without edges.
 CREATE TABLE task_deps (
  task_id TEXT PRIMARY KEY REFERENCES task_specs(task_id) ON DELETE CASCADE,
- spec_oid TEXT NOT NULL CHECK(length(spec_oid) IN (40,64) AND spec_oid NOT GLOB '*[^0-9a-f]*'),
+ spec_oid TEXT NOT NULL CHECK(length(spec_oid) IN (40,64) AND spec_oid NOT GLOB '*[^0-9a-f]*' AND trim(spec_oid,'0')!=''),
  depends_on TEXT NOT NULL CHECK(json_type(depends_on)='array'),
  lane TEXT NOT NULL CHECK(lane IN ('product','maintenance')),
  write_paths TEXT NOT NULL CHECK(json_type(write_paths)='array'),
  dual_review INTEGER NOT NULL CHECK(dual_review IN (0,1)),
  version INTEGER NOT NULL CHECK(version>0)
 ) STRICT;
-INSERT INTO task_deps SELECT task_id,head_oid,deps,'product','[]',0,1 FROM task_specs;
+-- Only a fold of the Git ref may populate task_deps, never the legacy cache.
 CREATE TABLE decisions (
  decision_id TEXT PRIMARY KEY CHECK(length(decision_id)>0), attempt_id TEXT NOT NULL REFERENCES attempts,
  boot_id TEXT NOT NULL CHECK(length(boot_id)>0), deadline_elapsed_ms INTEGER NOT NULL CHECK(deadline_elapsed_ms>=0),
@@ -36,7 +36,8 @@ CREATE TABLE host_cordons (
 CREATE TABLE outcome_receipts (
  receipt_id TEXT PRIMARY KEY CHECK(length(receipt_id)>0), record TEXT NOT NULL CHECK(json_type(record)='object'),
  task_id TEXT GENERATED ALWAYS AS (json_extract(record,'$.task_id')) STORED NOT NULL,
- spec_oid TEXT GENERATED ALWAYS AS (json_extract(record,'$.spec_oid')) STORED NOT NULL,
+ spec_oid TEXT GENERATED ALWAYS AS (json_extract(record,'$.spec_oid')) STORED NOT NULL
+ CHECK(json_type(record,'$.spec_oid') IS 'text' AND length(spec_oid) IN (40,64) AND spec_oid NOT GLOB '*[^0-9a-f]*' AND trim(spec_oid,'0')!=''),
  final_state TEXT GENERATED ALWAYS AS (json_extract(record,'$.final_state')) STORED NOT NULL CHECK(final_state IN ('Parked','Succeeded','Exhausted')),
  version INTEGER NOT NULL DEFAULT 1 CHECK(version=1),
  CHECK(json_type(record,'$.evidence') IS 'array' AND json_type(record,'$.open_decisions') IS 'array' AND json_type(record,'$.open_incidents') IS 'array'),

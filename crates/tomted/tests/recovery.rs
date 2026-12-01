@@ -142,6 +142,9 @@ fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
         why_summary: "Waiting for confirmation".into(),
     };
     store.record_receipt("morning", &receipt).unwrap();
+    for malformed in ["a".repeat(39), "G".repeat(40), "0".repeat(64)] {
+        assert!(db.execute("INSERT INTO outcome_receipts(receipt_id,record) SELECT 'broken',json_set(record,'$.spec_oid',?1) FROM outcome_receipts WHERE receipt_id='morning'",[malformed]).is_err());
+    }
     assert!(store.record_receipt("morning", &receipt).is_err());
     drop(store);
     assert_eq!(
@@ -189,6 +192,58 @@ fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
         json(&["receipt", "list", "--task", "absent"]),
         serde_json::json!([])
     );
+}
+
+#[test]
+fn migration_does_not_certify_old_dependencies_even_when_the_git_tip_matches() {
+    use tomted::{
+        git::Git,
+        task::{self, TaskOp},
+    };
+    let f = Fixture::new();
+    let git = Git::open(&f.repo).unwrap();
+    let id = "tm-0000000000000001";
+    let op = TaskOp::Create {
+        task_id: id.into(),
+        title: "First".into(),
+        body: String::new(),
+        acceptance: vec![],
+        deps: vec![],
+        policy: Default::default(),
+    };
+    let tip = task::write_op_commit(&git, &op, None).unwrap();
+    git.create_ref(&task::task_ref(id).unwrap(), &tip, "fixture")
+        .unwrap();
+    let db = Connection::open(f.home.join(DB_FILE)).unwrap();
+    db.execute(
+        "INSERT INTO task_specs VALUES(?1,'First','','[]','[\"wrong\"]',NULL,?2,1)",
+        params![id, tip.as_str()],
+    )
+    .unwrap();
+    let store = store::Store::open(&f.home.join(DB_FILE)).unwrap();
+    assert!(store.task_heads().unwrap().is_empty());
+    assert!(store.task(id).unwrap().is_none());
+    drop(store);
+    assert!(f.run(&["tasks", "reindex"]).status.success());
+    let store = store::Store::open_read_only(&f.home.join(DB_FILE)).unwrap();
+    let (spec, _) = store.task(id).unwrap().unwrap();
+    assert_eq!(spec.head_oid, tip.as_str());
+    assert!(spec.deps.is_empty());
+}
+
+#[test]
+fn receipt_list_exits_successfully_when_the_reader_closes_stdout() {
+    let f = Fixture::new();
+    for args in [vec!["receipt", "list"], vec!["receipt", "list", "--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = f.cmd().args(args).stdout(writer).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 struct Fixture {

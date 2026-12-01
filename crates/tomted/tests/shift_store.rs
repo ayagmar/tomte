@@ -1,8 +1,8 @@
 use rusqlite::Connection;
 use tomte_core::{
     attempt::AttemptState,
-    ids::{AttemptId, BootId, Rationale},
-    shift::{BootInstant, DecisionEvent},
+    ids::{AttemptId, BootId},
+    shift::BootInstant,
 };
 use tomted::store::Store;
 
@@ -82,11 +82,21 @@ fn fixture_rows(
 
 #[test]
 fn legacy_task_alias_attempt_and_scheduler_admission_survive_the_upgrade() {
-    for (schema, admission) in [(V6, "owner"), (V11, "scheduler")] {
+    const V5: &str = include_str!("fixtures/schema-v5.sql");
+    for (schema, admission) in [(V5, "owner"), (V6, "owner"), (V11, "scheduler")] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(schema).unwrap();
+        if schema == V5 {
+            conn.execute_batch("PRAGMA foreign_keys=ON;
+                INSERT INTO task_specs VALUES ('task-a','Fixture','body','[\"test\"]','[]',NULL,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1);
+                INSERT INTO task_aliases VALUES(4,'task-a');
+                INSERT INTO attempts VALUES ('attempt-a','task-a',NULL,123);
+                INSERT INTO launches VALUES ('l-old','attempt-a',1,'tomte-old.scope','[]','Running',0,124);
+                INSERT INTO launch_events VALUES ('l-old',1,'ScopeSpawned',125);
+                INSERT INTO excerpts VALUES ('l-old',1,'ready',5,0,126);").unwrap();
+        }
         // Compare every legacy column, including history and live reservations.
         let mut tables = conn
             .prepare(
@@ -112,16 +122,8 @@ fn legacy_task_alias_attempt_and_scheduler_admission_survive_the_upgrade() {
         for (sql, before) in legacy_rows {
             assert_eq!(fixture_rows(&conn, &sql).unwrap(), before, "{sql}");
         }
-        let (spec, alias) = store.task("task-a").unwrap().unwrap();
-        assert_eq!(
-            (
-                spec.title.as_str(),
-                spec.body.as_str(),
-                spec.acceptance,
-                alias
-            ),
-            ("Fixture", "body", vec!["test".to_string()], Some(4))
-        );
+        assert!(store.task("task-a").unwrap().is_none());
+        assert!(store.task_heads().unwrap().is_empty());
         let legacy: (String, i64, String) = conn
             .query_row(
                 "SELECT task_id,created_at,admission FROM attempts WHERE attempt_id='attempt-a'",
@@ -130,10 +132,11 @@ fn legacy_task_alias_attempt_and_scheduler_admission_survive_the_upgrade() {
             )
             .unwrap();
         assert_eq!(legacy, ("task-a".into(), 123, admission.into()));
-        let projection:(String,String,String,i64)=conn.query_row("SELECT spec_oid,lane,write_paths,dual_review FROM task_deps WHERE task_id='task-a'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM pragma_table_list WHERE strict AND name IN ('task_deps','decisions','incidents','host_cordons','outcome_receipts','lane_leases','sse_events')",[],|r|r.get::<_,i64>(0)).unwrap(),7);
         assert_eq!(
-            projection,
-            ("a".repeat(40), "product".into(), "[]".into(), 0)
+            conn.pragma_query_value(None, "integrity_check", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
         );
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -163,17 +166,49 @@ fn wal_snapshot_and_cursor_agree_even_if_another_writer_commits_during_read() {
     drop(store);
     let mut store = Store::open(&path).unwrap();
     assert!(store.allocate_worker(&attempt).unwrap() > first);
+    store.set_meta("example", "before").unwrap();
     let (title, epoch, cursor) = store
         .shift_snapshot(|s| {
-            writer.execute("UPDATE task_specs SET title='Updated'", [])?;
-            Ok(s.task_view("#4")?.spec.title)
+            writer.execute("UPDATE meta SET value='after' WHERE key='example'", [])?;
+            s.meta("example")
         })
         .unwrap();
-    assert_eq!(title, "Fixture");
-    let (title, again, next) = store
-        .shift_snapshot(|s| Ok(s.task_view("#4")?.spec.title))
+    assert_eq!(title.as_deref(), Some("before"));
+    let (title, again, next) = store.shift_snapshot(|s| s.meta("example")).unwrap();
+    assert_eq!(
+        (title, again, next),
+        (Some("after".into()), epoch, cursor + 1)
+    );
+}
+
+#[test]
+fn terminal_attempt_cancels_open_questions_and_refuses_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(V11).unwrap();
+    let mut s = Store::open(&path).unwrap();
+    let a = AttemptId::new("attempt-a").unwrap();
+    s.set_attempt_budget(&a, 1, 1, 1).unwrap();
+    let deadline = BootInstant {
+        boot_id: BootId::new("b").unwrap(),
+        elapsed_ms: 1,
+    };
+    s.open_decision("before", &a, &deadline).unwrap();
+    let step = s
+        .apply_attempt_event(&a, tomte_core::attempt::AttemptEvent::BudgetExhausted, 2)
         .unwrap();
-    assert_eq!((title, again, next), ("Updated".into(), epoch, cursor + 1));
+    assert_eq!(step.attempt.state(), &AttemptState::Exhausted);
+    assert!(s.open_decision("after", &a, &deadline).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(decision_id||':'||status||':'||version) FROM decisions",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "before:cancelled:2"
+    );
 }
 
 #[test]
@@ -191,17 +226,17 @@ fn answering_at_deadline_or_on_another_boot_commits_the_park_and_answer_together
             elapsed_ms,
         };
         s.open_decision("question", &a, &time("b", 10)).unwrap();
-        let answer = || DecisionEvent::Answer {
-            choice: Rationale::new("continue").unwrap(),
-            rationale: Rationale::new("reviewed").unwrap(),
+        let answer = |s: &mut Store, boot: &str, elapsed, choice: &str, rationale: &str| {
+            s.answer_decision("question", choice.into(), Some(rationale.into()), || {
+                Some(time(boot, elapsed))
+            })
         };
+        assert!(answer(&mut s, "b", 9, "", "invalid choice").is_err());
+        assert!(answer(&mut s, "b", 9, "continue", "").is_err());
         if expires {
             db.execute_batch("CREATE TRIGGER fail_answer BEFORE UPDATE ON decisions BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
             let watermark = s.shift_snapshot(|_| Ok(())).unwrap();
-            assert!(
-                s.apply_decision("question", answer(), || Some(time(boot, elapsed)))
-                    .is_err()
-            );
+            assert!(answer(&mut s, boot, elapsed, "", "").is_err());
             assert_eq!(s.shift_snapshot(|_| Ok(())).unwrap(), watermark);
             assert_eq!(
                 s.journaled_attempt(&a).unwrap().unwrap().state(),
@@ -209,9 +244,12 @@ fn answering_at_deadline_or_on_another_boot_commits_the_park_and_answer_together
             );
             db.execute_batch("DROP TRIGGER fail_answer").unwrap();
         }
-        let reply = s
-            .apply_decision("question", answer(), || Some(time(boot, elapsed)))
-            .unwrap();
+        let (choice, rationale) = if expires {
+            ("", "")
+        } else {
+            ("continue", "reviewed")
+        };
+        let reply = answer(&mut s, boot, elapsed, choice, rationale).unwrap();
         assert_eq!(
             reply["status"],
             if expires {
@@ -227,9 +265,6 @@ fn answering_at_deadline_or_on_another_boot_commits_the_park_and_answer_together
             ),
             expires
         );
-        assert!(
-            s.apply_decision("question", answer(), || Some(time("b", 1)))
-                .is_err()
-        );
+        assert!(answer(&mut s, "b", 1, "continue", "reviewed").is_err());
     }
 }

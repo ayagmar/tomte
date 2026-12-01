@@ -87,7 +87,7 @@ repository than `tomte.toml` is refused.
 | `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--depends-on` (`--dep`, repeatable), `--lane product\|maintenance`, `--write-path` (repeatable), `--dual-review`. Stores the scheduling policy in Git. An empty path set denotes the whole tree; shift admission and dual-seat enforcement are S3-05. Writes `refs/tomte/tasks/<id>` through a journaled CAS. |
 | `tomte task show <task>` | The task spec; `--json` for the exact spec. |
 | `tomte task rm <task> --reason R` | Tombstones the task; refs are never deleted. |
-| `tomte tasks reindex` | Rebuilds task specs from the refs, keeping intents and aliases. |
+| `tomte tasks reindex` | Rebuilds task specs from the refs, keeping intents and aliases. Run this after upgrading from schema v11 or earlier: v12 leaves existing tasks unindexed until it reads their Git refs. |
 | `tomte capsule <task\|op>` | Seals and prints the replay capsule of an intent. |
 | `tomte backup <dir>` / `tomte restore <dir>` | Database plus a bundle of `refs/tomte/*`; restore into an empty state home and repository. |
 
