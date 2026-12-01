@@ -76,7 +76,7 @@ pub struct MockGitHub {
 }
 
 const STALL: Duration = Duration::from_secs(10);
-const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
+pub const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
 
 impl MockGitHub {
     pub fn start(remote: &Path) -> Self {
@@ -118,6 +118,24 @@ impl MockGitHub {
             .unwrap()
             .resources
             .insert(format!("/repos/{REPO}/{path}"), json);
+    }
+
+    /// Corrupt one field of an otherwise valid response; fail on fixture drift.
+    pub fn omit(&self, path: &str, pointer: &str, field: &str) {
+        let mut state = self.state.lock().unwrap();
+        let response = state
+            .resources
+            .get_mut(&format!("/repos/{REPO}/{path}"))
+            .unwrap();
+        assert!(
+            response
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .is_some()
+        );
     }
 
     /// Hold this GET, then return 503 on this and every subsequent poll.

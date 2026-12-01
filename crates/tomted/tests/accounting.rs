@@ -91,6 +91,17 @@ impl Submitted {
         );
         drop(bound);
         drop(gitbroker);
+        // Broker::drop wakes its acceptor thread asynchronously; wait until it
+        // drops its last Arc<HeldLog<Engine>> so the single-writer lock is free.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&log) > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&log),
+            1,
+            "broker thread still holds engine"
+        );
         drop(log);
         Self {
             _tmp: tmp,
