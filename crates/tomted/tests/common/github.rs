@@ -446,8 +446,8 @@ impl IntentLog for HeldLog {
     ) -> tomted::Result<()> {
         self.engine.record_push_child(op, child)
     }
-    fn push_child(&self, op: &OpId) -> tomted::Result<Option<tomted::quiescence::PushChild>> {
-        self.engine.push_child(op)
+    fn push_proof(&self, op: &OpId) -> tomted::Result<tomted::quiescence::PushProof> {
+        self.engine.push_proof(op)
     }
 
     fn journal_push(&self, intent: Intent, submission: Submission) -> tomted::Result<Intent> {

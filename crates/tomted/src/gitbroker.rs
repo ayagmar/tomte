@@ -57,7 +57,7 @@ use crate::fence::{Crossed, FenceTable, GateRefusal};
 use crate::forge::{self, ForgeConfig, ForgeError, GitHub};
 use crate::ids;
 use crate::manifest::LaunchDirs;
-use crate::quiescence::{OpLocks, PushChild};
+use crate::quiescence::{OpLocks, PushChild, PushProof};
 use crate::store::Submission;
 use crate::supervisor::{EngineJob, JournalEntry, LAUNCHES_DIR};
 use crate::trusted::{self, CandidatePolicy, PushExit, TrustedRepo};
@@ -78,7 +78,7 @@ pub trait IntentLog: Send + Sync + fmt::Debug {
     fn journal_pr(&self, intent: Intent, push_op: &OpId) -> Result<Intent>;
     /// Record the process group immediately after spawn (or positive spawn failure).
     fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()>;
-    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>>;
+    fn push_proof(&self, op: &OpId) -> Result<PushProof>;
     /// Appends `event` to `op`.
     fn record(&self, op: &OpId, event: &IntentEvent) -> Result<Intent>;
     /// One intent.
@@ -109,8 +109,8 @@ impl IntentLog for Mutex<Engine> {
     fn record_push_child(&self, op: &OpId, child: PushChild) -> Result<()> {
         engine(self).store.record_push_child(op, &child)
     }
-    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>> {
-        engine(self).store.push_child(op)
+    fn push_proof(&self, op: &OpId) -> Result<PushProof> {
+        engine(self).store.push_proof(op)
     }
 
     fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
@@ -195,9 +195,9 @@ impl IntentLog for WriterLog {
         let op = op.clone();
         self.ask(move |e| e.store.record_push_child(&op, &child))
     }
-    fn push_child(&self, op: &OpId) -> Result<Option<PushChild>> {
+    fn push_proof(&self, op: &OpId) -> Result<PushProof> {
         let op = op.clone();
-        self.ask(move |e| e.store.push_child(&op))
+        self.ask(move |e| e.store.push_proof(&op))
     }
 
     fn journal_push(&self, intent: Intent, submission: Submission) -> Result<Intent> {
@@ -1012,7 +1012,7 @@ impl GitBroker {
 
     fn push_quiescence(&self, op: &OpId) -> Result<Quiescence> {
         self.locks
-            .probe_push(op, self.log.push_child(op)?, self.quiescence_wait)
+            .probe_push(op, self.log.push_proof(op)?, self.quiescence_wait)
     }
 
     /// Removes every candidate pin in the trusted repository that no

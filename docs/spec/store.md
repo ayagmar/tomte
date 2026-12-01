@@ -86,7 +86,9 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 
 Schema 6 also stores the repository, head branch, PR title and unmarked body for each submission. Migration fills these from v5 push records without dispatching a push or a PR. Before upgrading, take a backup if you need to return to v5: a v5 binary refuses a v6 database.
 
-Schema 7 adds `push_children` and an index over permits awaiting a probe. It leaves existing pushes without a child record. Neither migration nor a missing lock proves a process group is gone. For an unresolved pre-v7 push, a crash between spawn and recording, or an unverifiable boot or namespace, polling takes no observation and owner resolution is refused. Back up before upgrading if you need to return to v6.
+Schema 7 adds `push_children` and an index over permits awaiting a probe. It leaves existing pushes without a child record. Neither migration nor a missing lock proves a process group is gone. Back up before upgrading if you need to return to an older schema.
+
+Schema 8 stores a `push_boot_witnesses` row (machine ID and kernel boot ID) in the same transaction as each new submission, before Git can start. For unresolved submissions already in the database, migration records the upgrade boot. Upgrade on the original host. This baseline is not evidence that Git started or stopped. If the child record is missing, a daemon restart alone cannot clear the guard. Reboot the same host after the baseline was recorded: with a free op lock, reconciliation can then check the remote, and a parked push can be resolved. This assumes the host has a stable, unique `/etc/machine-id` and exposes its real kernel boot ID. Moving the database to another machine is not proof of a reboot.
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a

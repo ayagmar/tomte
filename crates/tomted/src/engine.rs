@@ -232,7 +232,7 @@ impl Engine {
         let op = intent.op_id();
         match intent.target() {
             IntentTarget::RemotePush { .. } => {
-                self.locks.probe_push(op, self.store.push_child(op)?, wait)
+                self.locks.probe_push(op, self.store.push_proof(op)?, wait)
             }
             IntentTarget::GitRef { .. } => self.locks.probe(op, wait),
             IntentTarget::PrCreate { .. } => Ok(Quiescence::Confirmed),

@@ -137,6 +137,63 @@ fn unknown_after(cause: UnknownCause, probes: u8) -> IntentState {
     })
 }
 
+#[test]
+fn restart_after_spawn_without_group_record_needs_an_independent_boot_witness() {
+    let fx = Fixture::new("boot", QUICK, SLOW);
+    let db = rusqlite::Connection::open(rusqlite_path(&fx)).unwrap();
+    db.execute_batch("CREATE TRIGGER lose_child BEFORE INSERT ON push_children BEGIN SELECT RAISE(ABORT, 'lost group write'); END;").unwrap();
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    assert!(!fx.submit(&candidate).starts_with("ok "));
+    let op = only_submission(&fx).push_op;
+    assert_eq!(fx.state(&op), IntentState::Crossing);
+    assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::At(candidate));
+    assert!(fx.log.push_proof(&op).unwrap().child.is_none());
+    let cfg = broker_config(&fx.home, &fx.remote, &fx.github, QUICK, SLOW);
+    let config = Config::new(fx.home.clone(), fx._tmp.path().join("repo"));
+    drop((fx._socket, fx.broker, fx.log));
+    let mut reopened = None;
+    wait_for(
+        "restart after child insert failure",
+        QUICK,
+        || match Engine::open(config.clone()) {
+            Ok(engine) => {
+                reopened = Some(engine);
+                true
+            }
+            Err(tomted::Error::WriterBusy(_)) => false,
+            Err(err) => panic!("{err}"),
+        },
+    );
+    let engine = Arc::new(std::sync::Mutex::new(reopened.unwrap()));
+    let broker = GitBroker::new(cfg, engine.clone(), FenceTable::at_startup()).unwrap();
+    assert_eq!(broker.reconcile(&op).unwrap().last_probe().0, 0);
+    assert!(engine.lock().unwrap().reindex().is_err());
+    // Model reboot by changing only the persisted boot baseline. Neither a
+    // different machine nor a still-held op lock is proof of local absence.
+    let machine: String = db
+        .query_row(
+            "SELECT machine_id FROM push_boot_witnesses WHERE op_id=?1",
+            [op.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute("UPDATE push_boot_witnesses SET boot_id='00000000-0000-4000-8000-000000000001',machine_id='11111111111111111111111111111111'",[]).unwrap();
+    assert_eq!(broker.reconcile(&op).unwrap().last_probe().0, 0);
+    db.execute("UPDATE push_boot_witnesses SET machine_id=?1", [machine])
+        .unwrap();
+    let lock = OpLocks::open(&fx.home.join("ops"))
+        .unwrap()
+        .acquire(&op)
+        .unwrap();
+    assert!(engine.lock().unwrap().reindex().is_err());
+    drop(lock);
+    engine.lock().unwrap().reindex().unwrap();
+    assert_eq!(
+        broker.reconcile(&op).unwrap().state(),
+        &IntentState::ObservedApplied(AppliedBasis::RemoteObservedAtCandidate)
+    );
+}
+
 /// Scenario 7a: the remote applies the push, then the answer is lost (a
 /// post-update hook outlives the push budget). The push times out, its
 /// process group is killed, and `git ls-remote` finds the branch at the
@@ -170,7 +227,7 @@ fn scenario_7a_lost_push_response_reconciles_from_the_remote() {
         .parse()
         .unwrap();
     assert!(
-        matches!(fx.log.push_child(&push).unwrap(),Some(tomted::quiescence::PushChild::Group { pgid, .. }) if pgid == seen)
+        matches!(fx.log.push_proof(&push).unwrap().child,Some(tomted::quiescence::PushChild::Group { pgid, .. }) if pgid == seen)
     );
     assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::At(candidate));
     assert_eq!(fx.github.posts(), 1);
@@ -1068,8 +1125,8 @@ impl IntentLog for StaleChanges {
     ) -> tomted::Result<()> {
         self.log.record_push_child(op, child)
     }
-    fn push_child(&self, op: &OpId) -> tomted::Result<Option<tomted::quiescence::PushChild>> {
-        self.log.push_child(op)
+    fn push_proof(&self, op: &OpId) -> tomted::Result<tomted::quiescence::PushProof> {
+        self.log.push_proof(op)
     }
 
     fn journal_push(&self, i: Intent, s: Submission) -> tomted::Result<Intent> {

@@ -135,7 +135,11 @@ pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()
             int(now)
         ],
     )?;
-    Ok(())
+    super::push_children::insert_witness(
+        conn,
+        &submission.push_op,
+        &crate::quiescence::BootWitness::current()?,
+    )
 }
 
 /// Links the PR intent `pr_op` to its submission (inside the transaction

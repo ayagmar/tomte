@@ -5,7 +5,19 @@ use tomte_core::ids::OpId;
 
 use super::Store;
 use crate::Result;
-use crate::quiescence::PushChild;
+use crate::quiescence::{BootWitness, PushChild, PushProof};
+
+pub(super) fn insert_witness(
+    conn: &rusqlite::Connection,
+    op: &OpId,
+    witness: &BootWitness,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO push_boot_witnesses(op_id,machine_id,boot_id) VALUES (?1,?2,?3)",
+        params![op.as_str(), witness.machine, witness.boot],
+    )?;
+    Ok(())
+}
 
 impl Store {
     pub(crate) fn record_push_child(&mut self, op: &OpId, child: &PushChild) -> Result<()> {
@@ -24,8 +36,21 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn push_child(&self, op: &OpId) -> Result<Option<PushChild>> {
-        Ok(self
+    pub(crate) fn push_proof(&self, op: &OpId) -> Result<PushProof> {
+        let witness = self
+            .conn
+            .query_row(
+                "SELECT machine_id,boot_id FROM push_boot_witnesses WHERE op_id=?1",
+                [op.as_str()],
+                |row| {
+                    Ok(BootWitness {
+                        machine: row.get(0)?,
+                        boot: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        let child = self
             .conn
             .query_row(
                 "SELECT boot_id,pid_namespace,pgid FROM push_children WHERE op_id=?1",
@@ -41,6 +66,7 @@ impl Store {
                     })
                 },
             )
-            .optional()?)
+            .optional()?;
+        Ok(PushProof { child, witness })
     }
 }

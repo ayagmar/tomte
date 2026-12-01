@@ -413,6 +413,13 @@ CREATE TABLE push_children (
              AND pgid IS NOT NULL AND pgid BETWEEN 1 AND 2147483647))
 ) STRICT;
 ",
+    r"
+CREATE TABLE push_boot_witnesses (
+    op_id TEXT PRIMARY KEY REFERENCES submissions(push_op),
+    machine_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL
+) STRICT;
+",
 ];
 
 /// The newest schema version this build knows.
@@ -1059,6 +1066,19 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 }
             }
         }
+        if index == 7 {
+            let pending = op_ids(
+                &tx,
+                "SELECT s.push_op FROM submissions s JOIN intents i ON i.op_id=s.push_op WHERE i.terminal=0",
+                [],
+            )?;
+            if !pending.is_empty() {
+                let witness = crate::quiescence::BootWitness::current()?;
+                for op in pending {
+                    push_children::insert_witness(&tx, &op, &witness)?;
+                }
+            }
+        }
         tx.pragma_update(
             None,
             "user_version",
@@ -1275,7 +1295,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

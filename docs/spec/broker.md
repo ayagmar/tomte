@@ -115,7 +115,7 @@ Reconciliation takes one observation and commits it
 - **Push:** only once the push is quiescent: its op lock (held by the push
   child through its stdin, as for the task CAS) is free and the recorded
   process group is absent in the same boot and PID namespace (or spawning
-  returned an error). A free lock or dead group leader alone is insufficient. Then `git ls-remote`:
+  returned an error). A later kernel boot on the same host independently proves that no process from the witnessed boot survived, even if the group record was lost. The op lock must still be free. A free lock or dead group leader alone is insufficient. Then `git ls-remote`:
   at the candidate is `ObservedApplied(RemoteObservedAtCandidate)`;
   unchanged is inconclusive and stays `OutcomeUnknown`; anything else parks
   on a divergence. The push is never repeated.

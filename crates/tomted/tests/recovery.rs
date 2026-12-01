@@ -374,6 +374,19 @@ fn restarted_push_guards_need_the_recorded_group_to_be_gone() {
     assert!(open().owner_resolve(&op, &resolution).is_err());
     db.execute("UPDATE push_children SET pid_namespace=pid_namespace-1", [])
         .unwrap();
+    open().reindex().unwrap();
+    // Back to the original v5 facts: no PGID. Migration witnessed the
+    // upgrade boot; only a subsequent reboot can clear this owner guard.
+    db.execute("DELETE FROM push_children", []).unwrap();
+    assert!(open().owner_resolve(&op, &resolution).is_err());
+    assert_eq!(
+        db.execute(
+            "UPDATE push_boot_witnesses SET boot_id='00000000-0000-4000-8000-000000000001'",
+            []
+        )
+        .unwrap(),
+        1
+    );
     assert!(
         open()
             .owner_resolve(&op, &resolution)
