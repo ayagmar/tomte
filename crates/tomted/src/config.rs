@@ -325,6 +325,7 @@ impl Settings {
     /// the in-sandbox helper binary.
     pub fn daemon_config(&self, home: &Path, helper: PathBuf) -> DaemonConfig {
         DaemonConfig {
+            dashboard: None,
             home: home.to_path_buf(),
             repo: self.repo.clone(),
             tools: HostTools::system(helper),

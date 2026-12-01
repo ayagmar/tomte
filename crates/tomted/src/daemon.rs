@@ -52,6 +52,8 @@ const WRITE_RETRY: Duration = Duration::from_millis(500);
 /// Daemon settings.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
+    /// Opt-in loopback projection listener. Zero selects an ephemeral port.
+    pub dashboard: Option<u16>,
     /// The state home: database, locks, Launch directories, control sockets.
     pub home: PathBuf,
     /// The managed repository; Launch workspaces are cloned from it.
@@ -141,6 +143,7 @@ pub struct Daemon {
     pub(crate) low_risk_paths: Vec<String>,
     pub(crate) runtime: Option<RuntimeSettings>,
     observe_interval: Duration,
+    dashboard: Option<u16>,
     recovery: Option<thread::JoinHandle<()>>,
     pub(crate) scheduler: std::sync::Mutex<crate::scheduler::Scheduler>,
 }
@@ -155,6 +158,7 @@ impl Daemon {
     /// the stop socket.
     pub fn start(config: DaemonConfig) -> Result<Self> {
         let DaemonConfig {
+            dashboard,
             home,
             repo,
             tools,
@@ -260,6 +264,7 @@ impl Daemon {
             thread::spawn(move || recover_sessions(&sup, broker.as_deref(), &writer, settling))
         };
         let daemon = Self {
+            dashboard,
             home,
             repo,
             sup,
@@ -332,6 +337,10 @@ impl Daemon {
     /// owner requests until the process ends.
     pub fn serve(mut self) -> Result<()> {
         let owner = bind(&owner_socket(&self.home))?;
+        let _dashboard = self
+            .dashboard
+            .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
+            .transpose()?;
         let recovery = self.recovery.take();
         let (ready, recovered) = mpsc::channel();
         let needs_broker = self.broker.is_some();
@@ -868,9 +877,25 @@ pub fn parse_args(
     let mut policy = CandidatePolicy::default();
     let mut forbidden: Option<Vec<String>> = None;
     let mut permits = PermitCapacity::DEFAULT;
-    let mut args = args.into_iter();
+    let mut dashboard = None;
+    let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or("non-UTF-8 flag")?.to_owned();
+        if flag == "--dashboard" {
+            dashboard = Some(
+                if args
+                    .peek()
+                    .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"--"))
+                {
+                    utf8(args.next().ok_or("missing dashboard port")?)?
+                        .parse()
+                        .map_err(|_| "invalid dashboard port")?
+                } else {
+                    crate::dashboard::DEFAULT_PORT
+                },
+            );
+            continue;
+        }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         let ms = |v: std::ffi::OsString| {
             v.to_str()
@@ -948,6 +973,7 @@ pub fn parse_args(
         }
     };
     Ok(DaemonConfig {
+        dashboard,
         home: home.ok_or("--home is required")?,
         repo: repo.ok_or("--repo is required")?,
         tools,

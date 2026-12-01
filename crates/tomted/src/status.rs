@@ -590,7 +590,92 @@ impl TaskReport {
     }
 }
 
+/// Class 1/2 display rows. Never serialize task specs, journal notes, paths,
+/// evidence payloads or arbitrary owner text across the HTTP boundary.
+#[derive(Default, serde::Serialize)]
+pub struct Dashboard {
+    now: Vec<String>,
+    work: Vec<String>,
+    waits: Vec<String>,
+    why: Vec<String>,
+    evidence: Vec<String>,
+    budgets: Vec<String>,
+    permits: Vec<String>,
+}
+
 impl Report {
+    /// Read the same scheduling and evidence facts for both status clients.
+    pub fn enrich(
+        &mut self,
+        store: &Store,
+        policy: Option<&tomte_core::evidence::DraftCiPolicy>,
+    ) -> Result<()> {
+        let now = tomte_core::ids::ObservedAt(crate::ids::now_ms());
+        for attempt in self.tasks.iter_mut().filter_map(|t| t.attempt.as_mut()) {
+            attempt.enrich(store, policy, now)?;
+        }
+        Ok(())
+    }
+
+    /// Read-only subset of the CLI report, grouped by the operator's question.
+    pub fn dashboard(&self) -> Dashboard {
+        let mut rows = Dashboard::default();
+        for task in &self.tasks {
+            let name = task
+                .task
+                .alias
+                .map_or_else(|| "Unaliased task".into(), |a| format!("Task #{a}"));
+            let Some(a) = &task.attempt else {
+                rows.work.push(format!("{name}: no attempt yet"));
+                continue;
+            };
+            let why = a.attempt.why(&a.view());
+            rows.work.push(format!("{name}: {}", why.state));
+            rows.why
+                .push(format!("{name}: {} ({})", why.reason, why.consumer));
+            for l in &a.launches {
+                if !l.state().is_terminal() {
+                    rows.now
+                        .push(format!("{name}: {} {}", l.id(), state_label(l.state())));
+                }
+            }
+            for w in &a.details.waits {
+                let pos = w
+                    .position
+                    .map_or_else(|| "not due".into(), |n| n.to_string());
+                rows.waits.push(format!(
+                    "{name}: {}, {} ms (queue {pos})",
+                    w.class, w.age_ms
+                ));
+            }
+            if let Some(join) = &a.details.join {
+                rows.why
+                    .push(format!("{name}: {}: {}", join.state, join.reason));
+            }
+            for (lane, verdict) in [
+                ("Draft CI", &a.details.draft_ci),
+                ("Independent review", &a.details.independent_review),
+            ] {
+                if let Some(verdict) = verdict {
+                    rows.evidence.push(format!("{name}: {lane}: {verdict}"));
+                }
+            }
+            if a.journaled {
+                let b = a.attempt.budget();
+                rows.budgets.push(format!(
+                    "{name}: {} launches and {} rework rounds remaining",
+                    b.remaining_launches(),
+                    b.remaining_reworks()
+                ));
+            }
+            for (id, permits) in &a.details.permits {
+                rows.permits
+                    .push(format!("{name}: {id}: {}", permits.join(", ")));
+            }
+        }
+        rows
+    }
+
     /// `tomte status` text, without the daemon line.
     pub fn render(&self) -> String {
         let mut out = String::new();

@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "strict": true, "skipLibCheck": true, "module": "ESNext", "target": "ES2022",
+    "moduleResolution": "bundler", "isolatedModules": true, "verbatimModuleSyntax": true,
+    "lib": ["DOM", "DOM.Iterable", "ES2022"], "types": ["svelte", "vite/client"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.svelte"]
+}

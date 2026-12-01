@@ -325,6 +325,7 @@ fn dropped_running_launch_settles_before_its_permit_is_released() {
     let (dropped, next) = (launch_id("Pdd"), launch_id("Pdn"));
     let _scopes = Scopes(vec![dropped.clone(), next.clone()]);
     let daemon = tomted::daemon::Daemon::start(tomted::daemon::DaemonConfig {
+        dashboard: None,
         home: home.clone(),
         repo: repo.clone(),
         tools: tools(),
