@@ -436,7 +436,17 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
 fn why(config: Config, target: &str) -> Result<ExitCode, tomted::Error> {
     if target == "host" {
         let s = tomted::store::Store::open_read_only(&config.home.join(tomted::engine::DB_FILE))?;
-        println!("{}", run::host_report(&config.home, &s)?);
+        use std::io::{self, Write};
+        let report = run::host_report(&config.home, &s)?;
+        let mut stdout = io::stdout().lock();
+        if let Err(source) = writeln!(stdout, "{report}").and_then(|()| stdout.flush())
+            && source.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(tomted::Error::Io {
+                path: "stdout".into(),
+                source,
+            });
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let policy = run::reporting_policy(&config.home)?;

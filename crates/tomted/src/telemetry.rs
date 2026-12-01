@@ -2,6 +2,7 @@
 use crate::{Engine, Error, Result, error::io_at};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -11,18 +12,20 @@ pub const MAX_AGE_MS: u64 = 15_000;
 pub(crate) const COOLDOWN_MS: u64 = 60_000;
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Metrics {
-    pub max_millicelsius: Option<i64>,
+    pub zone_millicelsius: BTreeMap<u32, i64>,
     pub load_one: f64,
     pub available_ram_bytes: u64,
     pub available_disk_bytes: u64,
 }
 impl Metrics {
-    pub(crate) fn hazards(&self, disk_floor: u64) -> [(&'static str, Option<bool>); 3] {
-        [
-            ("thermal", self.max_millicelsius.map(|t| t >= 85_000)),
-            ("ram", Some(self.available_ram_bytes < 512 * 1024 * 1024)),
-            ("disk", Some(self.available_disk_bytes < disk_floor)),
-        ]
+    pub(crate) fn hazards(&self, disk_floor: u64) -> impl Iterator<Item = (String, bool)> {
+        self.zone_millicelsius
+            .iter()
+            .map(|(id, t)| (format!("thermal:{id}"), *t >= 85_000))
+            .chain([
+                ("ram".into(), self.available_ram_bytes < 512 * 1024 * 1024),
+                ("disk".into(), self.available_disk_bytes < disk_floor),
+            ])
     }
 }
 pub trait Reader {
@@ -47,6 +50,19 @@ fn invalid(field: &str) -> Error {
 fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(io_at(path))
 }
+/// CLOCK_BOOTTIME is in the collector's boot, including after writer queue delays.
+fn boot_now(boot_id: BootId) -> Result<BootInstant> {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let elapsed_ms = u64::try_from(t.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1000))
+        .and_then(|ms| ms.checked_add(u64::try_from(t.tv_nsec).ok()? / 1_000_000))
+        .ok_or_else(|| invalid("boot clock"))?;
+    Ok(BootInstant {
+        boot_id,
+        elapsed_ms,
+    })
+}
 impl Reader for LinuxReader {
     fn now(&self) -> Result<BootInstant> {
         let id = read(&self.proc_root.join("sys/kernel/random/boot_id"))?;
@@ -54,19 +70,10 @@ impl Reader for LinuxReader {
             return Err(invalid("boot identity"));
         }
         let boot_id = BootId::new(id.trim())?;
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-        let elapsed_ms = u64::try_from(t.tv_sec)
-            .ok()
-            .and_then(|s| s.checked_mul(1000))
-            .and_then(|ms| ms.checked_add(u64::try_from(t.tv_nsec).ok()? / 1_000_000))
-            .ok_or_else(|| invalid("boot clock"))?;
-        Ok(BootInstant {
-            boot_id,
-            elapsed_ms,
-        })
+        boot_now(boot_id)
     }
     fn metrics(&self, state: &Path) -> Result<Metrics> {
-        let mut max_millicelsius = None;
+        let mut zone_millicelsius = BTreeMap::new();
         match fs::read_dir(&self.thermal_root) {
             Ok(entries) => {
                 for entry in entries {
@@ -80,8 +87,13 @@ impl Reader for LinuxReader {
                             .trim()
                             .parse::<i64>()
                             .map_err(|_| invalid("temperature"))?;
-                        max_millicelsius =
-                            Some(max_millicelsius.map_or(temp, |t: i64| t.max(temp)));
+                        let id = entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("thermal_zone"))
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .ok_or_else(|| invalid("thermal zone ID"))?;
+                        zone_millicelsius.insert(id, temp);
                     }
                 }
             }
@@ -107,7 +119,7 @@ impl Reader for LinuxReader {
             })
             .ok_or_else(|| invalid("MemAvailable"))?;
         Ok(Metrics {
-            max_millicelsius,
+            zone_millicelsius,
             load_one,
             available_ram_bytes,
             available_disk_bytes: crate::recorder::free_bytes(state)?.min(
@@ -131,29 +143,54 @@ pub struct Observation<'a> {
     age_ms: u64,
     metrics: &'a Metrics,
 }
-#[derive(Debug, Default)]
+#[derive(Debug)]
+pub(crate) struct Checkpoint {
+    pub accepted: BootInstant,
+    pub seq: u64,
+}
+#[derive(Debug)]
 pub(crate) struct Monitor {
-    seq: u64,
     last: Option<(BootInstant, Metrics)>,
-    high_water: Option<BootInstant>,
+    high_water: Option<Checkpoint>,
+}
+impl Monitor {
+    pub(crate) fn restore(store: &crate::store::Store) -> Result<Self> {
+        Ok(Self {
+            last: None,
+            high_water: store.host_checkpoint()?,
+        })
+    }
+}
+pub struct Reading {
+    at: BootInstant,
+    metrics: Result<Metrics>,
+}
+impl Reading {
+    pub fn collect(reader: &impl Reader, state: &Path) -> Result<Self> {
+        Ok(Self {
+            at: reader.now()?,
+            metrics: reader.metrics(state),
+        })
+    }
 }
 impl Engine {
-    pub fn sample_host(&mut self, reader: &impl Reader) -> Result<()> {
+    pub fn accept_reading(
+        &mut self,
+        reading: Result<Reading>,
+        clock: impl FnOnce(BootId) -> Result<BootInstant>,
+    ) -> Result<()> {
         self.monitor.last = None;
-        let at = reader.now()?;
-        let metrics = reader.metrics(self.home());
-        let now = reader.now()?;
-        let fresh =
-            age(&now, &at).is_some_and(|a| a <= MAX_AGE_MS)
-                && self.monitor.high_water.as_ref().is_none_or(|last| {
-                    last.boot_id != at.boot_id || at.elapsed_ms >= last.elapsed_ms
-                });
-        if fresh {
-            self.monitor.high_water = Some(now.clone());
-        }
-        self.monitor.seq = self
+        let Reading { at, metrics } = reading?;
+        let now = clock(at.boot_id.clone())?;
+        let fresh = age(&now, &at).is_some_and(|a| a <= MAX_AGE_MS)
+            && self.monitor.high_water.as_ref().is_none_or(|last| {
+                last.accepted.boot_id != at.boot_id || at.elapsed_ms >= last.accepted.elapsed_ms
+            });
+        let seq = self
             .monitor
-            .seq
+            .high_water
+            .as_ref()
+            .map_or(0, |c| c.seq)
             .checked_add(1)
             .ok_or_else(|| invalid("sample sequence"))?
             .max(at.elapsed_ms);
@@ -163,20 +200,23 @@ impl Engine {
                 .as_ref()
                 .ok()
                 .filter(|_| fresh)
-                .map(|m| m.hazards(self.config.storage.free_floor_bytes)),
+                .map(|m| m.hazards(self.config.storage.free_floor_bytes).collect()),
             &at,
-            self.monitor.seq,
+            seq,
         )?;
         if fresh {
             self.monitor.last = Some((at, metrics?));
+            self.monitor.high_water = Some(Checkpoint { accepted: now, seq });
         }
         Ok(())
     }
     pub fn host_sample(&self, now: Option<&BootInstant>) -> SampleStatus<'_> {
-        let Some((at, m)) = &self.monitor.last else {
+        let (Some((at, m)), Some(checkpoint)) = (&self.monitor.last, &self.monitor.high_water)
+        else {
             return SampleStatus::Unknown;
         };
         let Some(age_ms) = now
+            .filter(|n| age(n, &checkpoint.accepted).is_some())
             .and_then(|n| age(n, at))
             .filter(|age| *age <= MAX_AGE_MS)
         else {
@@ -185,17 +225,56 @@ impl Engine {
         let observation = Observation {
             boot_id: at.boot_id.as_str(),
             elapsed_ms: at.elapsed_ms,
-            sample_seq: self.monitor.seq,
+            sample_seq: checkpoint.seq,
             age_ms,
             metrics: m,
         };
         if m.hazards(self.config.storage.free_floor_bytes)
-            .iter()
-            .any(|(_, bad)| *bad == Some(true))
+            .any(|(_, bad)| bad)
         {
             SampleStatus::Unhealthy(observation)
         } else {
             SampleStatus::Healthy(observation)
+        }
+    }
+}
+/// Dropping the serving scope interrupts the interval and waits for any in-flight read.
+pub(crate) struct Sampler {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Sampler {
+    pub(crate) fn start(
+        writer: crate::gitbroker::WriterLog,
+        mut collect: impl FnMut() -> Result<Reading> + Send + 'static,
+    ) -> Self {
+        let (stop, shutdown) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let observation = collect();
+                match writer.ask(move |engine| Ok(engine.accept_reading(observation, boot_now))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => crate::daemon::log(&format!("host telemetry: {e}")),
+                    Err(_) => break,
+                }
+                if shutdown.recv_timeout(std::time::Duration::from_secs(5))
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }

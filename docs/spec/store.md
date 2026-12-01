@@ -52,6 +52,8 @@ open leaves another repository's owner as it was.
 
 ## SQLite
 
+Schema 13 stores the last accepted host sample key and acceptance time in `host_sample_key`. It stores the consecutive infrastructure failure count and any unconsumed streak in `infra_streak`. Neither table restores healthy telemetry. Older binaries refuse a schema 13 database. Before upgrading from schema 12, let any active `auto:thermal` cause recover: schema 12 did not record which zone was hot, so schema 13 cannot automatically clear that legacy cause.
+
 Settings are applied and read back on every open: `journal_mode = WAL`,
 `synchronous = FULL`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`,
 `journal_size_limit` = the 64 MB WAL target, `busy_timeout = 5 s`. A

@@ -83,7 +83,7 @@ repository than `tomte.toml` is refused.
 | `tomte decision answer ID --choice CHOICE [--rationale TEXT]` | Answer before the deadline. A late answer or changed boot parks the attempt instead. |
 | `tomte incident ack ID --note TEXT` / `incident resolve ID --resolution TEXT` | Acknowledgement does not clear a hazard. Resolution requires proof for an unconfirmed reap or unsettled intent. |
 | `tomte shift rehearse --max-duration-secs N --max-launches N [--json]` | Check the running daemon's Tier-1 host, forge credentials, telemetry, task DAG, unresolved hazards and positive caps. A failed check exits nonzero. Does not start a shift. |
-| `tomte why host` | Show the latest host sample and each active cordon. |
+| `tomte why host` | Show the latest host sample and each active cordon, including thermal causes by zone. Before upgrading from schema 12, let any legacy `auto:thermal` cause recover; it has no zone identity. See [store compatibility](docs/spec/store.md#sqlite). |
 | `tomte cordon set CAPABILITY --cause KEY` / `cordon clear CAPABILITY --cause KEY` | Set or clear one manual cause. `--host` defaults to `local`. |
 | `tomte receipt list [--task ID]` / `receipt show ID` | Read immutable outcome receipts. Shift commands accept `--json` and use the owner socket when the daemon is serving. |
 | `tomte task add` | `--title`, `--body`, `--accept` (repeatable), `--depends-on` (`--dep`, repeatable), `--lane product\|maintenance`, `--write-path` (repeatable), `--dual-review`. Stores the scheduling policy in Git. An empty path set denotes the whole tree; shift admission and dual-seat enforcement are S3-05. Writes `refs/tomte/tasks/<id>` through a journaled CAS. |

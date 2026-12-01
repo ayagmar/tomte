@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    telemetry::{COOLDOWN_MS, MAX_AGE_MS},
+    telemetry::{COOLDOWN_MS, Checkpoint, MAX_AGE_MS},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
@@ -36,7 +36,10 @@ impl Store {
     pub fn active_cordons(&self) -> Result<Vec<ActiveCordon>> {
         let mut stmt=self.conn.prepare("SELECT host_id,capability,cause_key,
             CASE WHEN cause_key GLOB 'auto:reap:*' AND state='cooling' THEN 'awaiting_reap' ELSE state END
-            FROM host_cordons ORDER BY host_id,capability,cause_key")?;
+            FROM host_cordons
+            UNION ALL SELECT 'local','all','auto:infra','pending' FROM infra_streak WHERE pending=1 AND NOT EXISTS (
+                SELECT 1 FROM host_cordons WHERE host_id='local' AND capability='all' AND cause_key='auto:infra')
+            ORDER BY 1,2,3")?;
         let rows = stmt.query_map([], |r| {
             Ok(ActiveCordon {
                 host: r.get(0)?,
@@ -62,23 +65,44 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
     }
+    pub(crate) fn host_checkpoint(&self) -> Result<Option<Checkpoint>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT boot_id, accepted_ms, sample_seq FROM host_sample_key WHERE singleton=1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(boot, ms, seq)| {
+            Ok(Checkpoint {
+                accepted: BootInstant {
+                    boot_id: BootId::new(boot)?,
+                    elapsed_ms: sql_uint("acceptance time", ms)?,
+                },
+                seq: sql_uint("sample sequence", seq)?,
+            })
+        })
+        .transpose()
+    }
     pub(crate) fn update_cordons(
         &mut self,
         now: &BootInstant,
-        hazards: Option<[(&str, Option<bool>); 3]>,
+        hazards: Option<Vec<(String, bool)>>,
         at: &BootInstant,
         seq: u64,
     ) -> Result<()> {
         self.immediate(|s| {
             s.reconcile_reaps(now)?;
-            let new_fault = s.consume_infra_streak()?;
-            if new_fault || hazards.is_some() {
-                s.cooldown("infra", new_fault, at, now, seq)?;
-            }
-            for (key, observation) in hazards.into_iter().flatten() {
-                if let Some(bad) = observation {
-                    s.cooldown(key, bad, at, now, seq)?;
-                }
+            if let Some(hazards) = hazards {
+                let pending = s.conn.execute("UPDATE infra_streak SET pending=0 WHERE pending=1", [])? != 0;
+                s.cooldown("infra", pending, at, now, seq)?;
+                for (key, bad) in hazards { s.cooldown(&key, bad, at, now, seq)?; }
+                s.conn.execute(
+                    "INSERT OR REPLACE INTO host_sample_key(singleton,boot_id,elapsed_ms,accepted_ms,sample_seq)
+                     VALUES(1,?1,?2,?3,?4)",
+                    params![at.boot_id.as_str(), sql_int("sample time",at.elapsed_ms)?, sql_int("acceptance time",now.elapsed_ms)?, sql_int("sample sequence",seq)?],
+                )?;
             }
             Ok(())
         })
@@ -99,18 +123,6 @@ impl Store {
                     SELECT 1 FROM incidents i WHERE i.kind='reap_unconfirmed' AND i.entity=l.launch_id
                     AND i.generation=l.generation AND i.status!='resolved'))",[])?;
         Ok(())
-    }
-    /// Three consecutive terminal infrastructure failures in registration order. Consume each streak end once.
-    fn consume_infra_streak(&self) -> Result<bool> {
-        let fault:Option<String>=self.conn.query_row("SELECT CAST(max(n) AS TEXT) FROM (
-            SELECT rowid AS n,state FROM launches WHERE terminal=1 ORDER BY rowid DESC LIMIT 3)
-            HAVING count(*)=3 AND sum(state IN ('Failed(IsolationUnsupported)','Failed(SetupTimeout)','Failed(Crash)'))=3",[],|r|r.get(0)).optional()?;
-        let Some(id) = fault else { return Ok(false) };
-        Ok(self.conn.execute(
-            "INSERT INTO meta(key,value) VALUES('last_infra_streak',?1)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
-            [id],
-        )? == 1)
     }
     fn cooldown(
         &self,

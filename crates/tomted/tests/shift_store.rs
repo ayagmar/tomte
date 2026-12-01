@@ -10,6 +10,32 @@ const V11: &str = include_str!("fixtures/schema-v11.sql");
 const V6: &str = include_str!("fixtures/schema-v6.sql");
 
 #[test]
+fn upgrade_latches_only_previously_unconsumed_infra_streaks() {
+    for consumed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(V11).unwrap();
+        db.execute_batch(include_str!("../src/store/schema-v12.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 12).unwrap();
+        db.execute("INSERT INTO launches(launch_id,attempt_id,generation,scope_unit,manifest,state,terminal,created_at) SELECT 'l'||value,'attempt-a',1,'unit'||value,'[]',CASE value WHEN 4 THEN 'Completed' ELSE 'Failed(Crash)' END,1,0 FROM json_each('[1,2,3,4]')",[]).unwrap();
+        if consumed {
+            db.execute("INSERT INTO meta(key,value) SELECT 'last_infra_streak',CAST(rowid AS TEXT) FROM launches WHERE launch_id='l3'",[]).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .active_cordons()
+                .unwrap()
+                .iter()
+                .any(|cause| cause.cause == "auto:infra"),
+            !consumed
+        );
+    }
+}
+
+#[test]
 fn spec_oid_checks_examine_bytes_after_an_embedded_nul() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -172,7 +198,7 @@ fn legacy_task_alias_attempt_and_scheduler_admission_survive_the_upgrade() {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            12
+            tomted::store::SCHEMA_VERSION
         );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r

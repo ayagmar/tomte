@@ -8,6 +8,24 @@ use std::{
 use tomted::control::{self, RecoveryRequest};
 
 #[test]
+fn why_host_exits_cleanly_when_the_pipe_reader_closes() {
+    let home = tempfile::tempdir().unwrap();
+    drop(tomted::store::Store::open(&home.path().join(tomted::engine::DB_FILE)).unwrap());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_tomte"))
+        .env_clear()
+        .env("HOME", home.path())
+        .arg("--home")
+        .arg(home.path())
+        .args(["why", "host"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+}
+#[test]
 fn rehearsal_exit_code_follows_the_daemon_report_and_never_runs_offline_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

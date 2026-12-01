@@ -27,7 +27,7 @@ impl Default for Host {
             time: 100,
             metrics: Some(Metrics {
                 load_one: 1.,
-                max_millicelsius: Some(42_000),
+                zone_millicelsius: [(0, 42_000), (1, 38_000)].into(),
                 available_disk_bytes: 1 << 30,
                 available_ram_bytes: 1 << 30,
             }),
@@ -45,6 +45,15 @@ impl Reader for Host {
         self.metrics
             .clone()
             .ok_or_else(|| Error::Invalid("no data".into()))
+    }
+}
+trait SampleHost {
+    fn sample_host(&mut self, reader: &Host) -> Result<()>;
+}
+impl SampleHost for Engine {
+    fn sample_host(&mut self, reader: &Host) -> Result<()> {
+        let reading = tomted::telemetry::Reading::collect(reader, self.home());
+        self.accept_reading(reading, |_| reader.now())
     }
 }
 const CAPS: ShiftBounds = ShiftBounds {
@@ -85,7 +94,7 @@ fn linux_vm_without_zones_can_report_but_unreadable_advertised_sensors_fail_clos
         thermal_root: thermal_root.clone(),
     };
     let m = reader.metrics(root)?;
-    assert_eq!(m.max_millicelsius, None);
+    assert!(m.zone_millicelsius.is_empty());
     assert_eq!(m.load_one, 0.25);
     assert_eq!(m.available_ram_bytes, 5000 * 1024);
     assert_eq!(
@@ -95,7 +104,10 @@ fn linux_vm_without_zones_can_report_but_unreadable_advertised_sensors_fail_clos
     fs::create_dir_all(thermal_root.join("thermal_zone0")).unwrap();
     assert!(reader.metrics(root).is_err());
     fs::write(thermal_root.join("thermal_zone0/temp"), "92000\n").unwrap();
-    assert_eq!(reader.metrics(root)?.max_millicelsius, Some(92000));
+    assert_eq!(
+        reader.metrics(root)?.zone_millicelsius.get(&0),
+        Some(&92000)
+    );
     fs::write(proc_root.join("meminfo"), "MemAvailable: 123 MB").unwrap();
     assert!(reader.metrics(root).is_err());
     Ok(())
@@ -109,7 +121,7 @@ fn recovery_of_one_sensor_cannot_clear_another_or_spend_an_attempt() -> Result<(
     let mut h = Host::default();
     let clean = h.metrics.clone();
     let m = h.metrics.as_mut().unwrap();
-    m.max_millicelsius = Some(97000);
+    m.zone_millicelsius.insert(0, 97000);
     m.available_disk_bytes = 0;
     m.available_ram_bytes = 0;
     e.sample_host(&h)?;
@@ -123,7 +135,7 @@ fn recovery_of_one_sensor_cannot_clear_another_or_spend_an_attempt() -> Result<(
     assert!(e.sample_host(&h).is_err());
     assert_eq!(e.store().active_cordons()?.len(), 3);
     h.metrics = clean.clone();
-    h.metrics.as_mut().unwrap().max_millicelsius = None;
+    h.metrics.as_mut().unwrap().zone_millicelsius.remove(&0); // The other sensor is still cool.
     h.metrics.as_mut().unwrap().available_disk_bytes = 0;
     e.sample_host(&h)?;
     assert_eq!(
@@ -155,6 +167,43 @@ fn recovery_of_one_sensor_cannot_clear_another_or_spend_an_attempt() -> Result<(
     Ok(())
 }
 #[test]
+fn same_boot_restart_keeps_the_sample_barrier_but_not_a_live_observation() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = common::fixture_repo(dir.path());
+    let home = dir.path().join("home");
+    let open = || Engine::open(Config::new(home.clone(), repo.clone()));
+    let mut e = open()?;
+    let mut h = Host::default();
+    e.sample_host(&h)?;
+    e.sample_host(&h)?;
+    let sample =
+        |e: &Engine, h: &Host| serde_json::to_value(e.host_sample(h.now().ok().as_ref())).unwrap();
+    let reading = tomted::telemetry::Reading::collect(&h, e.home());
+    // At acceptance, sequence and elapsed time coincide. Restarting the allocator
+    // from elapsed time alone would emit the same sequence a second time.
+    h.time += 2;
+    e.accept_reading(reading, |_| h.now())?;
+    let before = sample(&e, &h);
+    h.time -= 1;
+    assert_eq!(
+        sample(&e, &h)["state"],
+        "Unknown",
+        "now between collection and acceptance is a regression"
+    );
+    h.time += 1;
+    drop(e);
+    let mut e = open()?;
+    assert_eq!(sample(&e, &h)["state"], "Unknown");
+    h.time -= 1;
+    e.sample_host(&h)?;
+    assert_eq!(sample(&e, &h)["state"], "Unknown");
+    h.time += 1;
+    e.sample_host(&h)?;
+    let after = sample(&e, &h);
+    assert!(after["sample_seq"].as_u64().unwrap() > before["sample_seq"].as_u64().unwrap());
+    Ok(())
+}
+#[test]
 fn infra_cooldown_does_not_release_an_unconfirmed_scope_or_replay_a_consumed_fault() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let repo = common::fixture_repo(dir.path());
@@ -166,9 +215,20 @@ fn infra_cooldown_does_not_release_an_unconfirmed_scope_or_replay_a_consumed_fau
         ("1", "Failed(Crash)"),
         ("2", "Failed(SetupTimeout)"),
         ("3", "Failed(IsolationUnsupported)"),
+        ("4", "Completed"), // The success before the poll must not hide the completed streak.
     ] {
-        db.execute("INSERT INTO launches(launch_id,attempt_id,generation,scope_unit,manifest,state,terminal,created_at) VALUES(?1,'attempt',1,?1,'[]',?2,1,0)",rusqlite::params![id,state])?;
+        db.execute("INSERT INTO launches(launch_id,attempt_id,generation,scope_unit,manifest,state,terminal,created_at) VALUES(?1,'attempt',1,?1,'[]','Preparing',0,0)",[id])?;
+        db.execute(
+            "UPDATE launches SET state=?2,terminal=1 WHERE launch_id=?1",
+            rusqlite::params![id, state],
+        )?;
     }
+    assert!(
+        e.store()
+            .active_cordons()?
+            .iter()
+            .any(|cause| cause.cause == "auto:infra" && cause.state == "pending")
+    );
     let mut h = Host::default();
     e.sample_host(&h)?;
     assert_eq!(e.store().active_cordons()?.len(), 2);

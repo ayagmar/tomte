@@ -214,12 +214,13 @@ impl Engine {
             store.set_meta(META_REPO, &git_dir)?;
         }
         let locks = OpLocks::open(&config.home.join(OPS_DIR))?;
+        let monitor = crate::telemetry::Monitor::restore(&store)?;
         let mut engine = Self {
             config,
             store,
             git,
             locks,
-            monitor: Default::default(),
+            monitor,
             recovery: Vec::new(),
             _writer: writer,
             _repo_lock: repo,

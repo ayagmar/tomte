@@ -441,6 +441,7 @@ CREATE VIEW confirmed_launch_absence AS
     "ALTER TABLE review_rounds ADD COLUMN rework_cause TEXT CHECK(rework_cause IN ('required_leaf','workflow_gate','review_findings'));",
     "ALTER TABLE attempts ADD COLUMN admission TEXT NOT NULL DEFAULT 'owner' CHECK(admission IN ('owner','scheduler'));",
     include_str!("store/schema-v12.sql"),
+    include_str!("store/schema-v13.sql"),
 ];
 
 /// The newest schema version this build knows.
@@ -1348,7 +1349,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 12);
+        assert_eq!(SCHEMA_VERSION, 13);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

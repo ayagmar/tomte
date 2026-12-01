@@ -341,16 +341,11 @@ impl Daemon {
             .dashboard
             .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
             .transpose()?;
-        let telemetry = self.journal.clone();
-        thread::spawn(move || {
-            loop {
-                if let Err(err) = telemetry
-                    .ask(|engine| engine.sample_host(&crate::telemetry::LinuxReader::default()))
-                {
-                    log(&format!("host telemetry: {err}"));
-                }
-                thread::sleep(Duration::from_secs(5));
-            }
+        // Own the worker in the serving scope, not the scheduler's long-lived Arc.
+        let home = self.home.clone();
+        let reader = crate::telemetry::LinuxReader::default();
+        let _sampler = crate::telemetry::Sampler::start(self.journal.clone(), move || {
+            crate::telemetry::Reading::collect(&reader, &home)
         });
         let recovery = self.recovery.take();
         let (ready, recovered) = mpsc::channel();
@@ -1052,6 +1047,33 @@ mod tests {
             .unwrap();
         assert!(init.success());
         Engine::open(Config::new(home, repo)).unwrap()
+    }
+
+    #[test]
+    fn stalled_sensor_does_not_occupy_writer_and_sampler_drop_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let journal = WriterLog::new(tx);
+        let writer_thread = thread::spawn(move || writer(engine, &rx));
+        let (started, entered) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let sampler = crate::telemetry::Sampler::start(journal.clone(), move || {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(Error::Invalid("test sensor unavailable".into()))
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            journal
+                .ask(|e| Ok(e.store().active_cordons()?.is_empty()))
+                .unwrap()
+        );
+        release.send(()).unwrap();
+        drop(sampler);
+        assert_eq!(entered.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(journal);
+        writer_thread.join().unwrap();
     }
 
     /// Exercise the owner socket and journal writer with only the OS scope
