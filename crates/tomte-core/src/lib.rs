@@ -25,7 +25,11 @@ pub mod launch;
 pub mod record;
 pub mod review;
 pub mod schedule;
+pub mod seat_review;
+pub mod shift;
+pub mod task_graph;
 pub mod why;
+pub mod write_paths;
 
 /// Tomte release version, shared by every binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -8,7 +8,9 @@
 use crate::ids::{ObservedAt, Oid, PrNumber, RefName, Repo};
 
 /// Monotonic candidate version; zero is reserved for Drafting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct CandidateEpoch(pub u64);
 
 /// The immutable evaluated candidate.

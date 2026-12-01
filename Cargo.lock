@@ -733,6 +733,8 @@ name = "tomte-core"
 version = "0.0.2"
 dependencies = [
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

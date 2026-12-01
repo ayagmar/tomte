@@ -7,6 +7,24 @@ use core::fmt;
 
 pub use crate::record::InvalidId;
 
+// Persistence must go through the same parser as live input.
+macro_rules! text_serde {
+    ($ty:ident, $parse:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let text = <String as serde::Deserialize>::deserialize(d)?;
+                $parse(&text)
+                    .map_err(|_| serde::de::Error::custom(concat!("invalid ", stringify!($ty))))
+            }
+        }
+    };
+}
+
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -104,6 +122,15 @@ impl Oid {
     }
 }
 
+text_serde!(Oid, Oid::parse);
+string_id!(TaskId);
+text_serde!(TaskId, TaskId::new);
+text_serde!(LaunchId, LaunchId::new);
+text_serde!(Repo, Repo::new);
+string_id!(HostId);
+string_id!(CauseKey);
+string_id!(BootId);
+
 impl fmt::Display for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -129,7 +156,9 @@ impl fmt::Display for RefValue {
 }
 
 /// The immutable fencing generation of one Launch (ADR-0002 §4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Generation(pub u64);
 
 impl fmt::Display for Generation {
@@ -144,7 +173,9 @@ impl fmt::Display for Generation {
 pub struct ProbeSeq(pub u64);
 
 /// A forge pull request number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PrNumber(pub u64);
 
 impl fmt::Display for PrNumber {

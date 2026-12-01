@@ -14,7 +14,11 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+serde.workspace = true
+
 [dev-dependencies]
+serde_json.workspace = true
 # No default features: the `std` feature seeds from OS randomness, reads
 # PROPTEST_* env vars and writes regression files. Without it the runner uses a
 # fixed seed, so core tests stay pure and deterministic (AGENTS.md rule 1).

@@ -10,7 +10,7 @@ use crate::intent::{Intent, IntentState};
 use crate::review::{ReviewRound, ReviewRoundState};
 use crate::schedule::ResourcePermitTable;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EvidenceBinding {
     pub repo: Repo,
     pub pr_number: PrNumber,
@@ -100,7 +100,7 @@ pub struct DraftCiObservation {
     pub gate: CiGate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DraftCiVerdict {
     Unknown,
     Pass,
@@ -154,7 +154,7 @@ impl DraftCiObservation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct SeatId(pub NonZeroU64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +163,7 @@ pub enum ReviewRole {
     Reviewer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReviewVerdict {
     Unknown,
     Pass,
@@ -200,10 +200,10 @@ impl ReviewObservation {
         let mut registered = assignments
             .iter()
             .filter(|a| a.launch_id == sender.launch && a.generation == sender.generation);
+        let assignment = registered.next().filter(|_| registered.next().is_none());
         let verdict = if sender.launch == builder.launch_id {
             ReviewVerdict::BuilderClaim
-        } else if registered.next() != Some(r)
-            || registered.next().is_some()
+        } else if assignment != Some(r)
             || builder.binding != r.binding
             || r.role != ReviewRole::Reviewer
             || builder.role != ReviewRole::Builder
@@ -223,12 +223,13 @@ impl ReviewObservation {
                 launch_id: sender.launch.clone(),
                 generation: sender.generation,
                 seat: r.seat.clone(),
+                isolated_workspace: assignment.map(|a| a.isolated_workspace.clone()),
             },
         )
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceVerdict {
     DraftCi(DraftCiVerdict),
     Review(ReviewVerdict),
@@ -241,7 +242,7 @@ pub enum EvidenceStatus {
     Superseded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceSource {
     DraftCi {
         producer: String,
@@ -253,6 +254,8 @@ pub enum EvidenceSource {
         launch_id: LaunchId,
         generation: Generation,
         seat: SeatId,
+        /// From the unique supervisor assignment, never the report's path.
+        isolated_workspace: Option<String>,
     },
     BuilderClaim,
 }

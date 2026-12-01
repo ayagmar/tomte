@@ -493,6 +493,30 @@ impl WaitLedger {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub enum LaneKind {
+    Product,
+    Maintenance,
+}
+
+/// Pick one admission, not a batch against the same quota snapshot. Missing lane or capacity fails closed.
+pub fn next_in_quota(
+    ledger: &mut WaitLedger,
+    now: ObservedAt,
+    cadence: NonZeroU64,
+    lanes: &BTreeMap<WorkId, LaneKind>,
+    remaining: &BTreeMap<LaneKind, usize>,
+) -> Option<WorkId> {
+    rank_available(ledger, now, cadence, |work| {
+        lanes
+            .get(work)
+            .and_then(|lane| remaining.get(lane))
+            .is_some_and(|slots| *slots > 0)
+    })
+    .into_iter()
+    .next()
+}
+
 fn priority(class: WorkClass) -> u8 {
     match class {
         WorkClass::Reconcile => 0,
