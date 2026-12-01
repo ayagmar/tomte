@@ -390,6 +390,119 @@ fn ci_and_review_join_only_after_independent_reviewer_exits() {
     assert_eq!(r.report().launches.len(), 2);
 }
 #[test]
+fn newer_ci_attempt_reopens_persisted_pass_and_failure_parks() {
+    let r = Run::with_policy(false, SCRIPT, vec!["feature".into()]);
+    r.pass_ci();
+    r.observe();
+    r.release();
+    r.until(passed);
+    let b = EvidenceBinding::current(r.report().view().change).unwrap();
+    r.forge
+        .ci_attempt(&b.head_oid, &b.base_oid, b.epoch.0, 2, "cancelled");
+    r.observe();
+    assert_eq!(
+        r.report().review_round.unwrap().state(),
+        &ReviewRoundState::Open
+    );
+    r.forge
+        .ci_attempt(&b.head_oid, &b.base_oid, b.epoch.0, 3, "success");
+    r.until(passed);
+    r.forge
+        .ci_attempt(&b.head_oid, &b.base_oid, b.epoch.0, 4, "failure");
+    r.until(|s| {
+        matches!(
+            s.review_round.as_ref().unwrap().state(),
+            ReviewRoundState::Parked(_)
+        )
+    });
+    assert_eq!(r.report().launches.len(), 2);
+}
+#[test]
+fn retarget_at_identical_oid_invalidates_authenticated_pass() {
+    let r = Run::new(false);
+    r.pass_ci();
+    r.observe();
+    r.release();
+    r.until(passed);
+    let old = EvidenceBinding::current(r.report().view().change).unwrap();
+    r.forge.resource("pulls/1",serde_json::json!({"number":1,"state":"open","draft":true,"head":{"ref":"feature","sha":old.head_oid.as_str()},"base":{"ref":"release","sha":old.base_oid.as_str(),"repo":{"full_name":REPO}}}));
+    r.observe();
+    let report = r.report();
+    let change = report.view().change;
+    assert!(change.epoch() > old.epoch);
+    assert_eq!(
+        change.state().candidate().unwrap().target_ref.as_str(),
+        "refs/heads/release"
+    );
+    r.observe();
+    assert!(!passed(&r.report()));
+}
+#[test]
+fn reaped_lanes_without_output_park_instead_of_retrying() {
+    use tomte_core::review::RoundParkReason;
+    for (pattern, reason, count) in [
+        (
+            "verdict='FIRST_VERDICT'",
+            RoundParkReason::ReviewerWithoutVerdict,
+            2,
+        ),
+        (
+            "echo repaired >feature",
+            RoundParkReason::BuilderWithoutPush,
+            3,
+        ),
+    ] {
+        let r = Run::with_script(true, &SCRIPT.replace(pattern, "exit 0"));
+        r.pass_ci();
+        r.observe();
+        r.release();
+        r.until(|s| s.review_round.as_ref().unwrap().state() == &ReviewRoundState::Parked(reason));
+        r.observe();
+        assert_eq!(r.report().launches.len(), count);
+        assert_eq!(r.report().submissions.len(), 1);
+    }
+}
+#[test]
+fn human_push_after_settled_replacement_parks_admission() {
+    use tomte_core::{intent::IntentState, review::RoundParkReason};
+    let r = Run::paused_rework();
+    let branch = r.forge.prs()[0].head_ref.clone();
+    let b = EvidenceBinding::current(r.report().view().change).unwrap();
+    r.builder_release();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let submitted = loop {
+        let report = r.report();
+        if report.launches.iter().all(|l| l.state().is_terminal())
+            && let Some(sub) = report.submissions.get(1)
+            && matches!(
+                sub.push.as_ref().map(|i| i.state()),
+                Some(IntentState::ObservedApplied(_))
+            )
+        {
+            break sub.submission.candidate.clone();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(30));
+    };
+    git(
+        &r.remote,
+        &[
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            b.base_oid.as_str(),
+            submitted.as_str(),
+        ],
+    );
+    r.until(|s| {
+        s.review_round.as_ref().unwrap().state()
+            == &ReviewRoundState::Parked(RoundParkReason::ReplacementSuperseded)
+    });
+    assert!(
+        matches!(r.report().view().change.state(),tomte_core::change::ChangeState::StaleSuperseded{observed_head,..} if observed_head==&b.base_oid)
+    );
+    assert_eq!(r.report().launches.len(), 3);
+}
+#[test]
 fn intervening_human_push_before_and_after_dispatch_preserves_remote() {
     use tomte_core::{ids::RefValue, intent::IntentTarget, review::RoundParkReason};
     for at_receive in [false, true] {

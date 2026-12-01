@@ -57,6 +57,9 @@ pub(super) enum ParkDto {
     VetoedPathTouched,
     ReplacementRejected,
     ReplacementOwnerResolved,
+    BuilderWithoutPush,
+    ReviewerWithoutVerdict,
+    ReplacementSuperseded,
     StaleAdmission,
 }
 
@@ -110,6 +113,9 @@ pub(super) fn park_out(reason: RoundParkReason) -> ParkDto {
         RoundParkReason::VetoedPathTouched => ParkDto::VetoedPathTouched,
         RoundParkReason::ReplacementRejected => ParkDto::ReplacementRejected,
         RoundParkReason::ReplacementOwnerResolved => ParkDto::ReplacementOwnerResolved,
+        RoundParkReason::BuilderWithoutPush => ParkDto::BuilderWithoutPush,
+        RoundParkReason::ReviewerWithoutVerdict => ParkDto::ReviewerWithoutVerdict,
+        RoundParkReason::ReplacementSuperseded => ParkDto::ReplacementSuperseded,
         RoundParkReason::StaleAdmission => ParkDto::StaleAdmission,
     }
 }
@@ -121,6 +127,9 @@ pub(super) fn park_in(reason: ParkDto) -> RoundParkReason {
         ParkDto::VetoedPathTouched => RoundParkReason::VetoedPathTouched,
         ParkDto::ReplacementRejected => RoundParkReason::ReplacementRejected,
         ParkDto::ReplacementOwnerResolved => RoundParkReason::ReplacementOwnerResolved,
+        ParkDto::BuilderWithoutPush => RoundParkReason::BuilderWithoutPush,
+        ParkDto::ReviewerWithoutVerdict => RoundParkReason::ReviewerWithoutVerdict,
+        ParkDto::ReplacementSuperseded => RoundParkReason::ReplacementSuperseded,
         ParkDto::StaleAdmission => RoundParkReason::StaleAdmission,
     }
 }
@@ -317,6 +326,13 @@ pub enum RoundInput<'a> {
     ReplacementRejected,
     /// The owner resolved the admitted replacement push.
     ReplacementOwnerResolved,
+    LaneEndedWithoutOutput(tomte_core::evidence::ReviewRole),
+    ReplacementSuperseded {
+        tip: &'a tomte_core::ids::RefValue,
+        original: &'a OpId,
+        op: &'a OpId,
+        now: u64,
+    },
     /// The Change's base moved.
     BaseMoved,
 }
@@ -491,6 +507,53 @@ impl Store {
         })
     }
 
+    /// Append the observation and invalidate a former pass in the same commit:
+    /// a crash between polling and dispatch cannot leave a stale durable pass.
+    pub(crate) fn record_lane_ci(
+        &mut self,
+        original: &OpId,
+        observation: &tomte_core::evidence::DraftCiObservation,
+        policy: &DraftCiPolicy,
+        now: u64,
+    ) -> Result<()> {
+        self.immediate(|s| {
+            s.append_ci(observation, now)?;
+            let Some(sub) = s.submission(original)? else {
+                return Ok(());
+            };
+            let Some(builder) = s.launch(&sub.launch)? else {
+                return Ok(());
+            };
+            s.refresh_pass(builder.attempt(), policy)
+        })
+    }
+
+    pub(crate) fn revalidate_pass(&mut self, id: &AttemptId, policy: &DraftCiPolicy) -> Result<()> {
+        self.immediate(|s| s.refresh_pass(id, policy))
+    }
+
+    fn refresh_pass(&self, id: &AttemptId, policy: &DraftCiPolicy) -> Result<()> {
+        let Some((round, record)) = load(&self.conn, id)? else {
+            return Ok(());
+        };
+        if round.state() != &ReviewRoundState::Passed {
+            return Ok(());
+        }
+        let report = crate::status::attempt_report(self, id.clone())?;
+        let view = report.view();
+        let ci = ci_projection(&self.conn, round.binding(), policy, view.change)?;
+        let review = current_review(&self.conn, round.binding(), view.change)?;
+        let join = compile_join(
+            view.change,
+            &round,
+            Some(&ci),
+            review.as_ref(),
+            view.intents,
+            &self.permits(super::permits::NO_NEW_RESERVATIONS)?,
+        );
+        persist(&self.conn, id, &round, &record, &round.refresh_pass(join))
+    }
+
     /// Applies `input` to the stored current round through
     /// `ReviewRound::apply`, reading its Change, intents, CI projection and
     /// review evidence from the store in the same transaction, and stores
@@ -532,6 +595,35 @@ impl Store {
                         view.intents,
                         permits,
                     )
+                }
+                RoundInput::LaneEndedWithoutOutput(role) => {
+                    use tomte_core::evidence::{EvidenceVerdict, ReviewRole, ReviewVerdict};
+                    let generation = crate::lanes::generation(&round, role)?;
+                    let ended = view.launches.iter().any(|l| {
+                        l.generation() == generation && crate::lanes::reaped(l)
+                    });
+                    let missing = match role {
+                        ReviewRole::Builder => matches!(round.state(), ReviewRoundState::ReplacementAdmitted(a) if store.intent(&a.op_id)?.is_none()),
+                        ReviewRole::Reviewer => {
+                            let review = current_review(&store.conn, round.binding(), view.change)?;
+                            !matches!(review.map(|r| r.verdict()), Some(EvidenceVerdict::Review(ReviewVerdict::Pass | ReviewVerdict::Findings)))
+                        }
+                    };
+                    if !ended || !missing { return Ok(round); }
+                    round.apply(&RoundEvent::LaneEndedWithoutOutput(role), view.change, view.intents, permits)
+                }
+                RoundInput::ReplacementSuperseded { tip, original, op, now } => {
+                    let push = admitted_push()?;
+                    if push.op_id() != op || !report.submissions.iter().any(|s| &s.submission.push_op == original && s.change.as_ref() == Some(view.change)) {
+                        return Err(refused(attempt, &RoundRefusal::WrongOperation));
+                    }
+                    if let tomte_core::ids::RefValue::At(head) = tip {
+                        let event = tomte_core::change::ChangeEvent::ForgeObservedHeadMoved(head.clone());
+                        if view.change.apply(&event).as_ref() != Ok(view.change) {
+                            Self::append_change(&store.conn, original, &event, now)?;
+                        }
+                    }
+                    round.apply(&RoundEvent::ReplacementSuperseded { push: &push, tip }, view.change, view.intents, permits)
                 }
                 RoundInput::ReplacementRejected => {
                     let push = admitted_push()?;

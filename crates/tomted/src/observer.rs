@@ -58,12 +58,16 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
                         candidate.target_ref.as_str(),
                         policy,
                     ) {
-                        Ok(obs) => daemon
-                            .ask(move |e| e.store.record_ci_observation(&obs, now))
-                            .and_then(|()| {
-                                crate::lanes::advance(daemon, &op, &change, Some(policy))
-                            })
-                            .map(|()| None),
+                        Ok(obs) => {
+                            let key = op.clone();
+                            let ci_policy = policy.clone();
+                            daemon
+                                .ask(move |e| e.store.record_lane_ci(&key, &obs, &ci_policy, now))
+                                .and_then(|()| {
+                                    crate::lanes::advance(daemon, &op, &change, Some(policy))
+                                })
+                                .map(|()| None)
+                        }
                         Err(err) => {
                             lines.push(format!("draft CI of {op}: {err}"));
                             continue;

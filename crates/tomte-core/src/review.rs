@@ -99,6 +99,9 @@ pub enum RoundParkReason {
     VetoedPathTouched,
     ReplacementRejected,
     ReplacementOwnerResolved,
+    BuilderWithoutPush,
+    ReviewerWithoutVerdict,
+    ReplacementSuperseded,
     StaleAdmission,
 }
 
@@ -148,6 +151,11 @@ pub enum RoundEvent<'a> {
         push: &'a Intent,
     },
     BaseMoved,
+    LaneEndedWithoutOutput(crate::evidence::ReviewRole),
+    ReplacementSuperseded {
+        push: &'a Intent,
+        tip: &'a RefValue,
+    },
 }
 
 impl ReviewRound {
@@ -323,6 +331,18 @@ impl ReviewRound {
             ReviewRoundState::Open | ReviewRoundState::Passed | ReviewRoundState::Parked(_) => {}
         }
     }
+    /// A pass is a projection, not a latch. New evidence on the same epoch
+    /// can make the join pending or failed without changing the PR.
+    pub fn refresh_pass(&self, join: JoinVerdict) -> Self {
+        if self.state == ReviewRoundState::Passed && join != JoinVerdict::Ready {
+            Self {
+                state: ReviewRoundState::Open,
+                ..self.clone()
+            }
+        } else {
+            self.clone()
+        }
+    }
     pub fn apply(
         &self,
         event: &RoundEvent<'_>,
@@ -331,6 +351,34 @@ impl ReviewRound {
         permits: &ResourcePermitTable,
     ) -> Result<Self, RoundRefusal> {
         let state = match (&self.state, event) {
+            (state, RoundEvent::LaneEndedWithoutOutput(role)) => {
+                if !self.current(change) || intents.iter().any(|i| !i.state().is_terminal()) {
+                    return Err(RoundRefusal::StaleCandidate);
+                }
+                let reason = match (state, role) {
+                    (ReviewRoundState::Open, crate::evidence::ReviewRole::Reviewer) => {
+                        RoundParkReason::ReviewerWithoutVerdict
+                    }
+                    (
+                        ReviewRoundState::ReplacementAdmitted(_),
+                        crate::evidence::ReviewRole::Builder,
+                    ) => RoundParkReason::BuilderWithoutPush,
+                    _ => return Err(RoundRefusal::WrongOperation),
+                };
+                ReviewRoundState::Parked(reason)
+            }
+            (state, RoundEvent::ReplacementSuperseded { push, tip }) => {
+                let ReviewRoundState::ReplacementAdmitted(a) = state else {
+                    return Err(RoundRefusal::Closed);
+                };
+                if push.op_id() != &a.op_id
+                    || !matches!(push.state(), IntentState::ObservedApplied(_))
+                    || !matches!(push.target(),IntentTarget::RemotePush{candidate,..} if *tip != &RefValue::At(candidate.clone()))
+                {
+                    return Err(RoundRefusal::ReplacementNotConfirmed);
+                }
+                ReviewRoundState::Parked(RoundParkReason::ReplacementSuperseded)
+            }
             (ReviewRoundState::Open, RoundEvent::JoinPassed { ci, review }) => {
                 if compile_join(change, self, Some(ci), Some(review), intents, permits)
                     != JoinVerdict::Ready
@@ -492,6 +540,7 @@ impl ReviewRound {
             }
             ChangeEvent::PrCreated(_)
             | ChangeEvent::ForgeObservedHeadMoved(_)
+            | ChangeEvent::ForgeObservedRetarget { .. }
             | ChangeEvent::ForgeObservedBaseMoved { .. }
             | ChangeEvent::LandingObserved(_)
             | ChangeEvent::ForgeObservedClosed => return Err(RoundRefusal::WrongOperation),

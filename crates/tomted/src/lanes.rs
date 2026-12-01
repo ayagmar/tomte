@@ -63,7 +63,7 @@ fn lane_id(prefix: &str) -> Result<LaunchId> {
         crate::ids::new_launch_id()?
     ))?)
 }
-fn generation(round: &ReviewRound, role: ReviewRole) -> Result<Generation> {
+pub(crate) fn generation(round: &ReviewRound, role: ReviewRole) -> Result<Generation> {
     round
         .binding()
         .epoch
@@ -73,7 +73,7 @@ fn generation(round: &ReviewRound, role: ReviewRole) -> Result<Generation> {
         .map(Generation)
         .ok_or_else(|| Error::Admission("generation exhausted".into()))
 }
-fn reaped(launch: &Launch) -> bool {
+pub(crate) fn reaped(launch: &Launch) -> bool {
     launch.state().is_terminal()
         && launch.state() != LaunchState::Failed(FailureReason::ReapUnconfirmed)
 }
@@ -127,7 +127,10 @@ pub(crate) fn advance(
     change: &Change,
     observed: Option<&DraftCiPolicy>,
 ) -> Result<()> {
-    if d.draft_ci.is_none() || d.runtime.as_ref().and_then(|r| r.pi()).is_none() {
+    let Some(policy) = &d.draft_ci else {
+        return Ok(());
+    };
+    if d.runtime.as_ref().and_then(|r| r.pi()).is_none() {
         return Ok(());
     }
     let broker = d
@@ -222,7 +225,12 @@ pub(crate) fn advance(
         d.ask(move |e| e.lane_slot_available(&prior))
     };
     match round.state() {
-        ReviewRoundState::Passed => Ok(()),
+        ReviewRoundState::Passed => {
+            // Replay persisted evidence too: a pass from a previous daemon
+            // version may predate the latest attempt on the same binding.
+            let policy = policy.clone();
+            d.ask(move |e| e.store.revalidate_pass(&attempt, &policy))
+        }
         ReviewRoundState::Parked(reason) => {
             let reason = *reason;
             let event = if matches!(change.state(), ChangeState::StaleSuperseded { .. })
@@ -260,9 +268,21 @@ pub(crate) fn advance(
             {
                 let input = match sub.push.as_ref().map(|i| i.state()) {
                     Some(IntentState::ObservedApplied(_)) => {
-                        if broker.replacement_head(&a.branch)?
-                            != tomte_core::ids::RefValue::At(sub.submission.candidate.clone())
-                        {
+                        let tip = broker.replacement_head(&a.branch)?;
+                        if tip != tomte_core::ids::RefValue::At(sub.submission.candidate.clone()) {
+                            let original = original.clone();
+                            let op = a.op_id.clone();
+                            d.ask(move |e| {
+                                e.store.apply_review_round(
+                                    &id,
+                                    RoundInput::ReplacementSuperseded {
+                                        tip: &tip,
+                                        original: &original,
+                                        op: &op,
+                                        now: now_ms(),
+                                    },
+                                )
+                            })?;
                             return Ok(());
                         }
                         let scope = broker.trusted().recheck_scope(
@@ -293,7 +313,20 @@ pub(crate) fn advance(
                 return Ok(());
             }
             let g = generation(&round, ReviewRole::Builder)?;
-            if attempt_report.launches.iter().any(|l| l.generation() == g) || !can_stage()? {
+            if attempt_report
+                .launches
+                .iter()
+                .any(|l| l.generation() == g && reaped(l))
+            {
+                d.ask(move |e| {
+                    e.store.apply_review_round(
+                        &id,
+                        RoundInput::LaneEndedWithoutOutput(ReviewRole::Builder),
+                    )
+                })?;
+                return Ok(());
+            }
+            if !can_stage()? {
                 return Ok(());
             }
             let launch = lane_id(REWORK_PREFIX)?;
@@ -355,6 +388,23 @@ pub(crate) fn advance(
             Ok(())
         }
         ReviewRoundState::Open => {
+            let reviewer_gen = generation(&round, ReviewRole::Reviewer)?;
+            if attempt_report
+                .launches
+                .iter()
+                .any(|l| l.generation() == reviewer_gen && reaped(l))
+            {
+                let id = attempt.clone();
+                let checked = d.ask(move |e| {
+                    e.store.apply_review_round(
+                        &id,
+                        RoundInput::LaneEndedWithoutOutput(ReviewRole::Reviewer),
+                    )
+                })?;
+                if checked != round {
+                    return Ok(());
+                }
+            }
             if let Some(policy) = observed {
                 // A slow workflow/job read must not consume the PR snapshot from
                 // the beginning of this poll as its freshness proof.
@@ -370,12 +420,10 @@ pub(crate) fn advance(
                 }
                 return consume(d, &attempt, &round, policy, true);
             }
-            let reviewer_gen = generation(&round, ReviewRole::Reviewer)?;
             if attempt_report
                 .launches
                 .iter()
                 .any(|l| l.generation() == reviewer_gen)
-                && let Some(policy) = &d.draft_ci
             {
                 // An authenticated finding does not depend on the jobs endpoint
                 // being available. Never join using an old CI poll on this path.

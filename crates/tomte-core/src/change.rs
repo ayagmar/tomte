@@ -111,7 +111,13 @@ pub enum ChangeEvent {
     /// A forge poll saw this PR head.
     ForgeObservedHeadMoved(Oid),
     /// The target base moved, invalidating the previous evidence binding.
-    ForgeObservedBaseMoved { new_base_oid: Oid },
+    ForgeObservedBaseMoved {
+        new_base_oid: Oid,
+    },
+    ForgeObservedRetarget {
+        target_ref: RefName,
+        base: Oid,
+    },
     /// Authoritatively confirmed replacement push with the pinned old head.
     CandidateReplaced {
         new_candidate: CandidateEvaluated,
@@ -178,6 +184,23 @@ impl Change {
     pub fn apply(&self, event: &ChangeEvent) -> Result<Self, ChangeRefusal> {
         let mut advance = false;
         let next = match (&self.state, event) {
+            (state, ChangeEvent::ForgeObservedRetarget { target_ref, base }) => {
+                let mut next = state.clone();
+                let candidate = match &mut next {
+                    ChangeState::OpenPrepared(c)
+                    | ChangeState::StaleSuperseded { candidate: c, .. } => c,
+                    ChangeState::Drafting
+                    | ChangeState::ClosedUnmerged(_)
+                    | ChangeState::LandedMatchingCandidate { .. }
+                    | ChangeState::LandedModifiedExternally { .. } => {
+                        return Err(ChangeRefusal::NotValidInState);
+                    }
+                };
+                advance = candidate.target_ref != *target_ref || candidate.target_base_oid != *base;
+                candidate.target_ref = target_ref.clone();
+                candidate.target_base_oid = base.clone();
+                next
+            }
             (ChangeState::Drafting, ChangeEvent::PrCreated(candidate)) => {
                 advance = true;
                 ChangeState::OpenPrepared(candidate.clone())

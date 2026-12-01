@@ -120,16 +120,19 @@ impl MockGitHub {
 
     /// A completed Actions run on the mock PR's test merge commit.
     pub fn ci(&self, head: &Oid, base: &Oid, run: u64, conclusion: &str) {
+        self.ci_attempt(head, base, run, 1, conclusion);
+    }
+    pub fn ci_attempt(&self, head: &Oid, base: &Oid, run: u64, attempt: u64, conclusion: &str) {
         self.resource(
             &format!("commits/{MERGE_SHA}"),
             json!({"sha":MERGE_SHA,"parents":[{"sha":base.as_str()},{"sha":head.as_str()}]}),
         );
-        self.resource(&format!("actions/workflows/2/runs?head_sha={MERGE_SHA}&per_page=100"),json!({"total_count":1,"workflow_runs":[{"workflow_id":2,"id":7,"head_sha":MERGE_SHA,"repository":{"full_name":REPO},"run_number":run,"run_attempt":1,"check_suite_id":8,"status":"completed","conclusion":conclusion}]}));
+        self.resource(&format!("actions/workflows/2/runs?head_sha={MERGE_SHA}&per_page=100"),json!({"total_count":1,"workflow_runs":[{"workflow_id":2,"id":7,"head_sha":MERGE_SHA,"repository":{"full_name":REPO},"run_number":run,"run_attempt":attempt,"check_suite_id":8,"status":"completed","conclusion":conclusion}]}));
         self.resource(
             "check-suites/8",
             json!({"id":8,"app":{"id":4},"head_sha":MERGE_SHA}),
         );
-        self.resource("actions/runs/7/attempts/1/jobs?per_page=100",json!({"total_count":1,"jobs":[{"name":"test","run_id":7,"run_attempt":1,"status":"completed","head_sha":MERGE_SHA,"conclusion":conclusion}]}));
+        self.resource(&format!("actions/runs/7/attempts/{attempt}/jobs?per_page=100"),json!({"total_count":1,"jobs":[{"name":"test","run_id":7,"run_attempt":attempt,"status":"completed","head_sha":MERGE_SHA,"conclusion":conclusion}]}));
     }
 
     pub fn set_mode(&self, mode: CreateMode) {

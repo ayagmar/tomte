@@ -552,20 +552,19 @@ impl Store {
         observation: &DraftCiObservation,
         now: u64,
     ) -> Result<()> {
+        self.immediate(|s| s.append_ci(observation, now))
+    }
+
+    pub(super) fn append_ci(&self, observation: &DraftCiObservation, now: u64) -> Result<()> {
         let json = encode_ci(observation)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         insert(
-            &tx,
+            &self.conn,
             &observation.binding,
             "ci",
             (observation.run_number, observation.run_attempt),
             &json,
             now,
-        )?;
-        tx.commit()?;
-        Ok(())
+        )
     }
 
     /// The CI projection of `binding` under `policy`, invalidated against

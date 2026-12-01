@@ -244,7 +244,12 @@ impl AttemptView<'_> {
                             RoundParkReason::StaleAdmission => {
                                 self.change.epoch() > round.binding().epoch
                             }
-                            RoundParkReason::RoundBudgetExhausted
+                            RoundParkReason::ReplacementSuperseded => {
+                                self.change.epoch() >= round.binding().epoch
+                            }
+                            RoundParkReason::BuilderWithoutPush
+                            | RoundParkReason::ReviewerWithoutVerdict
+                            | RoundParkReason::RoundBudgetExhausted
                             | RoundParkReason::ScopeExpanded
                             | RoundParkReason::VetoedPathTouched
                             | RoundParkReason::ReplacementRejected

@@ -298,6 +298,10 @@ enum EventDto {
     BaseMoved {
         new_base_oid: String,
     },
+    Retargeted {
+        target_ref: String,
+        base: String,
+    },
     CandidateReplaced {
         new_candidate: CandidateDto,
         expected_old_oid: String,
@@ -328,6 +332,10 @@ pub fn encode(event: &ChangeEvent) -> String {
         },
         ChangeEvent::ForgeObservedHeadMoved(head) => EventDto::HeadMoved {
             head: head.to_string(),
+        },
+        ChangeEvent::ForgeObservedRetarget { target_ref, base } => EventDto::Retargeted {
+            target_ref: target_ref.to_string(),
+            base: base.to_string(),
         },
         ChangeEvent::ForgeObservedBaseMoved { new_base_oid } => EventDto::BaseMoved {
             new_base_oid: new_base_oid.to_string(),
@@ -361,6 +369,10 @@ fn decode(json: &str) -> std::result::Result<ChangeEvent, String> {
     Ok(match dto {
         EventDto::PrCreated { candidate: c } => ChangeEvent::PrCreated(decode_candidate(c)?),
         EventDto::HeadMoved { head } => ChangeEvent::ForgeObservedHeadMoved(oid(&head)?),
+        EventDto::Retargeted { target_ref, base } => ChangeEvent::ForgeObservedRetarget {
+            target_ref: RefName::new(target_ref).map_err(id)?,
+            base: oid(&base)?,
+        },
         EventDto::BaseMoved { new_base_oid } => ChangeEvent::ForgeObservedBaseMoved {
             new_base_oid: oid(&new_base_oid)?,
         },

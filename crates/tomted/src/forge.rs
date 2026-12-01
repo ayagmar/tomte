@@ -431,12 +431,17 @@ pub(crate) fn observed_pull(
     if !pr.open {
         return Ok(Some(ChangeEvent::ForgeObservedClosed));
     }
-    if candidate.target_ref.as_str() != format!("refs/heads/{}", pr.base_branch) {
-        return Err(ForgeError::Malformed("PR was retargeted".into()));
-    }
     let base = pr
         .base
         .ok_or_else(|| ForgeError::Malformed("missing base.sha".into()))?;
+    let target_ref = RefName::new(format!("refs/heads/{}", pr.base_branch))
+        .map_err(|_| ForgeError::Malformed("base branch".into()))?;
+    if candidate.target_ref != target_ref {
+        return Ok(Some(ChangeEvent::ForgeObservedRetarget {
+            target_ref,
+            base,
+        }));
+    }
     // Invalidate the admission before accepting a matching replacement-head poll.
     if base != candidate.target_base_oid {
         return Ok(Some(ChangeEvent::ForgeObservedBaseMoved {
