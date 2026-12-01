@@ -70,7 +70,8 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
                         }
                         Err(err) => {
                             lines.push(format!("draft CI of {op}: {err}"));
-                            continue;
+                            // The reviewer may have exited during the CI read.
+                            crate::lanes::advance(daemon, &op, &change, None).map(|()| None)
                         }
                     }
                 } else {

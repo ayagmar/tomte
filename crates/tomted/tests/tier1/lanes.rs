@@ -438,6 +438,38 @@ fn retarget_at_identical_oid_invalidates_authenticated_pass() {
     assert!(!passed(&r.report()));
 }
 #[test]
+fn reviewer_reaped_during_unavailable_jobs_poll_parks_without_another_poll() {
+    use tomte_core::review::RoundParkReason;
+    let r = Run::with_script(false, &SCRIPT.replace("verdict='FIRST_VERDICT'", "exit 0"));
+    r.pass_ci();
+    r.observe();
+    let jobs = r
+        .forge
+        .unavailable("actions/runs/7/attempts/1/jobs?per_page=100");
+    let d = r.d.clone();
+    let poll = thread::spawn(move || observer::observe(&d));
+    jobs.wait_entered(Duration::from_secs(5));
+    r.release();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !r.report().launches.iter().all(|l| l.state().is_terminal()) {
+        assert!(Instant::now() < deadline, "reviewer was not reaped");
+        thread::sleep(Duration::from_millis(20));
+    }
+    jobs.release();
+    let lines = poll.join().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|s| s.starts_with("draft CI of") && s.contains("503")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        r.report().review_round.unwrap().state(),
+        &ReviewRoundState::Parked(RoundParkReason::ReviewerWithoutVerdict)
+    );
+}
+
+#[test]
 fn reaped_lanes_without_output_park_instead_of_retrying() {
     use tomte_core::review::RoundParkReason;
     for (pattern, reason, count) in [

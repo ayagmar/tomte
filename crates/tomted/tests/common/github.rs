@@ -60,6 +60,7 @@ pub struct MockPr {
 #[derive(Debug)]
 struct State {
     resources: BTreeMap<String, Value>,
+    unavailable: Option<(String, Arc<Hold>)>,
     prs: Vec<MockPr>,
     posts: u32,
     requests: u32,
@@ -89,6 +90,7 @@ impl MockGitHub {
             remote: remote.to_owned(),
             state: Arc::new(Mutex::new(State {
                 resources: BTreeMap::new(),
+                unavailable: None,
                 prs: Vec::new(),
                 posts: 0,
                 requests: 0,
@@ -116,6 +118,14 @@ impl MockGitHub {
             .unwrap()
             .resources
             .insert(format!("/repos/{REPO}/{path}"), json);
+    }
+
+    /// Hold this GET, then return 503 on this and every subsequent poll.
+    pub fn unavailable(&self, path: &str) -> Arc<Hold> {
+        let hold = Arc::new(Hold::armed());
+        self.state.lock().unwrap().unavailable =
+            Some((format!("/repos/{REPO}/{path}"), hold.clone()));
+        hold
     }
 
     /// A completed Actions run on the mock PR's test merge commit.
@@ -196,8 +206,20 @@ impl MockGitHub {
         let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let base = format!("/repos/{REPO}/pulls");
-        let resource = self.state.lock().unwrap().resources.get(target).cloned();
+        let (resource, unavailable) = {
+            let state = self.state.lock().unwrap();
+            let unavailable = state
+                .unavailable
+                .as_ref()
+                .filter(|(path, _)| path == target)
+                .map(|(_, hold)| hold.clone());
+            (state.resources.get(target).cloned(), unavailable)
+        };
         let (status, reply) = match (method, path.strip_prefix(&base)) {
+            ("GET", _) if let Some(hold) = unavailable => {
+                hold.pass();
+                (503, json!({"message": "Service Unavailable"}))
+            }
             ("GET", _) if let Some(resource) = resource => (200, resource),
             ("POST", Some("")) => match self.create(&body) {
                 Some(answer) => answer,
