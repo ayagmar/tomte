@@ -8,7 +8,7 @@ lands. The [Slice 1 plan](docs/plan/s1.md) covers that flow. The
 rework. See the [S2 engine acceptance results](docs/spec/s2-acceptance.md)
 for the tested failure cases and [release notes](docs/release.md) for packaging.
 The [S3 shift admission rules](docs/spec/state-machines.md#7-shift-admission-s3-02)
-are implemented in `tomte-core`; the daemon does not yet run unattended shifts.
+govern `tomte shift run`. Scheduler-owned launches require a running shift, including after restart. Outside a shift, use `tomte try` to start an attended attempt.
 
 ## Install
 

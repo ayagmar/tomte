@@ -61,6 +61,15 @@ impl Run {
         Self::with_seats(findings, script, low_risk_paths, false)
     }
     fn with_seats(findings: bool, script: &str, low_risk_paths: Vec<String>, dual: bool) -> Self {
+        Self::start(findings, script, low_risk_paths, dual, |_| {})
+    }
+    fn start(
+        findings: bool,
+        script: &str,
+        low_risk_paths: Vec<String>,
+        dual: bool,
+        before_try: impl FnOnce(&std::path::Path),
+    ) -> Self {
         require_tier1();
         let tmp = TempDir::new("ln");
         let repo = fixture_repo(tmp.path());
@@ -121,6 +130,7 @@ impl Run {
                 })
             })
             .unwrap();
+        before_try(&cfg.home.join(tomted::engine::DB_FILE));
         let out = d.try_task(&task.task_id, &mut |_| {}).unwrap();
         assert_eq!(out.exit_code, Some(0));
         Self {
@@ -492,8 +502,39 @@ fn secondary_findings_charge_one_repair_and_a_failed_seat_never_passes() {
     }
 }
 
+struct Healthy;
+use tomted::telemetry::{LinuxReader, Metrics, Reader, Reading};
+impl Reader for Healthy {
+    fn now(&self) -> tomted::Result<tomte_core::shift::BootInstant> {
+        LinuxReader::default().now()
+    }
+    fn metrics(&self, _: &std::path::Path) -> tomted::Result<Metrics> {
+        Ok(Metrics {
+            load_one: 0.,
+            zone_millicelsius: Default::default(),
+            available_disk_bytes: u64::MAX,
+            available_ram_bytes: u64::MAX,
+        })
+    }
+}
+fn running_shift(db: &rusqlite::Connection) {
+    let now = Healthy.now().unwrap();
+    db.execute(
+        "INSERT INTO shifts(state,boot_id,deadline,max_launches) VALUES('running',?1,?2,9)",
+        rusqlite::params![now.boot_id.as_str(), now.elapsed_ms as i64 + 60000],
+    )
+    .unwrap();
+}
+
 #[test]
 fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() {
+    shift_registration(false);
+}
+#[test]
+fn parked_attempt_with_a_human_landing_cannot_unblock_its_child() {
+    shift_registration(true);
+}
+fn shift_registration(park_before_landing: bool) {
     use tomte_core::{
         attempt::AttemptEvent,
         evidence::ReviewRole,
@@ -501,24 +542,7 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
         launch::{Launch, LaunchEvent},
         schedule::{Resource, ScopeId},
     };
-    use tomted::{
-        store::Store,
-        telemetry::{LinuxReader, Metrics, Reader, Reading},
-    };
-    struct Healthy;
-    impl Reader for Healthy {
-        fn now(&self) -> tomted::Result<tomte_core::shift::BootInstant> {
-            LinuxReader::default().now()
-        }
-        fn metrics(&self, _: &std::path::Path) -> tomted::Result<Metrics> {
-            Ok(Metrics {
-                load_one: 0.,
-                zone_millicelsius: Default::default(),
-                available_disk_bytes: u64::MAX,
-                available_ram_bytes: u64::MAX,
-            })
-        }
-    }
+    use tomted::store::Store;
     let r = Run::with_seats(false, SCRIPT, Vec::new(), true);
     let path = r.cfg.home.join(tomted::engine::DB_FILE);
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -565,12 +589,6 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
     let (first, l1) = add("first", vec![]);
     let (dependent, ld) = add("dependent", vec![first.clone()]);
     let (_last, l2) = add("last", vec![]);
-    let now = Healthy.now().unwrap();
-    db.execute(
-        "INSERT INTO shifts(state,boot_id,deadline,max_launches) VALUES('running',?1,?2,9)",
-        rusqlite::params![now.boot_id.as_str(), now.elapsed_ms as i64 + 60000],
-    )
-    .unwrap();
     let register = |l: &Launch| {
         let l = l.clone();
         r.d.ask(move |e| {
@@ -583,6 +601,14 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
             )
         })
     };
+    assert!(
+        register(&l1)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a running shift")
+    );
+    assert!(store.launch(l1.id()).unwrap().is_none());
+    running_shift(&db);
     assert!(register(&l1).is_err());
     r.d.ask(|e| e.accept_reading(Reading::collect(&Healthy, e.home()), |_| Healthy.now()))
         .unwrap();
@@ -640,12 +666,28 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
     let report = r.report();
     let sub = &report.submissions.first().unwrap().submission;
     let head = &sub.candidate;
+    if park_before_landing {
+        store
+            .apply_attempt_event(&r.id, AttemptEvent::OwnerParked, 4)
+            .unwrap();
+    }
     r.forge.resource("pulls/1",serde_json::json!({"number":1,"state":"closed","merged":true,"merged_by":{"type":"User","id":7},"head":{"ref":sub.branch.as_str(),"sha":head.as_str()},"base":{"ref":"main","sha":head.as_str(),"repo":{"full_name":REPO}},"merge_commit_sha":head.as_str()}));
     r.observe();
     assert!(matches!(
-        r.report().attempt.state(),
-        tomte_core::attempt::AttemptState::Succeeded
+        r.report().view().change.state(),
+        tomte_core::change::ChangeState::LandedMatchingCandidate { .. }
     ));
+    if park_before_landing {
+        assert!(matches!(
+            r.report().attempt.state(),
+            tomte_core::attempt::AttemptState::Parked(_)
+        ));
+    } else {
+        assert_eq!(
+            r.report().attempt.state(),
+            &tomte_core::attempt::AttemptState::Succeeded
+        );
+    }
     store
         .record_launch_event(l2.id(), LaunchEvent::StopRequested, 5)
         .unwrap();
@@ -663,13 +705,24 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
         git(work, &["merge", "--ff-only", "FETCH_HEAD"]);
     };
     update(&r.cfg.repo);
-    assert!(
-        register(&child)
-            .unwrap_err()
-            .to_string()
-            .contains("staged base not ready")
-    );
+    if !park_before_landing {
+        assert!(
+            register(&child)
+                .unwrap_err()
+                .to_string()
+                .contains("staged base not ready")
+        );
+    }
     update(&r.d.supervisor().launch_dirs(child.id()).work);
+    if park_before_landing {
+        assert!(
+            register(&child)
+                .unwrap_err()
+                .to_string()
+                .contains("not eligible")
+        );
+        return;
+    }
     register(&child).unwrap();
     let git = tomted::git::Git::open(&r.cfg.repo).unwrap();
     let oid = tomted::task::write_op_commit(
@@ -689,6 +742,23 @@ fn shift_registration_orders_only_ready_tasks_and_park_does_not_release_paths() 
         .unwrap();
     r.d.ask(|e| e.reindex()).unwrap();
     assert!(register(&ld).unwrap_err().to_string().contains("Cycle"));
+}
+
+#[test]
+fn owner_started_after_shift_end_still_dispatches_review() {
+    let r = Run::start(false, SCRIPT, vec![], false, |path| {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "INSERT INTO shifts(state,boot_id,deadline,max_launches) VALUES('ended','old',1,1)",
+                [],
+            )
+            .unwrap();
+    });
+    r.pass_ci();
+    r.observe();
+    r.release();
+    r.until(passed);
 }
 
 #[test]
@@ -857,9 +927,8 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
         let fresh =
             r.d.ask(move |e| tomted::status::task_report(e.store(), &ready))
                 .unwrap()
-                .attempt
-                .unwrap();
-        assert!(fresh.launches.is_empty());
+                .attempt;
+        assert!(fresh.is_none(), "fresh builders need an active shift");
     }
 }
 
@@ -1014,8 +1083,16 @@ fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
         })
         .unwrap()
         .task_id;
+    running_shift(&db);
+    db.execute(
+        "UPDATE attempts SET admission='scheduler' WHERE attempt_id=?1",
+        [r.id.as_str()],
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        r.d.ask(|e| e.accept_reading(Reading::collect(&Healthy, e.home()), |_| Healthy.now()))
+            .unwrap();
         let lines = observer::observe(&r.d);
         assert!(
             lines

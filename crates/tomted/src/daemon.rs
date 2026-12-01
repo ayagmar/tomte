@@ -416,13 +416,8 @@ impl Daemon {
                     while let Some(d) = timer.upgrade() {
                         let pending = d.ask(|e| {
                             use crate::telemetry::{LinuxReader, Reader};
-                            let clock = || LinuxReader::default().now().ok();
-                            let expired = e.store.sweep_decisions(clock)?;
-                            if e.store.sweep_shift(clock)? || expired > 0 {
-                                e.store.default_drains()
-                            } else {
-                                Ok(Vec::new())
-                            }
+                            e.store
+                                .deadline_drains(|| LinuxReader::default().now().ok())
                         });
                         match pending {
                             Ok(ids) => {
@@ -444,8 +439,7 @@ impl Daemon {
                         log(&format!("terminal scope: {err}"));
                     }
                     thread::sleep(daemon.observe_interval.max(Duration::from_secs(1)));
-                    for line in crate::observer::tick(&daemon, crate::scheduler::Dispatch::Periodic)
-                    {
+                    for line in crate::observer::observe(&daemon) {
                         log(&line);
                     }
                 }

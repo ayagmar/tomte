@@ -35,11 +35,6 @@ pub(crate) const CADENCE: NonZeroU64 = match NonZeroU64::new(1000) {
     None => NonZeroU64::MIN,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Dispatch {
-    Attended,
-    Periodic,
-}
 enum Action {
     Drain,
     Poll(OpId),
@@ -50,45 +45,19 @@ enum Action {
 fn select(
     e: &mut Engine,
     lanes_enabled: bool,
-    mode: Dispatch,
+    candidates: Option<&BTreeSet<String>>,
     broker: bool,
     running: &BTreeSet<AttemptId>,
     readable: &BTreeSet<OpId>,
     now: ObservedAt,
 ) -> Result<Option<(WorkId, Action)>> {
     let mut work = BTreeMap::new();
-    let lanes_enabled = lanes_enabled
-        && e.store.shift_dispatch()?
-        && (e.store.running_shift()?.is_none()
-            || e.host_ready(&BTreeSet::from([tomte_core::schedule::Resource::Heavy]))?);
     let slot = e.lane_slot_available(&[])?;
-    let candidates = match e.shift_candidates() {
-        Ok(ready) => ready,
-        Err(err) => {
-            log(&format!("shift admission blocked: {err}"));
-            Some(BTreeSet::new())
-        }
-    };
     let tasks = status::task_reports(e.store())?;
-    let landed: BTreeSet<_> = tasks
-        .iter()
-        .filter(|t| {
-            t.attempt
-                .as_ref()
-                .is_some_and(|a| a.attempt.state() == &AttemptState::Succeeded)
-        })
-        .map(|t| t.task.spec.task_id.clone())
-        .collect();
     for task in tasks {
         let spec = &task.task.spec;
-        let ready = lanes_enabled
-            && (mode == Dispatch::Attended || candidates.is_some())
-            && slot
-            && spec.tombstone.is_none()
-            && candidates.as_ref().map_or_else(
-                || spec.deps.iter().all(|dep| landed.contains(dep)),
-                |ready| ready.contains(&spec.task_id),
-            );
+        let ready =
+            lanes_enabled && slot && candidates.is_some_and(|ready| ready.contains(&spec.task_id));
         let ids = e.store.attempts(&spec.task_id)?;
         if ids.is_empty() && ready {
             let id = crate::ids::new_attempt_id()?;
@@ -139,6 +108,7 @@ fn select(
             };
             if !lanes_enabled
                 || !slot
+                || candidates.is_some() != e.store.scheduler_owned(&id)?
                 || !r.journaled
                 || r.attempt.budget().remaining_launches() == 0
                 || !r.launches.iter().all(|l| lanes::reaped(l) || peer(l))
@@ -148,7 +118,6 @@ fn select(
             }
             if ready
                 && r.launches.is_empty()
-                && e.store.scheduler_owned(&id)?
                 && r.setup_failed.is_none()
                 && !running.contains(&id)
                 && r.attempt.state() == &AttemptState::Active
@@ -247,17 +216,28 @@ impl Scheduler {
         &mut self,
         d: &Arc<Daemon>,
         readable: BTreeSet<OpId>,
-        mode: Dispatch,
     ) -> Result<Option<WorkId>> {
         self.builders.retain(|_, j| !j.is_finished());
         let running = self.builders.keys().cloned().collect();
         let enabled = d.draft_ci.is_some() && d.runtime.as_ref().and_then(|r| r.pi()).is_some();
         let broker = d.broker.is_some();
         let Some((work, action)) = d.ask(move |e| {
+            let (enabled, candidates) = match e.shift_candidates() {
+                Ok(Some(ready)) => (
+                    enabled
+                        && e.host_ready(&BTreeSet::from([tomte_core::schedule::Resource::Heavy]))?,
+                    Some(ready),
+                ),
+                Ok(None) => (enabled, None),
+                Err(err) => {
+                    log(&format!("shift admission blocked: {err}"));
+                    (false, None)
+                }
+            };
             select(
                 e,
                 enabled,
-                mode,
+                candidates.as_ref(),
                 broker,
                 &running,
                 &readable,
@@ -387,7 +367,7 @@ mod tests {
             select(
                 e,
                 true,
-                Dispatch::Attended,
+                Some(&BTreeSet::from([ready.clone()])),
                 true,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
@@ -429,7 +409,7 @@ mod tests {
         let next = select(
             &mut e,
             true,
-            Dispatch::Attended,
+            Some(&BTreeSet::from([ready.clone()])),
             true,
             &staging,
             &BTreeSet::new(),

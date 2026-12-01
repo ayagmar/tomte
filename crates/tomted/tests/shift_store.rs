@@ -20,7 +20,31 @@ fn v13_upgrade_does_not_guess_a_live_builders_write_grant() {
     db.execute_batch(include_str!("../src/store/schema-v13.sql"))
         .unwrap();
     db.pragma_update(None, "user_version", 13).unwrap();
-    Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let builder = tomte_core::launch::Launch::registered(
+        tomte_core::ids::LaunchId::new("replacement").unwrap(),
+        AttemptId::new("attempt-earlier").unwrap(),
+        tomte_core::ids::Generation(4),
+    );
+    let claims = tomted::store::LaunchClaims {
+        artifact_role: Some(tomte_core::evidence::ReviewRole::Builder),
+        ..tomted::store::LaunchClaims::NONE
+    };
+    let err = store
+        .register_launch_with(&builder, "replacement.scope", "[]", &claims, 106)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no pinned task specification"),
+        "{err}"
+    );
+    assert!(store.launch(builder.id()).unwrap().is_none());
+    assert_eq!(
+        store
+            .attempt_budget(builder.attempt())
+            .unwrap()
+            .launches_used(),
+        0
+    );
     assert_eq!(
         db.query_row(
             "SELECT launch_id FROM legacy_scopes WHERE launch_id='launch-earlier'",
@@ -336,6 +360,47 @@ fn shift_end_parks_queued_attempts_once_on_timeout_reboot_or_launch_cap() {
             )
             .unwrap(),
             1
+        );
+    }
+}
+
+#[test]
+fn deadline_tick_retries_committed_parks_without_another_expiry() {
+    use tomte_core::{
+        ids::{Generation, LaunchId},
+        launch::Launch,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(V11).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO task_deps SELECT task_id,head_oid,'[]','product','[]',0,1 FROM task_specs",
+        [],
+    )
+    .unwrap();
+    let a = AttemptId::new("pending-stop").unwrap();
+    store.insert_attempt(&a, "task-a", 0).unwrap();
+    store.set_attempt_budget(&a, 2, 1, 0).unwrap();
+    let l = Launch::registered(
+        LaunchId::new("pending-launch").unwrap(),
+        a.clone(),
+        Generation(1),
+    );
+    store.register_launch(&l, "pending.scope", "[]", 1).unwrap();
+    let deadline = BootInstant {
+        boot_id: BootId::new("old").unwrap(),
+        elapsed_ms: 10,
+    };
+    store.open_decision("q", &a, &deadline).unwrap();
+    assert_eq!(store.sweep_decisions(|| Some(deadline.clone())).unwrap(), 1);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.deadline_drains(|| Some(deadline.clone())).unwrap(),
+            std::slice::from_ref(&a)
         );
     }
 }

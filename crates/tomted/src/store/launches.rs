@@ -630,7 +630,7 @@ mod tests {
             Generation(6),
         );
         let claims = LaunchClaims {
-            artifact_role: Some(tomte_core::evidence::ReviewRole::Builder),
+            artifact_role: Some(tomte_core::evidence::ReviewRole::Reviewer),
             ..LaunchClaims::NONE
         };
         store
@@ -673,7 +673,7 @@ mod tests {
         let (staged, h) = (launch("S"), launch("H"));
         let claims = LaunchClaims {
             resources: BTreeSet::new(),
-            artifact_role: Some(tomte_core::evidence::ReviewRole::Builder),
+            artifact_role: Some(tomte_core::evidence::ReviewRole::Reviewer),
             ..heavy(1)
         };
         store

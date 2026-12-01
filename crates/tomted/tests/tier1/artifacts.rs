@@ -39,7 +39,19 @@ fn failed_stage_and_live_predecessor_never_publish_a_successor() {
         names.brief, names.report
     );
     let mut spec_a = spec(&a, &repo, &["/bin/sh", "-ec", &cmd]);
-    let attempt = spec_a.attempt.clone();
+    let attempt = daemon
+        .ask(|e| {
+            let task = e.add_task(tomted::NewTask {
+                title: "artifact generations".into(),
+                body: String::new(),
+                acceptance: vec![],
+                deps: vec![],
+                policy: Default::default(),
+            })?;
+            Ok(e.begin_attempt(&task.task_id)?.0)
+        })
+        .unwrap();
+    spec_a.attempt = attempt.clone();
     spec_a.generation = Generation(1);
     let running = sup
         .prepare(spec_a)

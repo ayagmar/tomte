@@ -49,7 +49,7 @@ impl Store {
 
     pub(crate) fn scheduler_owned(&self, id: &AttemptId) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT admission='scheduler' FROM attempts WHERE attempt_id=?1",
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE attempt_id=?1 AND admission='scheduler')",
             [id.as_str()],
             |r| r.get(0),
         )?)

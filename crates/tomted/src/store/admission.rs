@@ -57,6 +57,9 @@ impl Engine {
             for id in self.store.attempts(&task)? {
                 if !self.store.conn.query_row("SELECT EXISTS(SELECT 1 FROM attempt_specs WHERE attempt_id=?1 AND spec_oid=?2)",params![id.as_str(),rev],|r|r.get::<_,bool>(0))? {continue;}
                 let report = crate::status::attempt_report(&self.store, id)?;
+                if report.attempt.state() != &tomte_core::attempt::AttemptState::Succeeded {
+                    continue;
+                }
                 let change = report.view().change;
                 if let ChangeState::LandedMatchingCandidate { landing, .. } = change.state()
                     && landing.human_merger
@@ -180,8 +183,10 @@ impl Engine {
     pub(crate) fn guard_task_launch(&self, launch: &Launch, claims: &LaunchClaims) -> Result<()> {
         let db = &self.store.conn;
         let Some(shift) = self.store.running_shift()? else {
-            if !self.store.shift_dispatch()? && self.store.scheduler_owned(launch.attempt())? {
-                return Err(Error::Admission("shift ended".into()));
+            if self.store.scheduler_owned(launch.attempt())? {
+                return Err(Error::Admission(
+                    "scheduler launch requires a running shift".into(),
+                ));
             }
             return Ok(());
         };
@@ -274,7 +279,9 @@ pub(super) fn reserve_paths(tx: &Connection, launch: &Launch, claims: &LaunchCla
     }
     let spec=tx.query_row("SELECT s.write_paths,s.spec_oid=d.spec_oid AND s.spec_oid=t.head_oid FROM attempt_specs s JOIN attempts a USING(attempt_id) LEFT JOIN task_specs t USING(task_id) LEFT JOIN task_deps d USING(task_id) WHERE attempt_id=?1",[launch.attempt().as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<bool>>(1)?))).optional()?;
     let Some((paths, current)) = spec else {
-        return Ok(());
+        return Err(Error::Admission(
+            "builder has no pinned task specification".into(),
+        ));
     };
     if current != Some(true) {
         return Err(Error::Admission("stale task revision".into()));

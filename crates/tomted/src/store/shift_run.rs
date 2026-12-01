@@ -46,15 +46,6 @@ impl Store {
         })
     }
 
-    /// Drain and observe after a shift ends, but do not dispatch a new builder.
-    pub(crate) fn shift_dispatch(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT coalesce((SELECT state='running' FROM shifts ORDER BY id DESC LIMIT 1),1)",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
     pub fn sweep_shift(&mut self, clock: impl FnOnce() -> Option<BootInstant>) -> Result<bool> {
         self.immediate(|s| {
             let now = clock();
@@ -81,7 +72,14 @@ impl Store {
         })
     }
 
-    pub(crate) fn default_drains(&self) -> Result<Vec<AttemptId>> {
+    /// A previous tick may have committed the park but not stopped the scope.
+    pub fn deadline_drains(
+        &mut self,
+        clock: impl Fn() -> Option<BootInstant>,
+    ) -> Result<Vec<AttemptId>> {
+        self.sweep_decisions(&clock)?;
+        self.sweep_shift(clock)?;
+
         let mut ids = Vec::new();
         let mut stmt=self.conn.prepare("SELECT attempt_id FROM shift_attempts JOIN shifts ON shifts.id=shift_id WHERE state='ended' UNION SELECT attempt_id FROM decisions WHERE status='expired_defaulted'")?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
