@@ -41,13 +41,13 @@ Trusted Publisher can be bound to it:
 1. Create the GitHub `release` environment (Settings -> Environments -> `release`)
    with custom deployment policies allowing only tags matching `v*` (no branches).
 2. Publish the initial `0.0.1` version manually once (for crates.io:
-   `tomte-core`, `tomted`, `tomte`; for npm: `tomte`).
+   `tomte-core`, `tomted`, `tomte`; for npm: `@ayagmar/tomte`).
 3. Configure Trusted Publishing on both registries pointing to owner `ayagmar`,
    repository `tomte`, workflow `release.yml`, environment `release`:
    - crates.io: crate Settings -> Trusted Publishing -> GitHub (for each of
      `tomte-core`, `tomted`, `tomte`).
    - npmjs.com: package Settings -> Trusted Publisher -> GitHub Actions (for
-     `tomte`). Note that npm requires a first OIDC publish within 2 days of
+     `@ayagmar/tomte`). Note that npm requires a first OIDC publish within 2 days of
      configuring a trusted publisher, or the link must be re-saved.
 4. Revoke any temporary bootstrap token and any pre-existing
    `CARGO_REGISTRY_TOKEN` or `NPM_TOKEN` at crates.io and npmjs.com, and delete

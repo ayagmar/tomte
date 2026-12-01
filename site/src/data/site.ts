@@ -50,7 +50,7 @@ export const installMethods: readonly InstallMethod[] = [
   {
     id: "npm",
     label: "npm",
-    command: "npm install -g tomte",
+    command: "npm install -g @ayagmar/tomte",
     note: "npm wrapper that downloads the same release binaries.",
   },
 ];

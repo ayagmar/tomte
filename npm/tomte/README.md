@@ -1,10 +1,10 @@
-# tomte (npm)
+# @ayagmar/tomte (npm)
 
 npm wrapper for [Tomte](https://github.com/ayagmar/tomte), an evidence-driven
 change authorization engine for coding agents. Linux x64 and arm64 only.
 
 ```sh
-npm install -g tomte
+npm install -g @ayagmar/tomte
 tomte --version   # also available as `tm`; the daemon is `tomted`
 ```
 
