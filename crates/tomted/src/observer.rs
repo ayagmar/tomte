@@ -13,7 +13,7 @@ use crate::ids::now_ms;
 use crate::store::change_label;
 
 /// One pass for a running daemon; returns log lines.
-pub fn observe(daemon: &Daemon) -> Vec<String> {
+pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
     let Some(broker) = &daemon.broker else {
         return Vec::new();
     };
@@ -23,6 +23,12 @@ pub fn observe(daemon: &Daemon) -> Vec<String> {
     };
     let mut lines = Vec::new();
     for (op, change) in open {
+        if daemon.draft_ci.is_some()
+            && let Err(err) = broker.lane_source(&op)
+        {
+            lines.push(format!("change of {op}: {err}"));
+            continue;
+        }
         let forge = broker.forge();
         let now = now_ms();
         let Some(candidate) = change.state().candidate() else {
@@ -36,17 +42,12 @@ pub fn observe(daemon: &Daemon) -> Vec<String> {
             }
         };
         let result = match forge::observed_pull(change.state(), pr.clone(), ObservedAt(now)) {
-            Ok(Some(event)) => {
-                let key = op.clone();
-                daemon.ask(move |e| {
-                    if e.store().change(&key)?.as_ref() != Some(&change) {
-                        return Ok(None);
-                    }
-                    e.record_change(&key, &event)
-                        .map(|c| Some(change_label(c.state())))
-                })
-            }
+            Ok(Some(event)) => crate::lanes::record_observed(daemon, op.clone(), change, event)
+                .map(|c| c.map(|c| change_label(c.state()))),
             Ok(None) => {
+                if let Err(err) = crate::lanes::advance(daemon, &op, &change, None) {
+                    lines.push(format!("lanes of {op}: {err}"));
+                }
                 if let (Some(policy), Some(binding)) = (
                     &daemon.draft_ci,
                     tomte_core::evidence::EvidenceBinding::current(&change),
@@ -57,10 +58,12 @@ pub fn observe(daemon: &Daemon) -> Vec<String> {
                         candidate.target_ref.as_str(),
                         policy,
                     ) {
-                        Ok(obs) => daemon.ask(move |e| {
-                            e.store.record_ci_observation(&obs, now)?;
-                            Ok(None)
-                        }),
+                        Ok(obs) => daemon
+                            .ask(move |e| e.store.record_ci_observation(&obs, now))
+                            .and_then(|()| {
+                                crate::lanes::advance(daemon, &op, &change, Some(policy))
+                            })
+                            .map(|()| None),
                         Err(err) => {
                             lines.push(format!("draft CI of {op}: {err}"));
                             continue;

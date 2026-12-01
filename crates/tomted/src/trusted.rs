@@ -447,6 +447,63 @@ impl TrustedRepo {
         })
     }
 
+    pub(crate) fn checkout_pair(
+        &self,
+        work: &Path,
+        binding: &tomte_core::evidence::EvidenceBinding,
+    ) -> Result<()> {
+        crate::workspace::checkout_pair(&self.git, &self.dir, work, binding).map_err(io_at(work))
+    }
+
+    pub(crate) fn low_risk(
+        &self,
+        binding: &tomte_core::evidence::EvidenceBinding,
+        paths: &[String],
+        policy: &CandidatePolicy,
+    ) -> Result<bool> {
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.changed_paths(&binding.base_oid, &binding.head_oid)?;
+        Ok(!changed.is_empty()
+            && changed
+                .iter()
+                .all(|p| !policy.forbids(p) && paths.contains(p)))
+    }
+
+    /// A scoped recheck cannot cover paths outside the original candidate diff.
+    pub(crate) fn recheck_scope(
+        &self,
+        base: &Oid,
+        old: &Oid,
+        new: &Oid,
+    ) -> Result<tomte_core::review::ScopeAssessment> {
+        let within = self.changed_paths(base, old)?;
+        Ok(if self.changed_paths(old, new)?.is_subset(&within) {
+            tomte_core::review::ScopeAssessment::WithinScope
+        } else {
+            tomte_core::review::ScopeAssessment::ScopeExpanded
+        })
+    }
+
+    fn changed_paths(&self, from: &Oid, to: &Oid) -> Result<std::collections::BTreeSet<String>> {
+        let raw = self.run([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            from.as_str(),
+            to.as_str(),
+        ])?;
+        if raw.contains(char::REPLACEMENT_CHARACTER) || (!raw.is_empty() && !raw.ends_with('\0')) {
+            return Err(Error::Admission(
+                "cannot classify non-UTF-8 or incomplete paths".into(),
+            ));
+        }
+        Ok(raw.split_terminator('\0').map(str::to_owned).collect())
+    }
+
     /// The object `rev` names in the trusted repository.
     pub fn resolve(&self, rev: &str) -> Result<Oid> {
         let out = self.run(["rev-parse", "--verify", "--end-of-options", rev])?;

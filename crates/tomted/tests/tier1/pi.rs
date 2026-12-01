@@ -28,7 +28,7 @@ fn private(path: &std::path::Path, contents: &str) {
 
 /// The mock `pi` from `script` and a synthetic `auth.json` with the
 /// selected provider and one unrelated provider.
-fn runtime(dir: &std::path::Path, script: &str) -> (PiRuntime, PathBuf) {
+pub(super) fn runtime(dir: &std::path::Path, script: &str) -> (PiRuntime, PathBuf) {
     let binary = dir.join("pi");
     fs::write(&binary, script).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();

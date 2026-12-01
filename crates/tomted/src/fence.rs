@@ -252,6 +252,15 @@ impl FenceTable {
         in_flight_for(&self.lock(), launch)
     }
 
+    /// Publish only the revoked scopes, never an old snapshot of the rule.
+    /// A concurrent stop or unrelated authorization survives publication.
+    pub(crate) fn revoke_scopes(&self, scopes: &[tomte_core::schedule::ScopeId]) {
+        let mut inner = self.lock();
+        for scope in scopes {
+            inner.rule.fence(&scope.launch, scope.generation);
+        }
+    }
+
     /// A copy of the fence rule.
     pub fn rule(&self) -> FenceRule {
         self.lock().rule.clone()

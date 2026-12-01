@@ -47,7 +47,15 @@ impl Daemon {
             Error::Invalid("no agent runtime configured; run `tomte init`".into())
         })?;
         let task = task.to_owned();
-        let (attempt, view) = self.ask(move |e| e.begin_attempt(&task))?;
+        let lanes = self.draft_ci.is_some() && runtime.pi().is_some();
+        let (attempt, view) = self.ask(move |e| {
+            let pair = e.begin_attempt(&task)?;
+            if lanes {
+                e.store
+                    .set_attempt_budget(&pair.0, 4, 1, crate::ids::now_ms())?;
+            }
+            Ok(pair)
+        })?;
         let launch = crate::ids::new_launch_id()?;
         let mut credential = None;
         let started = self.start_launch(&runtime, &attempt, &view, &launch, &mut credential, send);
@@ -209,7 +217,7 @@ impl Daemon {
         Ok((running, taps))
     }
 
-    fn prepare_pi(
+    pub(crate) fn prepare_pi(
         &self,
         attempt: &AttemptId,
         launch: &LaunchId,
@@ -286,18 +294,26 @@ impl Daemon {
                 outcome.launch.state()
             )));
         }
-        let mut bytes = Vec::new();
-        let read = fs::File::open(&path).and_then(|f| {
+        let report = read_report(&path);
+        self.sup
+            .report_finished(&launch, report.as_ref().is_ok_and(|r| r.defect.is_none()))
+            .map_err(launch_error)?;
+        Ok((
+            tomte_core::schedule::ScopeId { launch, generation },
+            report?,
+        ))
+    }
+}
+
+pub(crate) fn read_report(path: &std::path::Path) -> Result<crate::pi::ReviewReport> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| {
             f.take(crate::pi::MAX_REPORT_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
-        });
-        let report = crate::pi::parse_report(&bytes);
-        self.sup
-            .report_finished(&launch, read.is_ok() && report.defect.is_none())
-            .map_err(launch_error)?;
-        read.map_err(io_at(&path))?;
-        Ok((tomte_core::schedule::ScopeId { launch, generation }, report))
-    }
+        })
+        .map_err(io_at(path))?;
+    Ok(crate::pi::parse_report(&bytes))
 }
 
 /// A runtime credential file, removed when dropped: when the Launch ends,
@@ -321,7 +337,7 @@ impl Drop for Credential {
     }
 }
 
-fn launch_error(err: crate::supervisor::LaunchError) -> Error {
+pub(crate) fn launch_error(err: crate::supervisor::LaunchError) -> Error {
     Error::Invalid(format!("launch: {err}"))
 }
 

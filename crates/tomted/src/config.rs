@@ -168,6 +168,9 @@ pub struct DraftCiSettings {
     pub app_id: std::num::NonZeroU64,
     pub workflow_id: std::num::NonZeroU64,
     pub required_leaves: Vec<String>,
+    /// Exact repository paths eligible for one-round review. No match is standard risk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_risk_paths: Vec<String>,
 }
 
 impl DraftCiSettings {
@@ -332,6 +335,11 @@ impl Settings {
                 base_branch: f.base_branch.clone(),
                 api_base: f.api.clone(),
                 draft_ci: f.draft_ci.as_ref().map(DraftCiSettings::policy),
+                low_risk_paths: f
+                    .draft_ci
+                    .as_ref()
+                    .map(|p| p.low_risk_paths.clone())
+                    .unwrap_or_default(),
                 token_file: f.token_file.clone(),
                 policy: CandidatePolicy::default(),
             }),

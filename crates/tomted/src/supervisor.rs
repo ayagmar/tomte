@@ -1355,13 +1355,24 @@ impl RunningLaunch {
     /// outcome (`ExitedReportPending(Exited(code))` when reaped). When the
     /// independent stop path stopped the Launch first, the exit is the
     /// stop's and the outcome is `Failed(Stopped)`.
-    pub fn wait(mut self) -> Result<LaunchOutcome, LaunchError> {
+    pub fn wait(self) -> Result<LaunchOutcome, LaunchError> {
+        self.wait_with_report(|_, _| ())
+            .map(|(outcome, ())| outcome)
+    }
+
+    /// Capture the isolated report before ProcessExited revokes the generation.
+    /// The caller must still require a successful exit and confirmed scope reap.
+    pub(crate) fn wait_with_report<T>(
+        mut self,
+        capture: impl FnOnce(&Launch, &FenceTable) -> T,
+    ) -> Result<(LaunchOutcome, T), LaunchError> {
         let status = self.child.wait()?;
+        let report = capture(&self.cell.launch(), &self.cell.fences);
         self.cell.launcher_reaped();
         let code = exit_code(status);
         self.cell
             .step_from(LaunchState::Running, LaunchEvent::ProcessExited(code))?;
-        self.settle(Some(code))
+        self.settle(Some(code)).map(|outcome| (outcome, report))
     }
 
     /// Runs the independent stop path, reaps the leader and returns the

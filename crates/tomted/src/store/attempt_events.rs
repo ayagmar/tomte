@@ -579,6 +579,83 @@ impl Store {
         result
     }
 
+    /// Settle a decided landing, or a first builder that ended without a
+    /// candidate. Called inside the transaction recording the last fact.
+    pub(super) fn settle_lane_attempt(&self, attempt: &AttemptId, now: u64) -> Result<()> {
+        let Some(journaled) = load(&self.conn, attempt)? else {
+            return Ok(());
+        };
+        if !matches!(
+            journaled.attempt.state(),
+            AttemptState::Active | AttemptState::PreparedForHuman(_)
+        ) {
+            return Ok(());
+        }
+        let report = crate::status::attempt_report(self, attempt.clone())?;
+        let view = report.view();
+        if view.launches.iter().any(|l| !l.state().is_terminal())
+            || view.intents.iter().any(|i| !i.state().is_terminal())
+        {
+            return Ok(());
+        }
+        let mut current = journaled.attempt;
+        let mut seq = journaled.seq;
+        let events: &[AttemptEvent] = if view.change.state().is_terminal() {
+            &[
+                AttemptEvent::CandidateSubmitted,
+                AttemptEvent::ChangeObserved,
+            ]
+        } else {
+            let no_candidate = report.submissions.iter().all(|s| {
+                s.push.as_ref().is_some_and(|i| {
+                    i.state().outcome() == Some(tomte_core::intent::OwnerDecision::NotApplied)
+                })
+            });
+            if current.state() != &AttemptState::Active
+                || report.review_round.is_some()
+                || !no_candidate
+            {
+                return Ok(());
+            }
+            let staged: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active_launch_artifacts WHERE attempt_id=?1 AND role='builder')",
+                [attempt.as_str()], |r| r.get(0),
+            )?;
+            if !staged && report.setup_failed.is_none() {
+                return Ok(());
+            }
+            if view.launches.iter().any(|l| {
+                l.state()
+                    == tomte_core::launch::LaunchState::Failed(
+                        tomte_core::launch::FailureReason::ReapUnconfirmed,
+                    )
+            }) {
+                &[AttemptEvent::IncidentRaised]
+            } else {
+                &[AttemptEvent::BudgetExhausted]
+            }
+        };
+        for &event in events {
+            if let Ok(step) = current.apply(event, &view)
+                && step.attempt.state() != current.state()
+            {
+                current = step.attempt;
+                append(
+                    &self.conn,
+                    attempt,
+                    seq,
+                    &AttemptRecord::Lifecycle {
+                        event,
+                        state: current.state().clone(),
+                    },
+                    now,
+                )?;
+                seq = seq.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     /// Sets the budget limits of `attempt` as its first journal event,
     /// making it a v6 Attempt that starts `Active`. Only before its first
     /// Launch is registered and before any setup failure, so the journaled

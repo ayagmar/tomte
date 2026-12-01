@@ -4,7 +4,7 @@
 //! push intent) and, like an intent, is stored as events replayed through
 //! `tomte_core::change::Change::apply`; `state` and `terminal` are labels.
 
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use tomte_core::change::{CandidateEvaluated, Change, ChangeEvent, ChangeState, LandingObserved};
 use tomte_core::ids::{AttemptId, LaunchId, ObservedAt, Oid, OpId, PrNumber, RefName, Repo};
@@ -38,17 +38,19 @@ impl Store {
     /// Records why `attempt` ended before its Launch was registered.
     /// A reason the structured-record guard refuses is stored as a generic
     /// one; the detail stays in the daemon log.
-    pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str) -> Result<()> {
+    pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str, now: u64) -> Result<()> {
         let why = if guard_text("setup failure", why).is_ok() {
             why
         } else {
             "launch setup failed (detail in the daemon log)"
         };
-        self.conn.execute(
-            "UPDATE attempts SET setup_failed = ?2 WHERE attempt_id = ?1",
-            params![attempt.as_str(), why],
-        )?;
-        Ok(())
+        self.immediate(|store| {
+            store.conn.execute(
+                "UPDATE attempts SET setup_failed = ?2 WHERE attempt_id = ?1",
+                params![attempt.as_str(), why],
+            )?;
+            store.settle_lane_attempt(attempt, now)
+        })
     }
 
     /// Why `attempt` ended before its Launch was registered, if it did.
@@ -67,13 +69,13 @@ impl Store {
     /// At daemon start no `try` is running, so an Attempt with no Launch
     /// and no recorded setup failure was cut off by a crash before its
     /// Launch was registered: mark it. Returns how many were marked.
-    pub fn close_orphan_attempts(&mut self, why: &str) -> Result<usize> {
-        Ok(self.conn.execute(
+    pub fn close_orphan_attempts(&mut self, why: &str, now: u64) -> Result<usize> {
+        self.immediate(|store|{let mut query=store.conn.prepare(
             "UPDATE attempts SET setup_failed = ?1
              WHERE setup_failed IS NULL
-               AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.attempt_id = attempts.attempt_id)",
-            [why],
-        )?)
+               AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.attempt_id = attempts.attempt_id) RETURNING attempt_id")?;
+        let ids=query.query_map([why],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;drop(query);
+        for id in &ids {store.settle_lane_attempt(&AttemptId::new(id.clone())?,now)?;}Ok(ids.len())})
     }
 
     /// What a cut-off `try` session left unsealed, each subject on its own:
@@ -144,12 +146,32 @@ impl Store {
         event: &ChangeEvent,
         now: u64,
     ) -> Result<Change> {
+        if matches!(event, ChangeEvent::CandidateReplaced { .. }) {
+            return Err(Error::Admission(
+                "candidate replacement requires the admitted push and round".into(),
+            ));
+        }
+        self.immediate(|store| {
+            let next = Self::append_change(&store.conn, push_op, event, now)?;
+            if next.state().is_terminal()
+                && let Some(sub) = store.submission(push_op)?
+                && let Some(l) = store.launch(&sub.launch)?
+            {
+                store.settle_lane_attempt(l.attempt(), now)?;
+            }
+            Ok(next)
+        })
+    }
+
+    pub(super) fn append_change(
+        tx: &Connection,
+        push_op: &OpId,
+        event: &ChangeEvent,
+        now: u64,
+    ) -> Result<Change> {
         let json = encode(event);
         guard_structured("change event", &json)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current, seq) = load_change(&tx, push_op)?.unwrap_or((Change::drafting(), 0));
+        let (current, seq) = load_change(tx, push_op)?.unwrap_or((Change::drafting(), 0));
         let next = current
             .apply(event)
             .map_err(|refusal| Error::Admission(format!("change of {push_op}: {refusal:?}")))?;
@@ -176,7 +198,6 @@ impl Store {
             "INSERT INTO change_events (push_op, seq, event, recorded_at) VALUES (?1, ?2, ?3, ?4)",
             params![push_op.as_str(), int(seq.saturating_add(1)), json, int(now)],
         )?;
-        tx.commit()?;
         Ok(next)
     }
 

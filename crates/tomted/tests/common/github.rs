@@ -79,7 +79,11 @@ const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
 
 impl MockGitHub {
     pub fn start(remote: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_at(remote, "127.0.0.1:0")
+    }
+
+    pub fn start_at(remote: &Path, address: &str) -> Self {
+        let listener = TcpListener::bind(address).unwrap();
         let mock = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
             remote: remote.to_owned(),
@@ -112,6 +116,20 @@ impl MockGitHub {
             .unwrap()
             .resources
             .insert(format!("/repos/{REPO}/{path}"), json);
+    }
+
+    /// A completed Actions run on the mock PR's test merge commit.
+    pub fn ci(&self, head: &Oid, base: &Oid, run: u64, conclusion: &str) {
+        self.resource(
+            &format!("commits/{MERGE_SHA}"),
+            json!({"sha":MERGE_SHA,"parents":[{"sha":base.as_str()},{"sha":head.as_str()}]}),
+        );
+        self.resource(&format!("actions/workflows/2/runs?head_sha={MERGE_SHA}&per_page=100"),json!({"total_count":1,"workflow_runs":[{"workflow_id":2,"id":7,"head_sha":MERGE_SHA,"repository":{"full_name":REPO},"run_number":run,"run_attempt":1,"check_suite_id":8,"status":"completed","conclusion":conclusion}]}));
+        self.resource(
+            "check-suites/8",
+            json!({"id":8,"app":{"id":4},"head_sha":MERGE_SHA}),
+        );
+        self.resource("actions/runs/7/attempts/1/jobs?per_page=100",json!({"total_count":1,"jobs":[{"name":"test","run_id":7,"run_attempt":1,"status":"completed","head_sha":MERGE_SHA,"conclusion":conclusion}]}));
     }
 
     pub fn set_mode(&self, mode: CreateMode) {
@@ -272,7 +290,7 @@ impl MockGitHub {
             "state": if pr.open { "open" } else { "closed" },
             "merged": merged,
             "merged_at": if merged { json!("2026-11-29T00:00:00Z") } else { Value::Null },
-            "merge_commit_sha": if merged { json!(MERGE_SHA) } else { Value::Null },
+            "merge_commit_sha": MERGE_SHA,
             "title": "t",
             "body": pr.body,
             "head": {"ref": pr.head_ref, "sha": head},

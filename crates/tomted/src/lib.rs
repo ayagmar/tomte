@@ -49,6 +49,7 @@ pub mod gitbroker;
 pub mod helper;
 pub mod host;
 pub mod ids;
+mod lanes;
 pub mod manifest;
 pub mod observer;
 pub mod pi;

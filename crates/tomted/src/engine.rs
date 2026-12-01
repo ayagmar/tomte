@@ -373,12 +373,12 @@ impl Engine {
     /// failure: at daemon start no `try` is running, so a crash cut it off.
     pub fn close_orphan_attempts(&mut self) -> Result<usize> {
         self.store
-            .close_orphan_attempts("interrupted before its Launch was registered")
+            .close_orphan_attempts("interrupted before its Launch was registered", now_ms())
     }
 
     /// Marks an Attempt whose Launch setup failed before registration.
     pub fn mark_setup_failed(&mut self, attempt: &AttemptId, why: &str) -> Result<()> {
-        self.store.mark_setup_failed(attempt, why)
+        self.store.mark_setup_failed(attempt, why, now_ms())
     }
 
     /// Records output the recorder could not take as `backpressure` gaps:
@@ -454,6 +454,11 @@ impl Engine {
     /// The state database, for reads.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub(crate) fn lane_slot_available(&self, prior: &[ScopeId]) -> Result<bool> {
+        let table = self.store.permits(self.config.permits)?;
+        Ok(table.drained(prior) && table.reserved(Resource::Heavy) < self.config.permits.heavy)
     }
 
     /// The divergence records of `op`.
@@ -742,6 +747,34 @@ impl Engine {
                 "submission names another push intent".into(),
             ));
         }
+        if let Some((original, a)) = crate::lanes::replacement(self, &submission.launch)? {
+            let launch = self
+                .store
+                .launch(&submission.launch)?
+                .ok_or_else(|| Error::Admission("unregistered replacement builder".into()))?;
+            let report = crate::status::attempt_report(&self.store, launch.attempt().clone())?;
+            if intent.supersedes() != Some(&original)
+                || submission.target_base != a.binding.base_oid
+                || !a.can_dispatch(
+                    report.view().change,
+                    &intent,
+                    &self.store.permits(self.config.permits)?,
+                    report.view().intents,
+                )
+            {
+                return Err(Error::Admission("stale replacement admission".into()));
+            }
+        } else if !matches!(
+            intent.target(),
+            IntentTarget::RemotePush {
+                expected_remote_old: tomte_core::ids::RefValue::Absent,
+                ..
+            }
+        ) {
+            return Err(Error::Admission(
+                "only an admitted replacement may lease an existing head".into(),
+            ));
+        }
         let now = now_ms();
         self.store.journal_with(intent, &[], now, |conn| {
             store::submissions::insert(conn, submission, now)
@@ -847,6 +880,7 @@ impl Engine {
         resources: &BTreeSet<Resource>,
         artifact_role: Option<tomte_core::evidence::ReviewRole>,
     ) -> Result<()> {
+        crate::lanes::check_registration(self, launch, artifact_role)?;
         let manifest =
             serde_json::to_string(manifest).map_err(|e| Error::Invalid(e.to_string()))?;
         let claims = store::LaunchClaims {

@@ -92,6 +92,13 @@ values and a `required_leaves` list of exact job names. Use a trusted workflow
 that runs on the PR's test merge commit. A green run on the head alone does
 not prove which base it tested. See [the CI observer contract](docs/spec/broker.md#draft-ci-observation).
 
+With Pi and draft CI configured, `tomte serve` runs an independent review of
+new Attempts while it polls CI. A standard change gets at most one repair and
+a scoped re-check. Set `low_risk_paths` under `[forge.draft_ci]` to exact paths
+that get one review round and no automated repair. A repair pushes to the
+existing PR only if its head still matches the commit admitted for rework.
+Tomte does not merge the PR.
+
 Specs: storage and crash recovery in [docs/spec/store.md](docs/spec/store.md),
 recording and redaction in [docs/spec/recording.md](docs/spec/recording.md),
 the broker in [docs/spec/broker.md](docs/spec/broker.md), stop and fencing in

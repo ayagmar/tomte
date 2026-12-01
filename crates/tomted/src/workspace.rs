@@ -57,6 +57,41 @@ fn populate(git: &Path, source: &Path, dirs: &LaunchDirs) -> io::Result<()> {
     )
 }
 
+/// Fetch only the two assigned objects from the daemon-owned repository, then
+/// check out the exact evaluated head. No remote is installed in the clone.
+pub(crate) fn checkout_pair(
+    git: &Path,
+    trusted: &Path,
+    work: &Path,
+    binding: &tomte_core::evidence::EvidenceBinding,
+) -> io::Result<()> {
+    git_ok(
+        git,
+        Command::new(git)
+            .arg("-C")
+            .arg(work)
+            .args([
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--",
+            ])
+            .arg(trusted)
+            .args([binding.head_oid.as_str(), binding.base_oid.as_str()]),
+    )?;
+    git_ok(
+        git,
+        Command::new(git).arg("-C").arg(work).args([
+            "checkout",
+            "--quiet",
+            "--detach",
+            binding.head_oid.as_str(),
+            "--",
+        ]),
+    )
+}
+
 /// Removes the Launch root. The scope must already be reaped.
 pub fn remove(dirs: &LaunchDirs) -> io::Result<()> {
     match fs::remove_dir_all(&dirs.root) {

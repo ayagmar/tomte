@@ -85,6 +85,7 @@ pub struct ForgeSettings {
     pub api_base: String,
     /// Trusted workflow and required jobs from the owner's forge settings.
     pub draft_ci: Option<tomte_core::evidence::DraftCiPolicy>,
+    pub low_risk_paths: Vec<String>,
     /// `--forge-token-file`: a file holding the API token, if any.
     pub token_file: Option<PathBuf>,
     /// `--forbid-path` (repeatable, replacing the defaults),
@@ -137,6 +138,7 @@ pub struct Daemon {
     pub(crate) journal: WriterLog,
     pub(crate) broker: Option<Arc<GitBroker>>,
     pub(crate) draft_ci: Option<tomte_core::evidence::DraftCiPolicy>,
+    pub(crate) low_risk_paths: Vec<String>,
     pub(crate) runtime: Option<RuntimeSettings>,
     observe_interval: Duration,
     recovery: Option<thread::JoinHandle<()>>,
@@ -172,6 +174,10 @@ impl Daemon {
         let mut sup = Supervisor::new(tools, home.clone())
             .map_err(io_at(&home))?
             .with_journal(journal.clone());
+        let low_risk_paths = forge
+            .as_ref()
+            .map(|f| f.low_risk_paths.clone())
+            .unwrap_or_default();
         let draft_ci = forge.as_ref().and_then(|f| f.draft_ci.clone());
         let broker = match forge {
             Some(forge) => {
@@ -258,6 +264,7 @@ impl Daemon {
             sup,
             journal: writer_log,
             recovery: Some(recovery),
+            low_risk_paths,
             draft_ci,
             broker,
             runtime,
@@ -909,6 +916,7 @@ pub fn parse_args(
             api_base,
             token_file,
             draft_ci: None,
+            low_risk_paths: Vec::new(),
             policy,
         }),
         (None, None) => None,

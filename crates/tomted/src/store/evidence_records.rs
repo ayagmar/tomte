@@ -69,6 +69,12 @@ impl ReviewIngestion {
         }
     }
 
+    /// A stop, nonzero exit or unconfirmed reap disqualifies the captured
+    /// report without discarding its sender and claimed verdict from history.
+    pub(crate) fn disqualify(&mut self) {
+        self.admitted = false;
+    }
+
     /// The binding the report claims evidence for.
     pub fn binding(&self) -> &EvidenceBinding {
         &self.observation.assignment.binding

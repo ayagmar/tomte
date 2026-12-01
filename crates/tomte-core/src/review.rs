@@ -244,20 +244,17 @@ impl ReviewRound {
         if !view.permits.occupancy_known() {
             return Err(RoundRefusal::OccupancyUnknown);
         }
-        if !matches!(
-            compile_join(
-                view.change,
-                self,
-                view.ci,
-                view.review,
-                view.intents,
-                view.permits
-            ),
-            JoinVerdict::CiBlocked(
-                crate::evidence::DraftCiVerdict::LeafFailure
-                    | crate::evidence::DraftCiVerdict::GateFailure
-            ) | JoinVerdict::ReviewBlocked(crate::evidence::ReviewVerdict::Findings)
-        ) {
+        if compile_join(
+            view.change,
+            self,
+            view.ci,
+            view.review,
+            view.intents,
+            view.permits,
+        )
+        .rework()
+        .is_none()
+        {
             return Err(RoundRefusal::NotFailed);
         }
         let AttemptState::PreparedForHuman(bound) = view.attempt.state() else {
