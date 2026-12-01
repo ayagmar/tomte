@@ -1,8 +1,8 @@
-# Tomte S1 Explicit State Machines
+# Tomte Explicit State Machines
 
-**Rule:** No implicit state machines. Every S1 lifecycle below is implemented in `tomte-core` as a Rust `enum` with exhaustive `match` transition functions. Every non-terminal state names its **accountable consumer** and **wake condition / deadline** (or explicit park reason).
+**Rule:** No implicit state machines. Every lifecycle below is implemented in `tomte-core` as a Rust `enum` with exhaustive `match` transition functions. Every non-terminal state names its **accountable consumer** and **wake condition / deadline** (or explicit park reason).
 
-**Implementation:** `crates/tomte-core/src/{intent,launch,attempt,change,fence,why}.rs`. Transition matches list every event; `tomte-core` denies `clippy::wildcard_enum_match_arm`, so a new state or event cannot fall through a `_` arm. A refused event returns a typed refusal and changes nothing. Guards are evaluated in the core from typed evidence and from the owned entities' real states, never from a caller's claimed outcome or flag. No evidence type carries agent text, so an agent claim cannot satisfy any settlement guard.
+**Implementation:** `crates/tomte-core/src/{intent,launch,attempt,change,fence,evidence,review,schedule,why}.rs`. Transition matches list every event; `tomte-core` denies `clippy::wildcard_enum_match_arm`, so a new state or event cannot fall through a `_` arm. A refused event returns a typed refusal and changes nothing. Guards are evaluated in the core from typed evidence and from the owned entities' real states, never from a caller's claimed outcome or flag. No evidence type carries agent text, so an agent claim cannot satisfy any settlement guard.
 
 Visible task status (`Inbox`, `Ready`, `Active`, `Parked`, `Done`) is a **derived projection**, never an authoritative machine.
 
@@ -111,7 +111,7 @@ Ref observations carry the mutation subprocess's quiescence; any ref observation
 
 ## 2. `Launch` (Isolated Process / Session Lifecycle)
 
-**TLA+ Obligation (S2):** `LaunchFencing.tla` (for multi-launch successor handoffs; S1 enforces single-launch fencing via `ADR-0002`).
+**TLA+ Obligation (S2):** [LaunchFencing.tla](tla/LaunchFencing.tla) + [LaunchFencing.cfg](tla/LaunchFencing.cfg). The positive and negative mutation results are recorded in [tla/README.md](tla/README.md). Rust tests in `crates/tomte-core/tests/s2.rs` cover replacement uniqueness, stale evidence, unknown outcome exclusion, pinned CAS, stop-before-replace, permits and restart fencing. S1 enforces single-launch fencing via ADR-0002.
 
 The `generation` is fixed at registration (`Launch::registered`); no event changes it. Transitions return ordered **effects** for the supervisor: `Authorize(gen)`, `Revoke(gen)`, `SignalScope` (SIGTERM → 10 s grace → SIGKILL), `ReapDescendants`, `RaiseIncident(ScopeUnconfirmed)`. Whenever an effect list contains `SignalScope` or `ReapDescendants`, `Revoke` comes first.
 
@@ -183,7 +183,7 @@ The pure value behind `tomted`'s atomic ordering point (ADR-0002 §4). `tomted::
 
 ---
 
-## 3. `Attempt` (Bounded Effort on One Task — S1 Subset)
+## 3. `Attempt` (Bounded Effort on One Task)
 
 **Invariant:** No `Attempt` may enter `Succeeded`, `Exhausted` or `Parked` while any owned `Launch` is non-terminal (including `Unreachable` and `ExitedReportPending`), and no `Attempt` may enter `Exhausted` while any owned intent is `Pending`/`Executing`/`OutcomeUnknown`.
 
@@ -207,7 +207,7 @@ A failure refuses `CandidateSubmitted` (`CandidateNotBound(error)`). The bound c
 | `Succeeded` | Yes | Task Projection | — (`LandingObserved` matched the prepared candidate) |
 | `Exhausted` | Yes | Task Projection | — (Budget exhausted) |
 
-Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbound`, `LandedDifferentHead`, `PrClosedUnmerged`, `HeadMovedExternally`, `OwnerRequestedRework`.
+Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbound`, `LandedDifferentHead`, `PrClosedUnmerged`, `HeadMovedExternally`, `OwnerRequestedRework`, `ReviewRound(RoundParkReason)`.
 
 **Persistence (S1-10):** the Attempt's state is not stored. `crates/tomted/src/status.rs` derives it on read by driving this machine from `Active` against its durable Launches, intents, Change and recorded setup failure, skipping refused events: `IncidentRaised` when a Launch ended `Failed(ReapUnconfirmed)`; then `IntentAmbiguous`, `CandidateSubmitted`, `IntentsSettled`, `ChangeObserved`, `ChangeObserved`; then, S1 budgeting one Launch per Attempt, `BudgetExhausted` when it is still `Active` with every Launch terminal (or setup failed before one registered), every intent settled and no prepared candidate waiting only for its Change. A task gets a new Attempt only once no earlier Attempt holds it: none has a live or `Failed(ReapUnconfirmed)` Launch, an unresolved intent or an open PR, and each is `Parked`, `Succeeded` or `Exhausted` ([runtime.md](runtime.md)).
 
@@ -233,6 +233,9 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 | `PreparedForHuman(bound)` | `ChangeObserved` | `Change == ClosedUnmerged` | `Parked(PrClosedUnmerged)` | — |
 | `PreparedForHuman(bound)` | `ChangeObserved` | `Change == StaleSuperseded` | `Parked(HeadMovedExternally)` | S1 parks cleanly (`PARK (S2+)` automated rework) |
 | `PreparedForHuman(bound)` | `ChangeObserved` | `Change == OpenPrepared` | **Refused** (`ChangeNotDecided`) | — |
+| `PreparedForHuman(bound)` | `CandidateReplaced` | All owned Launches terminal, all intents settled, Change open at same repo/PR; current push names the bound branch, expected old head, new head and an accepted rework op; push is `ObservedApplied(PushReportedOk \| RemoteObservedAtCandidate)` | `PreparedForHuman(new_bound)` | Refused (`ReplacementNotBound`, `CandidateNotBound`, `LaunchesNotTerminal`, `IntentsUnresolved`); duplicate already-bound candidate unchanged. Owner resolution alone supplies no replacement proof |
+| `Active` / `PreparedForHuman` | `ReviewRoundParked(reason)` | All Launches terminal | `Parked(ReviewRound(reason))` | Refused outside these states |
+| `Active` / `PreparedForHuman` | `ReviewRoundParked(reason)` | Any Launch non-terminal | `DrainingLaunch(Parked(ReviewRound(reason)))` | Stops owned live Launches |
 | `PreparedForHuman(_)` | `OwnerRequestedRework` | All Launches terminal | `Parked(OwnerRequestedRework)` | S1 parks cleanly |
 | `Parked(reason)` | `OwnerResumed(ack)` | `ack == reason` AND zero `OutcomeUnknown` intents AND all Launches terminal | `Active` | Refused if unresolved mutations remain or the reason is not acknowledged |
 | Non-terminal | any other event | — | **Refused** (`NotValidInState`) | — |
@@ -240,18 +243,18 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 
 ---
 
-## 4. `Change` (S1 Subset — Candidate vs Landing Strictly Separated)
+## 4. `Change` (Candidate vs Landing Strictly Separated)
 
 **TLA+ Obligation (S5):** `LandingAuthorization.tla`
 
-- `CandidateEvaluated` is an **immutable value**: `(repo, pr_number, pr_head_oid, tree_oid, target_ref, target_base_oid, metadata_hash)`. It never mutates.
+- `CandidateEvaluated` is an **immutable value**: `(repo, pr_number, pr_head_oid, tree_oid, target_ref, target_base_oid, metadata_hash)`. The machine replaces this value on a confirmed replacement or base move. `CandidateEpoch(0)` is reserved for `Drafting`, starts at `1` on `PrCreated`, and advances on changed head, changed base or confirmed replacement. An epoch overflow refuses the event (`EpochExhausted`). Duplicate observations do not advance it.
 - **Persistence (S1-10):** one Change per broker submission, event-sourced in `changes`/`change_events` and replayed through `Change::apply`; `PrCreated` is appended, idempotently, when a `try` Launch settles with push and PR applied and again at every daemon start for any such submission without a Change; the observer appends forge events.
 - `LandingObserved` is a **separate event**: `(repo, pr_number, target_ref, merged_pr_head_oid, landed_sha, observed_at)`. *(Note: for squash/merge commits, `landed_sha` ≠ `merged_pr_head_oid`; Tomte checks `merged_pr_head_oid == candidate.pr_head_oid` to know whether the evaluated candidate actually landed!)* `observed_at` is read by `tomted` and passed in.
 
 | State | Terminal? | Accountable Consumer | Wake Condition / Deadline |
 |---|---|---|---|
 | `Drafting` | No | Active Builder Launch | Brokered push + PR creation settles |
-| `OpenPrepared` | No | Forge Observer / Owner | Forge poll detects merge, close, or head move |
+| `OpenPrepared` | No | Forge Observer / Owner | Forge poll detects merge, close, head or base move; confirmed replacement push |
 | `StaleSuperseded` | No | Owning Attempt / Owner | Forge poll detects merge/close, or owner parks/replaces |
 | `LandedMatchingCandidate` | Yes | Owning Attempt | — (`merged_pr_head_oid == candidate.pr_head_oid` and `target_ref == candidate.target_ref`) |
 | `LandedModifiedExternally` | Yes | Owning Attempt | — (another head, or another target ref) |
@@ -261,20 +264,99 @@ Park reasons: `OwnerParked`, `Incident`, `ReconciledNotApplied`, `CandidateUnbou
 - `Drafting` + `PrCreated(CandidateEvaluated)` → `OpenPrepared`
 - `OpenPrepared` / `StaleSuperseded` + `PrCreated(same candidate)` → unchanged (duplicate delivery); a different candidate is **refused** (`CandidateImmutable`)
 - `OpenPrepared` + `ForgeObservedHeadMoved(new_oid != candidate.pr_head_oid)` → `StaleSuperseded`; with `new_oid == candidate.pr_head_oid` → unchanged
-- `StaleSuperseded` + `ForgeObservedHeadMoved(any)` → `StaleSuperseded` (records the latest observed head; S1 has no rework, so it stays stale)
+- `StaleSuperseded` + `ForgeObservedHeadMoved(any)` → `StaleSuperseded` (records the latest observed head; external head motion stays stale)
 - `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (guard: `merged_pr_head_oid == candidate.pr_head_oid` and `target_ref == candidate.target_ref`) → `LandedMatchingCandidate`
 - `OpenPrepared` / `StaleSuperseded` + `LandingObserved` (otherwise) → `LandedModifiedExternally` *(handles head-change-then-merge between polls, and a PR retargeted to another base)*. Landing classification is by head OID and target ref from both states, so the terminal states always mean what the table above says.
 - `LandingObserved` for a different `repo` or `pr_number` → **refused** (`ForeignLanding`)
 - `OpenPrepared` / `StaleSuperseded` + `ForgeObservedClosed` → `ClosedUnmerged`
 - `Drafting` + any event other than `PrCreated` → **refused**
-- `StaleSuperseded` + `CandidateReplaced(new_candidate)` → `OpenPrepared` is S2+ rework ([parking](../parking.md)); S1 has no such event.
+- `OpenPrepared` / `StaleSuperseded` + `ForgeObservedBaseMoved { new_base_oid }` → same state with new base binding; duplicate base unchanged. The head is not refreshed from this event.
+- `OpenPrepared` + `CandidateReplaced { new_candidate, expected_old_oid }` → `OpenPrepared(new_candidate)` with advanced epoch. Requires pinned old OID equal to current PR head (`ExpectedOldMismatch`), unchanged repo/PR/target ref/base (`ForeignCandidate`), and new head different from old (`CandidateImmutable`). The event represents an authoritatively confirmed push, not admission or dispatch.
+- `StaleSuperseded` + `CandidateReplaced` → **refused** (`ExpectedOldMismatch`); an external head change must never be overwritten by refreshing the pinned expectation.
 - Any terminal state refuses all further transitions.
 
-The Forge Observer is `tomted::forge::observe_change`: one poll of the PR, returned as `LandingObserved` (head at merge time), `ForgeObservedClosed`, `ForgeObservedHeadMoved`, or nothing ([broker.md](broker.md)).
+The S1 Forge Observer is `tomted::forge::observe_change`: one poll of the PR, returned as `LandingObserved` (head at merge time), `ForgeObservedClosed`, `ForgeObservedHeadMoved`, or nothing ([broker.md](broker.md)).
 
 ---
 
-## 5. `why` Explanation Tree
+## 5. S2 Evidence, Review Rounds and Admission
+
+The authority rules are in [ADR-0003](../adr/0003-evidence-compiler-and-parallel-lanes.md). This section specifies the pure S2-02 values and transitions. SQLite persistence and the supervisor's transaction/dispatch integration belong to S2-03 through S2-05. Until then the daemon retains the S1 projection, with the new Change events supported by its event codec.
+
+### Evidence compiler (`evidence.rs`)
+
+`EvidenceBinding` contains repo, PR number, head OID, base OID and candidate epoch. `EvidenceBinding::current` exists only for `OpenPrepared`. Each `EvidenceRecord` has a private compiled verdict, source and binding. `Current` records can become `Superseded` when any binding component changes or the Change stops being open. Supersession is sticky; retain the record for history. A join independently compares the exact binding, even if invalidation has not yet been recorded.
+
+| Observation | Guards | Compiled verdict |
+|---|---|---|
+| Draft CI | Trusted forge observer; exact tested pair or observer-verified merge parents; matching non-empty policy producer/workflow; nonzero run attempt; nonempty required-leaf set with every required leaf terminal | `Unknown` if any proof missing or mismatched |
+| Draft CI with all guards satisfied | Any required leaf failed | `LeafFailure` |
+| Draft CI with all required leaves passed | Gate passed / draft-policy refusal / gate failure / pending | `Pass` / `DraftPolicyRefused` / `GateFailure` / `Unknown` |
+| Review | Builder role or same Launch as builder | `BuilderClaim` |
+| Review | Report exactly matches registered assignment (binding, generation, reviewer role, seat, workspace); isolated nonempty workspace distinct from builder's; authorized exact generation at report ingestion | Reported `Pass` or `Findings`, otherwise `Unknown` or untrusted claim |
+| Builder claim | No authorization role | `BuilderClaim` (diagnostic only) |
+
+The observer and registered assignments are trusted inputs from the daemon, not fields parsed from agent claims. CI provenance retains producer/workflow/run attempt; review provenance retains Launch/generation/seat. Review evidence accepted before a fence may remain history, but a new report after fencing is untrusted.
+
+`compile_join` applies these guards in order: any owned `OutcomeUnknown` intent (`UnknownOutcomeExclusion`), unknown resource occupancy (`OccupancyUnknown`), replacement admitted or mutation pending (`ReplacementPending`), round parked (`RoundParked`), stale binding or superseded evidence (`StaleEvidenceExclusion`). A current verified failure on either lane suffices for `CiBlocked(LeafFailure or GateFailure)` or `ReviewBlocked(Findings)` even if the other lane is missing. Missing evidence is `MissingEvidence`; unverified evidence blocks its lane. Only positive independent review plus `Pass` or `DraftPolicyRefused` CI on the current binding yields `Ready`. A draft-policy refusal is positive required-leaf evidence, not general CI success. The join wakes on new authoritative observations, report ingestion, reconciliation, confirmed scope occupancy or owner action as appropriate.
+
+### Review round (`review.rs`)
+
+One durable `ReviewRound` per current Attempt and candidate epoch. Start with `First` and `Open`. `LowRiskPolicyMatched` requires an explicit policy match and zero vetoed paths and permits one review round; `Standard` permits two. The second is always `ScopedRecheck`. The caller must replay the stored round, not construct another `First` for an existing Attempt. A base refresh on the same head does not reset the kind or budget. A head change is not a refresh.
+
+| State | Consumer | Wake |
+|---|---|---|
+| `Open` | Owning Attempt | Verified CI/review observation or base movement |
+| `ReplacementAdmitted` | Stop Supervisor / Scheduler / Reconciler | Every obsolete scope gone, all prior mutations settled, confirmed replacement push or rejection |
+| `Passed` | Forge Observer | Base/head movement or landing |
+| `Parked(reason)` | Owner | Owner investigation / acknowledged park; no automatic new review round |
+
+| From | Event | Guard | To / refusal |
+|---|---|---|---|
+| `Open` | `admit_rework(op_id)` | Current binding, genuinely failed lane, all intents terminal, occupancy known, prepared Attempt bound to candidate, all Launches owned, remaining round and rework budget | `ReplacementAdmitted`; reserve one rework op, pin branch and expected old head, close join and fence every owned obsolete Launch at the ordering point |
+| `Open` | `admit_rework` | Same guards but no remaining review round | `Parked(RoundBudgetExhausted)` |
+| `Open` | `admit_rework` | Guard fails | `StaleCandidate`, `UnresolvedIntent`, `OccupancyUnknown`, `NotFailed`, `AttemptNotActive`, `ForeignLaunch`, `WrongOperation` (previously accepted/journaled id), or `Budget` |
+| `ReplacementAdmitted` | `admit_rework` | Same op and charged Attempt | Unchanged (replay); fence again. Other op refused (`Closed`) |
+| `ReplacementAdmitted` | `can_dispatch` | Exact admission binding still current, all obsolete scopes confirmed `Gone`, all prior intents terminal, no intent already journaled for the admitted op, occupancy known | Successor eligible; false otherwise. A reserved scope, adopted scope or unconfirmed reap blocks the successor, even if its Launch is terminal |
+| `ReplacementAdmitted` | `replaced` | Same admitted op, authoritative `ObservedApplied` push on pinned repo/branch/old OID and new candidate, old binding still current, obsolete scopes gone | Apply `CandidateReplaced`, advance to `ScopedRecheck(Open)` if within scope; otherwise `Parked(ScopeExpanded or VetoedPathTouched)` on the new binding. No inherited pass |
+| `ReplacementAdmitted` | `replaced` | Guard fails | `WrongOperation`, `StaleCandidate`, `ObsoleteNotDrained`, `ReplacementNotConfirmed`, or `Replacement(ChangeRefusal)` |
+| `ReplacementAdmitted` | `ReplacementRejected` | Same op, `ObservedNotApplied` | `Parked(ReplacementRejected)`; otherwise `WrongOperation` or `ReplacementNotConfirmed` |
+| `ReplacementAdmitted` | `ReplacementOwnerResolved` | Same op, `ResolvedByOwner` | `Parked(ReplacementOwnerResolved)`; otherwise `WrongOperation` or `ReplacementNotConfirmed`. No candidate replacement proof |
+| `Open` | `JoinPassed` | `compile_join == Ready` | `Passed`; otherwise `NotReady` |
+| `Open` / `Passed` | `BaseMoved` | Same repo, PR, head and higher epoch | `Open` with refreshed binding, unchanged kind; otherwise `StaleCandidate` |
+| Otherwise | Any other round event | | Refused (`Closed` or `WrongOperation`) |
+
+Admission returns the closed round and charged Attempt together and fences the obsolete Launches. The daemon must commit the two durable values in one transaction under its admission ordering point before dispatch; a failed commit never permits a successor. The expected head is never refreshed on retry. Unknown/rejected push outcomes cannot emit `CandidateReplaced`; manual resolution stops automation without inventing proof. If the base moves while a replacement is admitted, the admission cannot be repinned or reopened. Reconcile the outstanding intent and park for the owner if the old binding no longer matches. The supervisor sends `ReviewRoundParked` to the Attempt whenever a round parks, draining live Launches first.
+
+### Attempt budgets (`schedule.rs`, `attempt.rs`)
+
+`Attempt::with_budget` sets maximum launches and rework rounds. `Attempt::new` retains S1's externally managed launch budget and disables rework. `BudgetEvent::LaunchAccepted(LaunchId)` / `ReworkAccepted(OpId)` journal acceptance before work begins. The budget keeps the identifier sets, not a separately maintained counter. Replayed acceptance leaves the budget unchanged even on a parked or terminal Attempt. Fresh acceptance requires `Active` or `PreparedForHuman`; otherwise `Inactive`. Fresh acceptance at its corresponding cap is refused as `LaunchBudgetExhausted` or `ReworkBudgetExhausted`. Every lifecycle transition retains the budget, including replacement and park/resume. The owner or scheduler handles exhausted budgets through the existing drain/park states. No budget reset on candidate replacement.
+
+### Resource permits (`schedule.rs`)
+
+A reservation is bound to immutable `(LaunchId, Generation)` and a set of resource classes (`Heavy`, `Browser`); even a scope using neither resource has a reservation. Physical occupancy is separate from reservation state. Reserve before spawn; count reservations against capacity, including unspawned reservations and adopted/unconfirmed scopes. Rebuild reservations by replay before restart reconciliation. A missing observation is not proof of absence.
+
+| Operation | Guard / Transition | Refusal / Wake |
+|---|---|---|
+| `reserve` | All occupancy known; new scope and capacity for each requested resource; same reservation replay unchanged | `OccupancyUnknown`, `AlreadyReserved`, `NotSpawnable` (reused Launch identity), `Capacity`; wake on authoritative scope probe or reap |
+| `spawn` | Occupancy known, reservation exists, no physical state yet | `Live`; refused `OccupancyUnknown`, `NoReservation`, `NotSpawnable` |
+| `stop` | Reserved and not `Gone` | `ReapUnconfirmed`; retain permits. `NoReservation` / `NotSpawnable` otherwise |
+| `restart` | All reservations reconstructed | Revoke all fences; mark reserved scopes unknown, `Live` / `Adopted` → `Adopted`, unspawned / `ReapUnconfirmed` → `ReapUnconfirmed`; retain permits; wake on scope probe |
+| `confirm_live` | Unknown reserved scope authoritatively observed live | `Adopted` (known, not authorized); otherwise `NoReservation` / `NotSpawnable` |
+| `confirm_gone` | Authoritative proof of reap or absence | `Gone`, release reservation and clear unknown; duplicate `Gone` unchanged; `NoReservation` if no scope registered |
+| `drained` | Occupancy known and each named scope `Gone` | False until confirmed, regardless of Launch terminal state |
+
+Scope observation and Launch fencing remain supervisor responsibilities. No resource reservation may be lost on timeout or restart. Adopted scopes may drain but may not regain mutation authority by virtue of liveness in S2.
+
+### Wait Ledger and Finish-First (`schedule.rs`)
+
+`WaitLedger` records eligible work keyed by Attempt and class. `eligible(id, tick)` inserts an immutable wait start at the effective monotonic tick (max of observed tick and durable high-water mark). Duplicate reports retain the start; backward ticks cannot backdate new work. `ineligible` removes work. Non-reconciliation `dispatched` removes the work and releases the reconciliation yield. `dispatched` / `reconciled` for eligible reconciliation records the effective tick without resetting wait start. These values are replayed from durable observations in S2-03.
+
+`rank_finish_first` considers only ledger entries currently eligible, filtering reconciliation by the positive cadence and mandatory yield to other eligible work after one reconciliation dispatch. It sorts due reconciliation first (least recently reconciled first), then rework and scoped rechecks in the same priority band by oldest wait start, then first review, then fresh `Ready` work. Ties use Attempt id and class order. Recording a reconciliation dispatch before the next ranking prevents permanently unknown intents consuming every slot even when the next poll is already due. Scheduler wakes on dispatch, eligibility change or cadence tick; no wall clock is read in core.
+
+---
+
+## 6. `why` Explanation Tree
 
 `tomte why` renders `tomte_core::why::Why`, computed once in `crates/tomte-core/src/why.rs` (all wording lives there). Each node holds:
 
@@ -290,3 +372,5 @@ The Forge Observer is `tomted::forge::observe_change`: one poll of the PR, retur
 Attempt children: `DrainingLaunch` lists non-terminal Launches (and unresolved intents for `Exhausted`); `AwaitingReconciliation` lists unresolved intents then non-terminal Launches; `PreparedForHuman` lists the Change while it is undecided (once decided, the wake is the Attempt recording it); `Parked` lists `OutcomeUnknown` intents and non-terminal Launches that block `OwnerResumed`. Wake conditions added for the rules above: an intent holding an observation wakes on `CommitObservation`; an `OutcomeUnknown` `GitRef` or `RemotePush` intent in `Probing` wakes first on `LocalChildExited` (ref observations are refused until then), then on the next probe; `ParkedProbeBudget` wakes on the owner or a late `ConclusiveObservation` (a match settles it, a divergence parks it for the owner); `AwaitingReconciliation` wakes on `IntentsSettled` and on `LaunchesTerminal`, plus `ChangeRecordsPr` while the Change is `Drafting`; `AwaitingReauthorization` wakes on `Owner(Reauthorize(id))`, its 30 s deadline, or an owner stop. Terminal `Failed` Launch reasons say whether capability was revoked and the scope reaped. The `Unreachable` deadline reads "scope probe deadline, then Failed(ReapUnconfirmed) with an incident for the owner".
 
 The tree is deterministic: the same inputs give the same tree, and nothing reads a clock.
+
+S2 adds structured `EvidenceJoin`, `ReviewRound`, `BudgetBlocked`, `PermitBlocked` and `FinishFirst` reasons. `Why` constructors consume the compiled verdict, round state or typed refusal, rather than recomputing their guards. Evidence wakes on observations, reconciliation or owner action; permit blocks wake on authoritative occupancy or capacity release; eligible work wakes on dispatch.

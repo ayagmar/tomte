@@ -7,6 +7,10 @@
 
 use crate::ids::{ObservedAt, Oid, PrNumber, RefName, Repo};
 
+/// Monotonic candidate version; zero is reserved for Drafting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CandidateEpoch(pub u64);
+
 /// The immutable evaluated candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateEvaluated {
@@ -106,6 +110,13 @@ pub enum ChangeEvent {
     PrCreated(CandidateEvaluated),
     /// A forge poll saw this PR head.
     ForgeObservedHeadMoved(Oid),
+    /// The target base moved, invalidating the previous evidence binding.
+    ForgeObservedBaseMoved { new_base_oid: Oid },
+    /// Authoritatively confirmed replacement push with the pinned old head.
+    CandidateReplaced {
+        new_candidate: CandidateEvaluated,
+        expected_old_oid: Oid,
+    },
     /// A forge poll saw the PR merged.
     LandingObserved(LandingObserved),
     /// A forge poll saw the PR closed unmerged.
@@ -123,12 +134,19 @@ pub enum ChangeRefusal {
     CandidateImmutable,
     /// The landing names a different repository or PR.
     ForeignLanding,
+    /// Replacement would overwrite a different observed head.
+    ExpectedOldMismatch,
+    /// Replacement names another PR or target ref.
+    ForeignCandidate,
+    /// Epoch cannot advance without overflow.
+    EpochExhausted,
 }
 
 /// The `Change` of one Attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     state: ChangeState,
+    epoch: CandidateEpoch,
 }
 
 impl Default for Change {
@@ -142,6 +160,7 @@ impl Change {
     pub fn drafting() -> Self {
         Self {
             state: ChangeState::Drafting,
+            epoch: CandidateEpoch(0),
         }
     }
 
@@ -150,15 +169,24 @@ impl Change {
         &self.state
     }
 
+    /// Version of the current candidate.
+    pub fn epoch(&self) -> CandidateEpoch {
+        self.epoch
+    }
+
     /// Applies `event`.
     pub fn apply(&self, event: &ChangeEvent) -> Result<Self, ChangeRefusal> {
+        let mut advance = false;
         let next = match (&self.state, event) {
             (ChangeState::Drafting, ChangeEvent::PrCreated(candidate)) => {
+                advance = true;
                 ChangeState::OpenPrepared(candidate.clone())
             }
             (
                 ChangeState::Drafting,
                 ChangeEvent::ForgeObservedHeadMoved(_)
+                | ChangeEvent::ForgeObservedBaseMoved { .. }
+                | ChangeEvent::CandidateReplaced { .. }
                 | ChangeEvent::LandingObserved(_)
                 | ChangeEvent::ForgeObservedClosed,
             ) => return Err(ChangeRefusal::NotValidInState),
@@ -178,20 +206,77 @@ impl Change {
                 if head == &candidate.pr_head_oid {
                     self.state.clone()
                 } else {
+                    advance = true;
                     ChangeState::StaleSuperseded {
                         candidate: candidate.clone(),
                         observed_head: head.clone(),
                     }
                 }
             }
-            // S1 has no rework: a stale change stays stale, tracking the latest head.
+            // External head motion stays stale, tracking the latest observed head.
             (
-                ChangeState::StaleSuperseded { candidate, .. },
+                ChangeState::StaleSuperseded {
+                    candidate,
+                    observed_head,
+                },
                 ChangeEvent::ForgeObservedHeadMoved(head),
-            ) => ChangeState::StaleSuperseded {
-                candidate: candidate.clone(),
-                observed_head: head.clone(),
-            },
+            ) => {
+                advance = head != observed_head;
+                ChangeState::StaleSuperseded {
+                    candidate: candidate.clone(),
+                    observed_head: head.clone(),
+                }
+            }
+            (
+                ChangeState::OpenPrepared(candidate),
+                ChangeEvent::ForgeObservedBaseMoved { new_base_oid },
+            ) => {
+                advance = &candidate.target_base_oid != new_base_oid;
+                let mut candidate = candidate.clone();
+                candidate.target_base_oid = new_base_oid.clone();
+                ChangeState::OpenPrepared(candidate)
+            }
+            (
+                ChangeState::StaleSuperseded {
+                    candidate,
+                    observed_head,
+                },
+                ChangeEvent::ForgeObservedBaseMoved { new_base_oid },
+            ) => {
+                advance = &candidate.target_base_oid != new_base_oid;
+                let mut candidate = candidate.clone();
+                candidate.target_base_oid = new_base_oid.clone();
+                ChangeState::StaleSuperseded {
+                    candidate,
+                    observed_head: observed_head.clone(),
+                }
+            }
+            (
+                ChangeState::OpenPrepared(candidate),
+                ChangeEvent::CandidateReplaced {
+                    new_candidate,
+                    expected_old_oid,
+                },
+            ) => {
+                if &candidate.pr_head_oid != expected_old_oid {
+                    return Err(ChangeRefusal::ExpectedOldMismatch);
+                }
+                if candidate.repo != new_candidate.repo
+                    || candidate.pr_number != new_candidate.pr_number
+                    || candidate.target_ref != new_candidate.target_ref
+                    || candidate.target_base_oid != new_candidate.target_base_oid
+                {
+                    return Err(ChangeRefusal::ForeignCandidate);
+                }
+                if candidate.pr_head_oid == new_candidate.pr_head_oid {
+                    return Err(ChangeRefusal::CandidateImmutable);
+                }
+                advance = true;
+                ChangeState::OpenPrepared(new_candidate.clone())
+            }
+            (ChangeState::StaleSuperseded { .. }, ChangeEvent::CandidateReplaced { .. }) => {
+                return Err(ChangeRefusal::ExpectedOldMismatch);
+            }
             (
                 ChangeState::OpenPrepared(candidate)
                 | ChangeState::StaleSuperseded { candidate, .. },
@@ -225,10 +310,22 @@ impl Change {
                 | ChangeState::ClosedUnmerged(_),
                 ChangeEvent::PrCreated(_)
                 | ChangeEvent::ForgeObservedHeadMoved(_)
+                | ChangeEvent::ForgeObservedBaseMoved { .. }
+                | ChangeEvent::CandidateReplaced { .. }
                 | ChangeEvent::LandingObserved(_)
                 | ChangeEvent::ForgeObservedClosed,
             ) => return Err(ChangeRefusal::Terminal),
         };
-        Ok(Self { state: next })
+        let epoch = if advance {
+            CandidateEpoch(
+                self.epoch
+                    .0
+                    .checked_add(1)
+                    .ok_or(ChangeRefusal::EpochExhausted)?,
+            )
+        } else {
+            self.epoch
+        };
+        Ok(Self { state: next, epoch })
     }
 }

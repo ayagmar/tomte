@@ -17,11 +17,14 @@
 
 pub mod attempt;
 pub mod change;
+pub mod evidence;
 pub mod fence;
 pub mod ids;
 pub mod intent;
 pub mod launch;
 pub mod record;
+pub mod review;
+pub mod schedule;
 pub mod why;
 
 /// Tomte release version, shared by every binary.

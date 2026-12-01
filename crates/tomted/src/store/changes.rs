@@ -268,28 +268,55 @@ struct LandingDto {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum EventDto {
-    PrCreated { candidate: CandidateDto },
-    HeadMoved { head: String },
-    LandingObserved { landing: LandingDto },
+    PrCreated {
+        candidate: CandidateDto,
+    },
+    HeadMoved {
+        head: String,
+    },
+    BaseMoved {
+        new_base_oid: String,
+    },
+    CandidateReplaced {
+        new_candidate: CandidateDto,
+        expected_old_oid: String,
+    },
+    LandingObserved {
+        landing: LandingDto,
+    },
     Closed,
+}
+
+fn candidate_dto(c: &CandidateEvaluated) -> CandidateDto {
+    CandidateDto {
+        repo: c.repo.to_string(),
+        pr_number: c.pr_number.0,
+        pr_head_oid: c.pr_head_oid.to_string(),
+        tree_oid: c.tree_oid.to_string(),
+        target_ref: c.target_ref.to_string(),
+        target_base_oid: c.target_base_oid.to_string(),
+        metadata_hash: c.metadata_hash.clone(),
+    }
 }
 
 /// The canonical JSON of a Change event.
 pub fn encode(event: &ChangeEvent) -> String {
     let dto = match event {
         ChangeEvent::PrCreated(c) => EventDto::PrCreated {
-            candidate: CandidateDto {
-                repo: c.repo.to_string(),
-                pr_number: c.pr_number.0,
-                pr_head_oid: c.pr_head_oid.to_string(),
-                tree_oid: c.tree_oid.to_string(),
-                target_ref: c.target_ref.to_string(),
-                target_base_oid: c.target_base_oid.to_string(),
-                metadata_hash: c.metadata_hash.clone(),
-            },
+            candidate: candidate_dto(c),
         },
         ChangeEvent::ForgeObservedHeadMoved(head) => EventDto::HeadMoved {
             head: head.to_string(),
+        },
+        ChangeEvent::ForgeObservedBaseMoved { new_base_oid } => EventDto::BaseMoved {
+            new_base_oid: new_base_oid.to_string(),
+        },
+        ChangeEvent::CandidateReplaced {
+            new_candidate,
+            expected_old_oid,
+        } => EventDto::CandidateReplaced {
+            new_candidate: candidate_dto(new_candidate),
+            expected_old_oid: expected_old_oid.to_string(),
         },
         ChangeEvent::LandingObserved(l) => EventDto::LandingObserved {
             landing: LandingDto {
@@ -311,16 +338,18 @@ fn decode(json: &str) -> std::result::Result<ChangeEvent, String> {
     let oid = |t: &str| Oid::parse(t).map_err(|e| format!("{e:?}"));
     let id = |e: tomte_core::ids::InvalidId| format!("{e:?}");
     Ok(match dto {
-        EventDto::PrCreated { candidate: c } => ChangeEvent::PrCreated(CandidateEvaluated {
-            repo: Repo::new(c.repo).map_err(id)?,
-            pr_number: PrNumber(c.pr_number),
-            pr_head_oid: oid(&c.pr_head_oid)?,
-            tree_oid: oid(&c.tree_oid)?,
-            target_ref: RefName::new(c.target_ref).map_err(id)?,
-            target_base_oid: oid(&c.target_base_oid)?,
-            metadata_hash: c.metadata_hash,
-        }),
+        EventDto::PrCreated { candidate: c } => ChangeEvent::PrCreated(decode_candidate(c)?),
         EventDto::HeadMoved { head } => ChangeEvent::ForgeObservedHeadMoved(oid(&head)?),
+        EventDto::BaseMoved { new_base_oid } => ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: oid(&new_base_oid)?,
+        },
+        EventDto::CandidateReplaced {
+            new_candidate,
+            expected_old_oid,
+        } => ChangeEvent::CandidateReplaced {
+            new_candidate: decode_candidate(new_candidate)?,
+            expected_old_oid: oid(&expected_old_oid)?,
+        },
         EventDto::LandingObserved { landing: l } => ChangeEvent::LandingObserved(LandingObserved {
             repo: Repo::new(l.repo).map_err(id)?,
             pr_number: PrNumber(l.pr_number),
@@ -331,4 +360,61 @@ fn decode(json: &str) -> std::result::Result<ChangeEvent, String> {
         }),
         EventDto::Closed => ChangeEvent::ForgeObservedClosed,
     })
+}
+
+fn decode_candidate(c: CandidateDto) -> std::result::Result<CandidateEvaluated, String> {
+    let oid = |t: &str| Oid::parse(t).map_err(|e| format!("{e:?}"));
+    let id = |e: tomte_core::ids::InvalidId| format!("{e:?}");
+    Ok(CandidateEvaluated {
+        repo: Repo::new(c.repo).map_err(id)?,
+        pr_number: PrNumber(c.pr_number),
+        pr_head_oid: oid(&c.pr_head_oid)?,
+        tree_oid: oid(&c.tree_oid)?,
+        target_ref: RefName::new(c.target_ref).map_err(id)?,
+        target_base_oid: oid(&c.target_base_oid)?,
+        metadata_hash: c.metadata_hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s2_events_round_trip_without_changing_the_s1_creation_encoding() {
+        let candidate = CandidateEvaluated {
+            repo: Repo::new("owner/repo").unwrap(),
+            pr_number: PrNumber(7),
+            pr_head_oid: Oid::parse(&"1".repeat(40)).unwrap(),
+            tree_oid: Oid::parse(&"2".repeat(40)).unwrap(),
+            target_ref: RefName::new("refs/heads/main").unwrap(),
+            target_base_oid: Oid::parse(&"3".repeat(40)).unwrap(),
+            metadata_hash: "m1".into(),
+        };
+        let old = candidate.pr_head_oid.clone();
+        let base = Oid::parse(&"4".repeat(40)).unwrap();
+        let new_candidate = CandidateEvaluated {
+            pr_head_oid: Oid::parse(&"5".repeat(40)).unwrap(),
+            target_base_oid: base.clone(),
+            ..candidate.clone()
+        };
+        let creation = ChangeEvent::PrCreated(candidate);
+        let creation_json = encode(&creation);
+        assert!(creation_json.starts_with("{\"kind\":\"pr_created\",\"candidate\":"));
+        let events = [
+            creation,
+            ChangeEvent::ForgeObservedBaseMoved { new_base_oid: base },
+            ChangeEvent::CandidateReplaced {
+                new_candidate,
+                expected_old_oid: old,
+            },
+        ];
+        let mut change = Change::drafting();
+        for event in events {
+            let decoded = decode(&encode(&event)).unwrap();
+            assert_eq!(decoded, event);
+            change = change.apply(&decoded).unwrap();
+        }
+        assert_eq!(change.epoch().0, 3);
+    }
 }
