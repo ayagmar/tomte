@@ -6,7 +6,9 @@
 //! is driven from `Active` against the durable facts (its Launches, its
 //! push and PR intents, its Change, a recorded setup failure) with the
 //! events those facts imply, in a fixed order ([`derive`]). Each event the
-//! machine refuses is skipped.
+//! machine refuses is skipped. That projection is S1's: an Attempt with a
+//! v6 journal (`attempt_events`) reports its journaled state instead, never
+//! a projection that ignores its journaled lifecycle and budget.
 
 use serde_json::{Value, json};
 use tomte_core::attempt::{Attempt, AttemptEvent, AttemptState, AttemptView, BindingError};
@@ -14,6 +16,7 @@ use tomte_core::change::Change;
 use tomte_core::ids::AttemptId;
 use tomte_core::intent::Intent;
 use tomte_core::launch::{FailureReason, Launch, LaunchState};
+use tomte_core::review::ReviewRound;
 
 use crate::engine::TaskView;
 use crate::error::Result;
@@ -41,10 +44,14 @@ pub struct AttemptReport {
     pub launches: Vec<Launch>,
     /// Its submissions, newest first.
     pub submissions: Vec<SubmissionReport>,
-    /// The derived Attempt.
+    /// The Attempt: journaled for a v6 Attempt, derived for an S1 one.
     pub attempt: Attempt,
+    /// Whether `attempt` is the journaled state rather than the S1 projection.
+    pub journaled: bool,
     /// Why it ended before its Launch was registered, if it did.
     pub setup_failed: Option<String>,
+    /// Its current durable review round, if it has one.
+    pub review_round: Option<ReviewRound>,
     intents: Vec<Intent>,
     change: Change,
 }
@@ -53,7 +60,7 @@ impl AttemptReport {
     /// The view the Attempt machine judges.
     pub fn view(&self) -> AttemptView<'_> {
         AttemptView {
-            review_round: None,
+            review_round: self.review_round.as_ref(),
             launches: &self.launches,
             intents: &self.intents,
             change: &self.change,
@@ -135,20 +142,25 @@ pub fn attempt_report(store: &Store, id: AttemptId) -> Result<AttemptReport> {
         .iter()
         .find_map(|s| s.change.clone())
         .unwrap_or_default();
+    let journaled = store.journaled_attempt(&id)?;
     let mut report = AttemptReport {
-        attempt: Attempt::new(id.clone()),
+        journaled: journaled.is_some(),
+        attempt: journaled.unwrap_or_else(|| Attempt::new(id.clone())),
         setup_failed: store.setup_failed(&id)?,
+        review_round: store.review_round(&id)?,
         id,
         launches,
         submissions,
         intents,
         change,
     };
-    report.attempt = derive(
-        report.attempt.clone(),
-        &report.view(),
-        report.setup_failed.is_some(),
-    );
+    if !report.journaled {
+        report.attempt = derive(
+            report.attempt.clone(),
+            &report.view(),
+            report.setup_failed.is_some(),
+        );
+    }
     Ok(report)
 }
 
@@ -259,9 +271,14 @@ impl AttemptReport {
     /// The Attempt's lines in `tomte status`.
     pub fn render(&self) -> String {
         let mut out = format!(
-            "  attempt {}: {} (derived)\n",
+            "  attempt {}: {} ({})\n",
             self.id,
-            self.attempt.why(&self.view()).state
+            self.attempt.why(&self.view()).state,
+            if self.journaled {
+                "journaled"
+            } else {
+                "derived"
+            }
         );
         if let Some(why) = &self.setup_failed {
             out.push_str(&format!("  setup failed: {why}\n"));
@@ -309,6 +326,7 @@ impl AttemptReport {
         json!({
             "attempt": self.id.as_str(),
             "state": self.attempt.why(&self.view()).state,
+            "journaled": self.journaled,
             "setup_failed": self.setup_failed,
             "launches": self.launches.iter().map(|l| json!({
                 "launch": l.id().as_str(),
@@ -469,7 +487,9 @@ mod tests {
             launches: launches.to_vec(),
             submissions: Vec::new(),
             attempt: Attempt::new(AttemptId::new("att-1").unwrap()),
+            journaled: false,
             setup_failed: setup_failed.then(|| "spawn failed".to_owned()),
+            review_round: None,
             intents: intents.to_vec(),
             change: Change::drafting(),
         };

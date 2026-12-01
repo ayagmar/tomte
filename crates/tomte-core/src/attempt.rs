@@ -393,6 +393,13 @@ impl Attempt {
         }
     }
 
+    /// Rebuilds an Attempt the store journaled: the state its last accepted
+    /// lifecycle event reached and its replayed budget. Every live
+    /// transition goes through [`Self::apply`].
+    pub fn restore(id: AttemptId, state: AttemptState, budget: AttemptBudget) -> Self {
+        Self { id, state, budget }
+    }
+
     pub fn budget(&self) -> &AttemptBudget {
         &self.budget
     }

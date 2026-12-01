@@ -76,6 +76,12 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Resolve a parked intent after inspecting its target.
+    #[command(subcommand)]
+    Intent(IntentCommand),
+    /// Recover the PR step of an already-pushed submission.
+    #[command(subcommand)]
+    Submission(SubmissionCommand),
     /// Native task operations.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -124,6 +130,33 @@ enum Command {
 }
 
 const ATTACH_USAGE: &str = "usage: tomte attach <launch-id> [--state-dir <dir>]";
+
+#[derive(Subcommand)]
+enum SubmissionCommand {
+    /// Create or recover the PR without pushing the branch again.
+    Finish { submission_id: String },
+}
+
+#[derive(Subcommand)]
+enum IntentCommand {
+    /// Record an owner decision, not an authoritative observation.
+    Resolve {
+        op_id: String,
+        #[arg(long, value_enum)]
+        decision: Decision,
+        #[arg(long)]
+        rationale: String,
+        /// Required only for a PR creation resolved as applied.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Decision {
+    Applied,
+    NotApplied,
+}
 
 #[derive(Subcommand)]
 enum TaskCommand {
@@ -222,6 +255,36 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     let mut config = Config::new(home, repo);
     config.quiescence_wait = Duration::from_millis(cli.quiescence_wait_ms);
     match cli.command {
+        Command::Intent(IntentCommand::Resolve {
+            op_id,
+            decision,
+            rationale,
+            pr,
+        }) => {
+            use tomted::control::{Decision as Wire, RecoveryRequest, Resolution};
+            return run::recover(
+                config,
+                RecoveryRequest::Resolve {
+                    op: op_id,
+                    resolution: Resolution {
+                        decision: match decision {
+                            Decision::Applied => Wire::Applied,
+                            Decision::NotApplied => Wire::NotApplied,
+                        },
+                        rationale,
+                        pr,
+                    },
+                },
+            );
+        }
+        Command::Submission(SubmissionCommand::Finish { submission_id }) => {
+            return run::recover(
+                config,
+                tomted::control::RecoveryRequest::Finish {
+                    submission: submission_id,
+                },
+            );
+        }
         Command::Status { json, offline } => return run::status(config, json, offline),
         Command::Why { target } => return why(config, &target),
         Command::Task(TaskCommand::Show { task, json }) => {
@@ -293,6 +356,8 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         | Command::Attach { .. }
         | Command::Stop { .. }
         | Command::Init(_)
+        | Command::Intent(_)
+        | Command::Submission(_)
         | Command::Serve
         | Command::Try { .. }
         | Command::Status { .. }

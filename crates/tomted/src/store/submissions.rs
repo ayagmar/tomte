@@ -1,9 +1,10 @@
-//! Broker submissions (S1-09): the candidate evidence behind a push intent
-//! and the link to its PR intent. Written only together with the intent it
-//! names, in the same transaction.
+//! Broker submissions (S1-09): the candidate evidence behind a push intent,
+//! the PR it asks for (S2-03: repository, head branch, title and body without
+//! the intent marker) and the link to its PR intent. Written only together
+//! with the intent it names, in the same transaction.
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use tomte_core::ids::{LaunchId, Oid, OpId, RefName};
+use tomte_core::ids::{BranchName, LaunchId, Oid, OpId, RefName, Repo};
 
 use super::recording::guard_text;
 use super::{Store, int};
@@ -27,14 +28,28 @@ pub struct Submission {
     /// The forge API origin (`scheme://host[:port]`) its PR is created on
     /// and recovered from.
     pub forge_origin: String,
+    /// The forge repository its PR is created in.
+    pub repo: Repo,
+    /// The pushed branch: the PR's head.
+    pub branch: BranchName,
+    /// The PR title, at most [`MAX_PR_TITLE`] characters.
+    pub pr_title: String,
+    /// The PR body without the intent marker: structured text, at most
+    /// `record::STRUCTURED_TEXT_MAX` bytes. Each PR intent's body is its
+    /// marker, a blank line, then this.
+    pub pr_body: String,
     /// The PR intent, once journaled.
     pub pr_op: Option<OpId>,
 }
 
-const COLUMNS: &str =
-    "push_op, launch_id, candidate, tree_oid, target_ref, target_base, forge_origin, pr_op";
+/// The longest PR title stored, in characters (GitHub's limit). The body
+/// is structured text, so at most `record::STRUCTURED_TEXT_MAX` bytes.
+pub const MAX_PR_TITLE: usize = 256;
 
-fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 8]> {
+const COLUMNS: &str = "push_op, launch_id, candidate, tree_oid, target_ref, target_base, \
+                       forge_origin, pr_op, repo, head_branch, pr_title, pr_body";
+
+fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 12]> {
     Ok([
         row.get(0)?,
         row.get(1)?,
@@ -44,10 +59,14 @@ fn read(row: &Row<'_>) -> rusqlite::Result<[Option<String>; 8]> {
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
     ])
 }
 
-fn decode(fields: [Option<String>; 8]) -> Result<Submission> {
+fn decode(fields: [Option<String>; 12]) -> Result<Submission> {
     let bad = |what: &str| Error::Invalid(format!("submission row: invalid {what}"));
     let [
         push_op,
@@ -58,6 +77,10 @@ fn decode(fields: [Option<String>; 8]) -> Result<Submission> {
         target_base,
         forge_origin,
         pr_op,
+        repo,
+        branch,
+        pr_title,
+        pr_body,
     ] = fields;
     let need = |v: Option<String>, what: &str| v.ok_or_else(|| bad(what));
     let oid = |v: Option<String>, what: &str| {
@@ -71,6 +94,10 @@ fn decode(fields: [Option<String>; 8]) -> Result<Submission> {
         target_ref: RefName::new(need(target_ref, "target_ref")?)?,
         target_base: oid(target_base, "target_base")?,
         forge_origin: need(forge_origin, "forge_origin")?,
+        repo: Repo::new(need(repo, "repo")?)?,
+        branch: BranchName::new(need(branch, "head_branch")?)?,
+        pr_title: need(pr_title, "pr_title")?,
+        pr_body: need(pr_body, "pr_body")?,
         pr_op: pr_op.map(OpId::new).transpose()?,
     })
 }
@@ -80,10 +107,19 @@ pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()
     guard_text("launch id", submission.launch.as_str())?;
     guard_text("target ref", submission.target_ref.as_str())?;
     guard_text("forge origin", &submission.forge_origin)?;
+    guard_text("PR title", &submission.pr_title)?;
+    guard_text("PR body", &submission.pr_body)?;
+    let title = submission.pr_title.chars().count();
+    if submission.pr_title.trim().is_empty() || title > MAX_PR_TITLE {
+        return Err(Error::Invalid(format!(
+            "PR title must be 1 to {MAX_PR_TITLE} characters"
+        )));
+    }
     conn.execute(
         "INSERT INTO submissions (push_op, launch_id, candidate, tree_oid, target_ref,
-                                  target_base, forge_origin, pr_op, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                                  target_base, forge_origin, repo, head_branch, pr_title,
+                                  pr_body, pr_op, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
         params![
             submission.push_op.as_str(),
             submission.launch.as_str(),
@@ -92,10 +128,18 @@ pub fn insert(conn: &Connection, submission: &Submission, now: u64) -> Result<()
             submission.target_ref.as_str(),
             submission.target_base.as_str(),
             submission.forge_origin,
+            submission.repo.as_str(),
+            submission.branch.as_str(),
+            submission.pr_title,
+            submission.pr_body,
             int(now)
         ],
     )?;
-    Ok(())
+    super::push_children::insert_witness(
+        conn,
+        &submission.push_op,
+        &crate::quiescence::BootWitness::current()?,
+    )
 }
 
 /// Links the PR intent `pr_op` to its submission (inside the transaction

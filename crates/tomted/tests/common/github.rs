@@ -408,6 +408,7 @@ pub fn remote_ref(remote: &Path, launch: &LaunchId) -> RefValue {
 pub struct HeldLog {
     pub engine: Mutex<Engine>,
     pub hold: Hold,
+    pub after_ambiguous: Mutex<Option<Arc<Hold>>>,
     /// Which crossing write to hold: 1 is the push's, 2 the PR's.
     hold_at: Option<usize>,
     crossings: AtomicUsize,
@@ -423,6 +424,7 @@ impl HeldLog {
                 Hold::default()
             },
             hold_at,
+            after_ambiguous: Mutex::default(),
             crossings: AtomicUsize::new(0),
         }
     }
@@ -437,6 +439,17 @@ impl HeldLog {
 }
 
 impl IntentLog for HeldLog {
+    fn record_push_child(
+        &self,
+        op: &OpId,
+        child: tomted::quiescence::PushChild,
+    ) -> tomted::Result<()> {
+        self.engine.record_push_child(op, child)
+    }
+    fn push_proof(&self, op: &OpId) -> tomted::Result<tomted::quiescence::PushProof> {
+        self.engine.push_proof(op)
+    }
+
     fn journal_push(&self, intent: Intent, submission: Submission) -> tomted::Result<Intent> {
         self.engine.journal_push(intent, submission)
     }
@@ -453,7 +466,13 @@ impl IntentLog for HeldLog {
                 self.hold.pass();
             }
         }
-        self.engine.record(op, event)
+        let result = self.engine.record(op, event)?;
+        if event == &IntentEvent::AmbiguousError
+            && let Some(hold) = self.after_ambiguous.lock().unwrap().take()
+        {
+            hold.pass();
+        }
+        Ok(result)
     }
 
     fn intent(&self, op: &OpId) -> tomted::Result<Option<Intent>> {

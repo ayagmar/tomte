@@ -599,7 +599,7 @@ pub fn group_gone(leader_pid: u32) -> bool {
         .ok()
         .and_then(rustix::process::Pid::from_raw)
     else {
-        return true;
+        return false;
     };
     matches!(
         rustix::process::test_kill_process_group(pid),

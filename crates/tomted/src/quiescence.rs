@@ -12,6 +12,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,90 @@ use crate::error::{Result, io_at};
 
 /// How often a busy lock is retried while waiting.
 const RETRY: Duration = Duration::from_millis(20);
+
+/// What spawning a particular push established. A missing row is neither
+/// variant: an old daemon or a crash may have left a running group behind.
+#[derive(Debug, Clone)]
+pub enum PushChild {
+    NotSpawned,
+    Group {
+        boot_id: String,
+        pid_namespace: i64,
+        pgid: u32,
+    },
+}
+
+/// Upper bound on the boot in which this push could have started. For a
+/// legacy push this is the migration boot, not a claimed spawn time.
+#[derive(Debug)]
+pub struct BootWitness {
+    pub(crate) machine: String,
+    pub(crate) boot: String,
+}
+
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+fn read_id(path: &str) -> Result<String> {
+    let path = Path::new(path);
+    Ok(fs::read_to_string(path)
+        .map_err(io_at(path))?
+        .trim()
+        .to_owned())
+}
+
+impl BootWitness {
+    pub(crate) fn current() -> Result<Self> {
+        let witness = Self {
+            machine: read_id("/etc/machine-id")?,
+            boot: read_id(BOOT_ID)?,
+        };
+        if !witness.valid() {
+            return Err(crate::Error::Invalid(
+                "missing or invalid machine or boot identity".into(),
+            ));
+        }
+        Ok(witness)
+    }
+
+    fn valid(&self) -> bool {
+        let hex = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        self.machine.len() == 32
+            && hex(&self.machine)
+            && self.machine.bytes().any(|b| b != b'0')
+            && self.boot.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+            && self.boot.split('-').all(hex)
+            && self.boot.bytes().any(|b| b != b'0' && b != b'-')
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PushProof {
+    pub child: Option<PushChild>,
+    pub(crate) witness: Option<BootWitness>,
+}
+
+fn host_identity() -> Result<(String, i64)> {
+    let ns = Path::new("/proc/self/ns/pid");
+    Ok((
+        read_id(BOOT_ID)?,
+        i64::try_from(fs::metadata(ns).map_err(io_at(ns))?.ino())
+            .map_err(|_| crate::Error::Invalid("PID namespace inode out of range".into()))?,
+    ))
+}
+
+impl PushChild {
+    pub(crate) fn spawned(pgid: u32) -> Result<Self> {
+        let (boot_id, pid_namespace) = host_identity()?;
+        Ok(Self::Group {
+            boot_id,
+            pid_namespace,
+            pgid,
+        })
+    }
+}
 
 /// The per-op lock directory.
 #[derive(Debug, Clone)]
@@ -51,6 +136,44 @@ impl OpLocks {
     /// `wait` for it to be released.
     pub fn probe(&self, op: &OpId, wait: Duration) -> Result<Quiescence> {
         probe_file(&self.path(op), wait)
+    }
+
+    /// A free lock is necessary but not sufficient: a descendant may close
+    /// stdin. Never interpret ESRCH from a different PID namespace or boot.
+    pub fn probe_push(&self, op: &OpId, proof: PushProof, wait: Duration) -> Result<Quiescence> {
+        let start = Instant::now();
+        if self.probe(op, wait)? == Quiescence::NotConfirmed {
+            return Ok(Quiescence::NotConfirmed);
+        }
+        if let Some(witness) = proof.witness {
+            let now = BootWitness::current()?;
+            if !witness.valid() || witness.machine != now.machine {
+                return Ok(Quiescence::NotConfirmed);
+            }
+            if witness.boot != now.boot {
+                return Ok(Quiescence::Confirmed);
+            }
+        }
+        let Some(child) = proof.child else {
+            return Ok(Quiescence::NotConfirmed);
+        };
+        if let PushChild::Group {
+            boot_id,
+            pid_namespace,
+            pgid,
+        } = child
+        {
+            if host_identity()? != (boot_id, pid_namespace) {
+                return Ok(Quiescence::NotConfirmed);
+            }
+            while !crate::trusted::group_gone(pgid) {
+                if start.elapsed() >= wait {
+                    return Ok(Quiescence::NotConfirmed);
+                }
+                std::thread::sleep(RETRY);
+            }
+        }
+        Ok(Quiescence::Confirmed)
     }
 
     /// Removes the op's lock file once its intent is settled.

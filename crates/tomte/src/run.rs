@@ -57,6 +57,54 @@ pub fn serve(home: &Path) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Fall back to a single writer only if no connection was established.
+/// A lost reply after sending a mutation must never cause a second dispatch.
+pub fn recover(config: Config, request: control::RecoveryRequest) -> Result<ExitCode, Error> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    let socket = control::owner_socket(&config.home);
+    let answer = match UnixStream::connect(&socket) {
+        Ok(conn) => {
+            let line =
+                serde_json::to_string(&request).map_err(|e| Error::Invalid(e.to_string()))?;
+            control::request_on(conn, &format!("recover {line}")).map_err(|source| Error::Io {
+                path: socket,
+                source,
+            })?
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            match request {
+                control::RecoveryRequest::Resolve { op, resolution } => {
+                    let intent = Engine::open(config)?
+                        .owner_resolve(&tomte_core::ids::OpId::new(op)?, &resolution)?;
+                    control::resolution_reply(&intent)
+                }
+                control::RecoveryRequest::Finish { submission } => {
+                    let settings =
+                        Settings::require(&config.home)?.daemon_config(&config.home, helper()?);
+                    daemon::finish_offline(config, settings, &submission)?
+                }
+            }
+        }
+        Err(source) => {
+            return Err(Error::Io {
+                path: socket,
+                source,
+            });
+        }
+    };
+    if let Some(error) = answer.get("error").and_then(Value::as_str) {
+        return Err(Error::Invalid(error.to_owned()));
+    }
+    println!("{answer}");
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Read access: the engine (recovery first), or the database read-only
 /// while a daemon serves the home (it recovered at its own start). Another
 /// writer, such as a `tomte` command mid-mutation, is still refused: its

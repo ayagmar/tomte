@@ -651,6 +651,23 @@ fn scenario_4_unexpected_ref_edit_is_recorded_and_never_overwritten() {
         "{out:?}"
     );
     assert!(f.read_ref(&format!("refs/tomte/staging/{op}")).is_some());
+
+    let resolve = [
+        "intent",
+        "resolve",
+        &op,
+        "--decision",
+        "not-applied",
+        "--rationale",
+    ];
+    let mut bad = resolve.to_vec();
+    bad.push("  ");
+    f.fails(&bad);
+    let mut accepted = resolve.to_vec();
+    accepted.push("Checked the owner edit");
+    assert!(f.ok(&accepted).contains("ResolvedByOwner"));
+    f.fails(&accepted);
+    assert!(f.read_ref(&format!("refs/tomte/staging/{op}")).is_none());
 }
 
 /// Scenario 12a. Catches a reindex that loses specs, or that rewrites the
@@ -956,6 +973,12 @@ fn scenario_12b_backup_restores_into_an_empty_fixture() {
     let refs = f.tomte_refs();
     let intents = f.intents();
 
+    let attempt = tomte_core::ids::AttemptId::new("attempt-backup").unwrap();
+    let budget = {
+        let mut store = tomted::store::Store::open(&f.home.join(tomted::engine::DB_FILE)).unwrap();
+        store.insert_attempt(&attempt, &a, 1).unwrap();
+        store.set_attempt_budget(&attempt, 5, 2, 2).unwrap()
+    };
     let dest = f.root.join("backup");
     f.ok(&["backup", dest.to_str().unwrap()]);
     let stderr = f.fails(&["backup", dest.to_str().unwrap()]);
@@ -967,6 +990,9 @@ fn scenario_12b_backup_restores_into_an_empty_fixture() {
     assert_eq!((g.show_json(&a), g.show_json(&b)), specs);
     assert_eq!(g.tomte_refs(), refs);
     assert_eq!(g.intents(), intents);
+    let restored =
+        tomted::store::Store::open_read_only(&g.home.join(tomted::engine::DB_FILE)).unwrap();
+    assert_eq!(&restored.attempt_budget(&attempt).unwrap(), budget.budget());
     let why = g.ok(&["why", "#2"]);
     assert!(why.contains("is ObservedApplied"), "{why}");
     let c = g.ok(&["task", "add", "--title", "C"]);

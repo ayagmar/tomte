@@ -20,18 +20,29 @@ use crate::codec;
 use crate::error::{Error, Result};
 use crate::task::TaskSpec;
 
+mod attempt_events;
 mod changes;
+mod evidence_records;
 mod launches;
+mod permits;
+mod push_children;
 mod recording;
+mod review_rounds;
 pub(crate) mod submissions;
+mod waits;
 
+pub use attempt_events::AttemptRecord;
 pub use changes::label as change_label;
+pub use evidence_records::ReviewIngestion;
 pub use launches::state_label;
+pub use permits::{PermitCapacity, PermitOp};
 pub use recording::{
     Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
     gap_reason_text, guard_structured, guard_text, guard_value,
 };
+pub use review_rounds::RoundInput;
 pub use submissions::Submission;
+pub use waits::WaitEvent;
 
 /// The schema, one migration per version. Version N is `MIGRATIONS[N-1]`;
 /// applied migrations are never edited, only appended to.
@@ -253,6 +264,162 @@ INSERT INTO recording_gaps_v5 SELECT * FROM recording_gaps;
 DROP TABLE recording_gaps;
 ALTER TABLE recording_gaps_v5 RENAME TO recording_gaps;
 ",
+    r"
+-- Derived from the intent journal in the same transaction as each event.
+CREATE TABLE broker_poll_queue (op_id TEXT PRIMARY KEY REFERENCES intents(op_id)) STRICT;
+CREATE TABLE attempt_events (
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    event TEXT NOT NULL,
+    acceptance_id TEXT,
+    epoch INTEGER CHECK (epoch >= 0),
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, seq),
+    UNIQUE (attempt_id, acceptance_id),
+    UNIQUE (attempt_id, epoch)
+) STRICT;
+CREATE TRIGGER attempt_events_no_update BEFORE UPDATE ON attempt_events
+BEGIN SELECT RAISE(ABORT, 'attempt events are append-only'); END;
+CREATE TRIGGER attempt_events_no_delete BEFORE DELETE ON attempt_events
+BEGIN SELECT RAISE(ABORT, 'attempt events are append-only'); END;
+
+CREATE TABLE evidence_records (
+    id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+    head_oid TEXT NOT NULL,
+    base_oid TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 0),
+    lane TEXT NOT NULL CHECK (lane IN ('ci', 'review')),
+    run_number INTEGER CHECK (run_number > 0),
+    run_attempt INTEGER CHECK (run_attempt > 0),
+    record TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX evidence_by_binding ON evidence_records
+    (repo, pr_number, head_oid, base_oid, epoch, lane, id);
+
+CREATE TABLE review_rounds (
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    epoch INTEGER NOT NULL CHECK (epoch >= 0),
+    state TEXT NOT NULL CHECK (state IN ('open', 'replacement_admitted', 'passed', 'parked')),
+    record TEXT NOT NULL,
+    PRIMARY KEY (attempt_id, epoch)
+) STRICT;
+
+CREATE UNIQUE INDEX launches_by_scope ON launches (launch_id, generation);
+-- One reservation per Launch scope, written before spawn (ADR-0003 §4).
+-- Rows are never deleted: release is the confirmed `gone`, which is final.
+-- `awaiting_probe` is set by a daemon restart until the scope is confirmed.
+CREATE TABLE resource_permits (
+    launch_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 0),
+    heavy INTEGER NOT NULL CHECK (heavy IN (0, 1)),
+    browser INTEGER NOT NULL CHECK (browser IN (0, 1)),
+    state TEXT NOT NULL CHECK (state IN ('reserved', 'live', 'adopted', 'reap_unconfirmed', 'gone')),
+    awaiting_probe INTEGER NOT NULL CHECK (awaiting_probe IN (0, 1)),
+    CHECK (awaiting_probe = 0 OR state IN ('adopted', 'reap_unconfirmed')),
+    PRIMARY KEY (launch_id, generation),
+    FOREIGN KEY (launch_id, generation) REFERENCES launches(launch_id, generation)
+) STRICT;
+CREATE INDEX resource_permits_occupied ON resource_permits (state) WHERE state != 'gone';
+CREATE TRIGGER resource_permits_no_delete BEFORE DELETE ON resource_permits
+BEGIN SELECT RAISE(ABORT, 'resource permits are released only by confirmed gone'); END;
+CREATE TRIGGER resource_permits_forward BEFORE UPDATE ON resource_permits
+WHEN OLD.state = 'gone'
+  OR NEW.launch_id IS NOT OLD.launch_id OR NEW.generation IS NOT OLD.generation
+  OR NEW.heavy IS NOT OLD.heavy OR NEW.browser IS NOT OLD.browser
+  OR (NEW.state = 'reserved' AND OLD.state != 'reserved')
+  OR (NEW.state = 'live' AND OLD.state NOT IN ('reserved', 'live'))
+BEGIN SELECT RAISE(ABORT, 'resource permit transition refused'); END;
+
+-- The Wait Ledger: an eligible item's immutable wait start and each
+-- reconciliation's logical tick (kept after eligibility ends), plus one
+-- clock row. Neither the high-water mark nor a logical tick moves back.
+CREATE TABLE wait_ledger (
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    class TEXT NOT NULL CHECK (class IN ('reconcile', 'rework', 'scoped_recheck', 'round_one_review', 'ready')),
+    wait_started_at INTEGER CHECK (wait_started_at >= 0),
+    last_reconcile_tick INTEGER CHECK (last_reconcile_tick >= 0),
+    PRIMARY KEY (attempt_id, class),
+    CHECK (wait_started_at IS NOT NULL OR last_reconcile_tick IS NOT NULL),
+    CHECK (last_reconcile_tick IS NULL OR class = 'reconcile')
+) STRICT;
+CREATE TRIGGER wait_ledger_monotonic BEFORE UPDATE ON wait_ledger
+WHEN NEW.attempt_id IS NOT OLD.attempt_id OR NEW.class IS NOT OLD.class
+  OR (OLD.wait_started_at IS NOT NULL AND NEW.wait_started_at IS NOT NULL
+      AND NEW.wait_started_at != OLD.wait_started_at)
+  OR (OLD.last_reconcile_tick IS NOT NULL
+      AND (NEW.last_reconcile_tick IS NULL OR NEW.last_reconcile_tick < OLD.last_reconcile_tick))
+BEGIN SELECT RAISE(ABORT, 'wait start is immutable and reconcile ticks only advance'); END;
+CREATE TRIGGER wait_ledger_keeps_history BEFORE DELETE ON wait_ledger
+WHEN OLD.last_reconcile_tick IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'reconciliation history is kept'); END;
+
+CREATE TABLE wait_clock (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    high_water INTEGER NOT NULL CHECK (high_water >= 0),
+    last_tick INTEGER CHECK (last_tick >= 0 AND last_tick <= high_water),
+    logical_tick INTEGER NOT NULL CHECK (logical_tick >= 0),
+    turn TEXT NOT NULL CHECK (turn IN ('due', 'yield_to_work')),
+    CHECK (last_tick IS NOT NULL OR (high_water = 0 AND logical_tick = 0 AND turn = 'due'))
+) STRICT;
+CREATE TRIGGER wait_clock_monotonic BEFORE UPDATE ON wait_clock
+WHEN NEW.high_water < OLD.high_water OR NEW.logical_tick < OLD.logical_tick
+  OR (OLD.last_tick IS NOT NULL AND NEW.last_tick IS NULL)
+BEGIN SELECT RAISE(ABORT, 'the wait clock only advances'); END;
+CREATE TRIGGER wait_clock_kept BEFORE DELETE ON wait_clock
+BEGIN SELECT RAISE(ABORT, 'the wait clock is kept'); END;
+
+-- S2-03: each submission keeps its PR's repository, head branch, title and
+-- body (without the intent marker, which is composed per PR intent), so an
+-- owner finish or recovery never re-derives them. v5 rows are backfilled
+-- from their push intent with the text v5 composed, so their PR bodies and
+-- metadata digests are unchanged. Added in place rather than rebuilt:
+-- `changes` refers to this table. New rows must carry all four.
+ALTER TABLE submissions ADD COLUMN repo TEXT CHECK (length(repo) BETWEEN 1 AND 256);
+ALTER TABLE submissions ADD COLUMN head_branch TEXT
+    CHECK (length(head_branch) BETWEEN 1 AND 256);
+-- A v5 generated title could include a 255-byte branch after its prefix.
+-- Preserve that historic payload even when a new custom title would be refused.
+ALTER TABLE submissions ADD COLUMN pr_title TEXT CHECK
+    (length(pr_title) BETWEEN 1 AND 256 OR pr_title = 'tomte: ' || head_branch);
+ALTER TABLE submissions ADD COLUMN pr_body TEXT
+    CHECK (length(CAST(pr_body AS BLOB)) <= 1024);
+UPDATE submissions SET
+    repo = (SELECT json_extract(target, '$.repo') FROM intents WHERE op_id = push_op),
+    head_branch = (SELECT json_extract(target, '$.branch') FROM intents WHERE op_id = push_op);
+UPDATE submissions SET
+    pr_title = 'tomte: ' || head_branch,
+    pr_body = 'Candidate ' || candidate || ', prepared by Tomte for a human to land.';
+CREATE TRIGGER submissions_pr_required_insert BEFORE INSERT ON submissions
+WHEN NEW.repo IS NULL OR NEW.head_branch IS NULL OR NEW.pr_title IS NULL OR NEW.pr_body IS NULL
+BEGIN SELECT RAISE(ABORT, 'submission PR repository, branch, title and body are required'); END;
+CREATE TRIGGER submissions_pr_required_update
+BEFORE UPDATE OF repo, head_branch, pr_title, pr_body ON submissions
+WHEN NEW.repo IS NULL OR NEW.head_branch IS NULL OR NEW.pr_title IS NULL OR NEW.pr_body IS NULL
+BEGIN SELECT RAISE(ABORT, 'submission PR repository, branch, title and body are required'); END;
+",
+    r"
+CREATE INDEX resource_permits_unprobed ON resource_permits(awaiting_probe) WHERE awaiting_probe = 1;
+-- No row is NOT evidence of absence (v6 push, or crash at spawn).
+CREATE TABLE push_children (
+    op_id TEXT PRIMARY KEY REFERENCES submissions(push_op),
+    boot_id TEXT,
+    pid_namespace INTEGER,
+    pgid INTEGER,
+    CHECK ((boot_id IS NULL AND pid_namespace IS NULL AND pgid IS NULL) OR
+           (boot_id IS NOT NULL AND pid_namespace IS NOT NULL AND pid_namespace > 0
+             AND pgid IS NOT NULL AND pgid BETWEEN 1 AND 2147483647))
+) STRICT;
+",
+    r"
+CREATE TABLE push_boot_witnesses (
+    op_id TEXT PRIMARY KEY REFERENCES submissions(push_op),
+    machine_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL
+) STRICT;
+",
 ];
 
 /// The newest schema version this build knows.
@@ -464,6 +631,39 @@ impl Store {
             [],
         )?;
         replay_all(&self.conn, ops)
+    }
+
+    /// One unknown broker intent after the poll cursor, in stable key order.
+    /// Parked history does not consume poll slots.
+    pub(crate) fn next_broker_unknown(&self, after: &str) -> Result<Option<OpId>> {
+        self.cursor_op(
+            "SELECT op_id FROM broker_poll_queue WHERE op_id > ?1 ORDER BY op_id LIMIT 1",
+            after,
+        )
+    }
+
+    /// Materialize a Change even if an earlier post-settlement write failed.
+    pub(crate) fn next_untracked(&self, after: &str) -> Result<Option<OpId>> {
+        self.cursor_op(
+            "SELECT s.push_op FROM submissions s JOIN intents pr ON pr.op_id=s.pr_op
+            WHERE s.push_op > ?1 AND pr.state='ObservedApplied' AND NOT EXISTS
+            (SELECT 1 FROM changes c WHERE c.push_op=s.push_op) ORDER BY s.push_op LIMIT 1",
+            after,
+        )
+    }
+
+    fn cursor_op(&self, sql: &str, after: &str) -> Result<Option<OpId>> {
+        let find = |key: &str| -> Result<Option<OpId>> {
+            let id: Option<String> = self
+                .conn
+                .query_row(sql, [key], |row| row.get(0))
+                .optional()?;
+            Ok(id.map(OpId::new).transpose()?)
+        };
+        match find(after)? {
+            None if !after.is_empty() => find(""),
+            next => Ok(next),
+        }
     }
 
     /// The most recent intent on `key`.
@@ -859,6 +1059,26 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let start = usize::try_from(found).unwrap_or(0);
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
         tx.execute_batch(sql)?;
+        if index == 5 {
+            for op in op_ids(&tx, "SELECT op_id FROM intents WHERE terminal=0", [])? {
+                if load_intent(&tx, &op)?.is_some_and(|i| crate::gitbroker::pollable(&i)) {
+                    tx.execute("INSERT INTO broker_poll_queue VALUES (?1)", [op.as_str()])?;
+                }
+            }
+        }
+        if index == 7 {
+            let pending = op_ids(
+                &tx,
+                "SELECT s.push_op FROM submissions s JOIN intents i ON i.op_id=s.push_op WHERE i.terminal=0",
+                [],
+            )?;
+            if !pending.is_empty() {
+                let witness = crate::quiescence::BootWitness::current()?;
+                for op in pending {
+                    push_children::insert_witness(&tx, &op, &witness)?;
+                }
+            }
+        }
         tx.pragma_update(
             None,
             "user_version",
@@ -902,6 +1122,16 @@ fn append(
             next.state().is_terminal()
         ],
     )?;
+    let was_due = crate::gitbroker::pollable(current);
+    let due = crate::gitbroker::pollable(&next);
+    if was_due != due {
+        let sql = if due {
+            "INSERT INTO broker_poll_queue VALUES (?1)"
+        } else {
+            "DELETE FROM broker_poll_queue WHERE op_id=?1"
+        };
+        tx.execute(sql, [next.op_id().as_str()])?;
+    }
     Ok(next)
 }
 
@@ -1065,7 +1295,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 8);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
@@ -1096,6 +1326,112 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn schema_5_preserves_applied_push_without_pr() {
+        use tomte_core::fence::Admission;
+        use tomte_core::ids::{BranchName, LaunchId, Oid, RefName, RefValue, Remote, Repo};
+        use tomte_core::intent::{IntentTarget, OwnerDecision, SuccessEvidence};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let conn = Connection::open(&path).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        let mut old = Store {
+            conn,
+            path: path.clone(),
+            raw: RawRecording::Disabled,
+        };
+        let branch = BranchName::new("tomte/launch-1").unwrap();
+        let candidate = Oid::parse(&"c".repeat(40)).unwrap();
+        let (pr_title, pr_body) = crate::gitbroker::pr_defaults(&branch, &candidate);
+        let submission = Submission {
+            push_op: OpId::new("op-push").unwrap(),
+            launch: LaunchId::new("launch-1").unwrap(),
+            candidate,
+            tree: Oid::parse(&"a".repeat(40)).unwrap(),
+            target_ref: RefName::new("refs/heads/main").unwrap(),
+            target_base: Oid::parse(&"b".repeat(40)).unwrap(),
+            forge_origin: "https://api.github.com".into(),
+            repo: Repo::new("acme/widgets").unwrap(),
+            branch,
+            pr_title,
+            pr_body,
+            pr_op: None,
+        };
+        let intent = Intent::new(
+            submission.push_op.clone(),
+            IntentTarget::RemotePush {
+                remote: Remote::new("origin").unwrap(),
+                repo: submission.repo.clone(),
+                branch: submission.branch.clone(),
+                expected_remote_old: RefValue::Absent,
+                candidate: submission.candidate.clone(),
+            },
+            None,
+        );
+        let applied = old
+            .journal_with(
+                intent,
+                &[
+                    IntentEvent::Dispatch(Admission::Admitted),
+                    IntentEvent::AuthoritativeSuccess(SuccessEvidence::PushExitedOk),
+                ],
+                1,
+                // The v5 row shape: no PR repository, branch or text yet.
+                |conn| {
+                    conn.execute(
+                        "INSERT INTO submissions (push_op, launch_id, candidate, tree_oid,
+                             target_ref, target_base, forge_origin, pr_op, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 1)",
+                        params![
+                            submission.push_op.as_str(),
+                            submission.launch.as_str(),
+                            submission.candidate.as_str(),
+                            submission.tree.as_str(),
+                            submission.target_ref.as_str(),
+                            submission.target_base.as_str(),
+                            submission.forge_origin,
+                        ],
+                    )?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        // A Change row refers to the submission the migration rebuilds.
+        old.conn
+            .execute(
+                "INSERT INTO changes (push_op, state, terminal) VALUES (?1, 'drafting', 0)",
+                [submission.push_op.as_str()],
+            )
+            .unwrap();
+        drop(old);
+        let migrated = Store::open(&path).unwrap();
+        assert_eq!(
+            migrated.submission(&submission.push_op).unwrap(),
+            Some(submission.clone()),
+            "backfilled with the text v5 sent, so marker bodies and digests match"
+        );
+        let changes: i64 = migrated
+            .conn
+            .query_row("SELECT count(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(changes, 1);
+        let dangling = migrated
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(dangling, 0);
+        let recovered = migrated.intent(&submission.push_op).unwrap().unwrap();
+        assert_eq!(recovered.state(), applied.state());
+        assert_eq!(recovered.state().outcome(), Some(OwnerDecision::Applied));
     }
 
     fn launch(n: usize) -> tomte_core::ids::LaunchId {

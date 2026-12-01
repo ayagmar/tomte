@@ -113,6 +113,17 @@ pub enum PermitRefusal {
     NotSpawnable,
 }
 
+/// One durable reservation: `occupancy` is `None` while reserved but not
+/// spawned. A `Gone` record's resources are history and are not reserved.
+/// `awaiting_probe` is set by a restart until the scope is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermitRecord {
+    pub scope: ScopeId,
+    pub resources: BTreeSet<Resource>,
+    pub occupancy: Option<Occupancy>,
+    pub awaiting_probe: bool,
+}
+
 /// Reservations and physical occupancy are separate facts. Absence of a scope
 /// observation is not proof of absence, particularly after restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +144,58 @@ impl ResourcePermitTable {
             occupancy: BTreeMap::new(),
             unknown: BTreeSet::new(),
         }
+    }
+    /// Rebuilds the table from its durable records. Every non-`Gone` record
+    /// keeps its reservation even above the current capacity, which only
+    /// refuses new reservations until confirmed releases bring the count
+    /// back under it. A record awaiting its post-restart probe must be
+    /// `Adopted` or `ReapUnconfirmed`, as [`Self::restart`] leaves it.
+    pub fn restore(
+        heavy_capacity: usize,
+        browser_capacity: usize,
+        records: impl IntoIterator<Item = PermitRecord>,
+    ) -> Result<Self, PermitRefusal> {
+        let mut table = Self::new(heavy_capacity, browser_capacity);
+        let mut launches = BTreeSet::new();
+        for record in records {
+            if table.occupancy.contains_key(&record.scope)
+                || table.reservations.contains_key(&record.scope)
+            {
+                return Err(PermitRefusal::AlreadyReserved);
+            }
+            if !launches.insert(record.scope.launch.clone()) {
+                return Err(PermitRefusal::NotSpawnable);
+            }
+            match (record.occupancy, record.awaiting_probe) {
+                (Some(Occupancy::Adopted | Occupancy::ReapUnconfirmed), true) => {
+                    table.unknown.insert(record.scope.clone());
+                }
+                (None | Some(Occupancy::Live | Occupancy::Gone), true) => {
+                    return Err(PermitRefusal::OccupancyUnknown);
+                }
+                (_, false) => {}
+            }
+            match record.occupancy {
+                Some(Occupancy::Gone) => {}
+                None | Some(Occupancy::Live | Occupancy::Adopted | Occupancy::ReapUnconfirmed) => {
+                    table
+                        .reservations
+                        .insert(record.scope.clone(), record.resources);
+                }
+            }
+            if let Some(occupancy) = record.occupancy {
+                table.occupancy.insert(record.scope, occupancy);
+            }
+        }
+        Ok(table)
+    }
+    /// Whether `scope` still awaits its authoritative post-restart probe.
+    pub fn awaiting_probe(&self, scope: &ScopeId) -> bool {
+        self.unknown.contains(scope)
+    }
+    /// The resource classes reserved for `scope`, until its confirmed release.
+    pub fn reservation(&self, scope: &ScopeId) -> Option<&BTreeSet<Resource>> {
+        self.reservations.get(scope)
     }
     pub fn occupancy_known(&self) -> bool {
         self.unknown.is_empty()
@@ -271,7 +334,7 @@ struct WaitEntry {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum ReconcileTurn {
+pub enum ReconcileTurn {
     #[default]
     Due,
     YieldToWork,
@@ -287,7 +350,102 @@ pub struct WaitLedger {
     turn: ReconcileTurn,
 }
 
+/// Every durable fact of a [`WaitLedger`], for persistence and restore.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitSnapshot {
+    /// Immutable wait start of each eligible item.
+    pub waits: BTreeMap<WorkId, ObservedAt>,
+    /// Logical tick of each reconciliation's last dispatch; kept after
+    /// eligibility ends.
+    pub last_reconcile: BTreeMap<WorkId, u128>,
+    pub high_water: u64,
+    pub last_tick: Option<u64>,
+    pub logical_tick: u128,
+    pub turn: ReconcileTurn,
+}
+
+/// A snapshot no sequence of ledger events could have produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitRestoreRefusal {
+    /// History or a clock value without any observed tick.
+    NoTickObserved,
+    /// A reconciliation yield without any reconciliation.
+    YieldWithoutReconcile,
+    StartAfterHighWater,
+    TickAfterHighWater,
+    ReconcileAfterLogicalTick,
+    NotReconciliation,
+}
+
 impl WaitLedger {
+    pub fn snapshot(&self) -> WaitSnapshot {
+        WaitSnapshot {
+            waits: self
+                .entries
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.since))
+                .collect(),
+            last_reconcile: self.last_reconcile.clone(),
+            high_water: self.high_water,
+            last_tick: self.last_tick,
+            logical_tick: self.logical_tick,
+            turn: self.turn,
+        }
+    }
+    /// The ledger a snapshot describes, refused when it breaks the ledger's
+    /// own invariants: nothing recorded before the first observed tick, no
+    /// yield without a reconciliation, no start or observed tick beyond the
+    /// high-water mark, no reconciliation tick beyond the logical clock.
+    pub fn restore(snapshot: WaitSnapshot) -> Result<Self, WaitRestoreRefusal> {
+        if snapshot.last_tick.is_none()
+            && (!snapshot.waits.is_empty()
+                || !snapshot.last_reconcile.is_empty()
+                || snapshot.high_water != 0
+                || snapshot.logical_tick != 0
+                || snapshot.turn != ReconcileTurn::Due)
+        {
+            return Err(WaitRestoreRefusal::NoTickObserved);
+        }
+        if snapshot.turn == ReconcileTurn::YieldToWork && snapshot.last_reconcile.is_empty() {
+            return Err(WaitRestoreRefusal::YieldWithoutReconcile);
+        }
+        if snapshot
+            .waits
+            .values()
+            .any(|since| since.0 > snapshot.high_water)
+        {
+            return Err(WaitRestoreRefusal::StartAfterHighWater);
+        }
+        if snapshot.last_tick.is_some_and(|t| t > snapshot.high_water) {
+            return Err(WaitRestoreRefusal::TickAfterHighWater);
+        }
+        if snapshot
+            .last_reconcile
+            .keys()
+            .any(|id| id.class != WorkClass::Reconcile)
+        {
+            return Err(WaitRestoreRefusal::NotReconciliation);
+        }
+        if snapshot
+            .last_reconcile
+            .values()
+            .any(|tick| *tick > snapshot.logical_tick)
+        {
+            return Err(WaitRestoreRefusal::ReconcileAfterLogicalTick);
+        }
+        Ok(Self {
+            entries: snapshot
+                .waits
+                .into_iter()
+                .map(|(id, since)| (id, WaitEntry { since }))
+                .collect(),
+            high_water: snapshot.high_water,
+            last_tick: snapshot.last_tick,
+            logical_tick: snapshot.logical_tick,
+            last_reconcile: snapshot.last_reconcile,
+            turn: snapshot.turn,
+        })
+    }
     fn observe_tick(&mut self, now: ObservedAt) {
         let delta = match self.last_tick {
             Some(last) if now.0 >= last && now.0 != u64::MAX => now.0.saturating_sub(last),

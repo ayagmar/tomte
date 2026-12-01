@@ -23,7 +23,7 @@ branch is `tomte/<launch-id>`.
 | 2. Validate | pre-dispatch | Fetch the remote base branch (pinned at `.../base`); the candidate must be a commit, differ from the base, descend from it and meet the candidate rules below |
 | 3. Journal push | pre-dispatch | `git ls-remote` must find the branch absent (else `branch-exists`: never lease over a ref the broker did not create); journal `RemotePush { remote, repo, branch, expected_remote_old: absent, candidate }` as `Pending` and its submission row (candidate, tree, target ref, target base, forge API origin) in one transaction. The base pin is dropped; a failed journal drops the head pin too |
 | 4. Cross, push | ordering point | Journal `Crossing`, then cross. Refused: `ObservedNotApplied(FencedBeforeDispatch)`. Admitted: start `git push --force-with-lease=<branch>: <remote> <oid>:refs/heads/<branch>` at once, then journal `Executing`. The head pin is dropped once the push settles |
-| 5. Journal PR | after the push applied | Refused `submission-target-changed` unless the submission's target ref and forge origin are the configured ones. `PrCreate { repo, head_branch, base_branch, candidate }`, body marker below, linked to the submission in one transaction by compare-and-set on the previous link (none, or the not-applied PR intent it supersedes); a call that loses the race answers from the winner's PR intent |
+| 5. Journal PR | after the push applied | Refused `submission-target-changed` unless the submission's target ref, forge origin and repository are the configured ones. `PrCreate { repo, head_branch, base_branch, candidate }` from the submission's stored repository and branch; the PR title is the stored title and the body is the intent marker (below), a blank line, then the stored body (S2-03, schema 6), linked to the submission in one transaction by compare-and-set on the previous link (none, or the not-applied PR intent it supersedes); a call that loses the race answers from the winner's PR intent |
 | 6. Cross, create PR | ordering point | As step 4, its own crossing: a fence after the push refuses the PR |
 
 `Crossing` is the last durable write before an effect and is made before
@@ -113,8 +113,9 @@ Reconciliation takes one observation and commits it
 [state-machines.md](state-machines.md) §1):
 
 - **Push:** only once the push is quiescent: its op lock (held by the push
-  child through its stdin, as for the task CAS) is free and, for a push
-  this daemon killed, its process group is empty. Then `git ls-remote`:
+  child through its stdin, as for the task CAS) is free and the recorded
+  process group is absent in the same boot and PID namespace (or spawning
+  returned an error). A later kernel boot on the same host independently proves that no process from the witnessed boot survived, even if the group record was lost. The op lock must still be free. A free lock or dead group leader alone is insufficient. Then `git ls-remote`:
   at the candidate is `ObservedApplied(RemoteObservedAtCandidate)`;
   unchanged is inconclusive and stays `OutcomeUnknown`; anything else parks
   on a divergence. The push is never repeated.
@@ -131,20 +132,57 @@ or repository, or a PR intent whose repository or recorded forge API origin
 (`scheme://host[:port]`), differs from the configured one is refused before
 any request, so no credential goes to a target the
 owner has since replaced. Inconclusive probes spend the intent's probe
-budget; the third parks it for the owner. The broker reconciles once right after the ambiguous end and once
-at `tomted serve` startup (after engine recovery moved `Executing` intents to
-`OutcomeUnknown`). When a probe settles an intent whose fence ticket was left
-unknown, the fence entry is settled too.
+budget; the third parks it for the owner. The broker probes immediately after an ambiguous response and on startup after engine recovery. While serving, it visits at most one due intent per `forge.observe_interval_secs` (minimum one second), cycling by op ID and skipping busy operations. Parked intents do not consume poll slots. A held observation is committed without a second lookup. The same worker retries a missing Change for a confirmed PR without issuing another POST. When a probe settles an intent, it releases any outstanding fence ticket.
+
+## Owner commands (S2-03)
+
+`GitBroker::resolve(op, resolution)` (`tomte intent resolve`) journals
+`OwnerResolved` on a parked push or PR intent. The core refuses an intent
+still `Probing` or holding an observation, a blank or unstructured
+rationale, and evidence that does not fit (a PR number exactly when a PR is
+resolved as applied). A push counts as quiescent only once no process holds
+its op lock and the same durable push-quiescence check used by polling succeeds, even offline; a PR request has no local child. Nothing else is journaled and
+no request is sent: a manual settlement adds no observation, starts no
+Change and triggers no follow-up push or PR. Once settled, the intent's
+fence entry is removed and its op lock and candidate pin are released.
+Task-ref intents are resolved by the engine.
+
+`GitBroker::finish_submission(push)` (`tomte submission finish`) creates
+the PR of a pushed submission whose PR step did not finish, for example
+because a stop refused it and the fenced Launch cannot resubmit. It returns
+the submission's PR intent. It sends nothing, and fails with the code, when
+the submission, its remote, repository, forge origin or target ref differ
+from the configured ones (`submission-target-changed`), the push is not
+applied (`push-outcome-unknown`, `push-not-applied`), the linked PR intent
+is unresolved (`pr-outcome-unknown`), or `git ls-remote` does not find the
+branch at the candidate (`branch-not-at-candidate`). The PR's repository,
+branch, title and body come from the submission row. That check means an owner resolving a push
+as applied is never taken as proof that the branch is there. An applied PR intent is
+answered as it stands, as is one a concurrent call linked first. Otherwise a
+new PR intent supersedes the not-applied one, links compare-and-set like a
+Launch's, and is dispatched with no fence
+ticket (no Launch generation authorizes an owner command). Its outcome is
+handled like a Launch's PR step: a lost answer is reconciled by marker lookup,
+and the Change starts with `PrCreated` once the PR is applied. The branch is
+never pushed again.
 
 ## Evaluated candidate and landing observer
 
 `GitBroker::candidate_evaluated(push)` builds the Change's immutable
 `CandidateEvaluated` from SQLite only: the push's submission row
-(candidate, tree, target ref, target base) and its linked PR intent, which
-must both be applied and name the same repository, branch, base and
-candidate; plus the digest of the PR title and body. It does not read
-trusted-repository refs, so a backup of the database holds the whole
-evidence.
+(candidate, tree, target ref, target base, repository, branch, PR title and
+body) and its linked PR intent. The push must be applied and the PR
+`ObservedApplied` (created or discovered by the forge): a PR the owner
+resolved as applied is not proof of the PR, so it starts no Change at a
+session end, at startup or on `finish`. Both must name the same repository,
+branch, base and candidate. The metadata hash digests the PR title and body
+as sent. It does not read trusted-repository refs, so a backup of the
+database holds the whole evidence.
+
+`track_changes` starts a missing Change only for an eligible submission; a
+failed read or write is an error, not "not eligible". When two trackers both
+find a Change missing and the first one's has moved on, the second
+`PrCreated` is refused and that tracker answers with the recorded Change.
 
 `forge::observe_change(forge, change, observed_at)` polls the Change's PR
 once and returns the event it implies: `LandingObserved` with the PR head at
@@ -165,8 +203,8 @@ retargeted to another base) and the Attempt reacts (`Succeeded` /
 - One candidate per Launch; reworking a candidate is S2+.
 - A push whose PR step was refused by a stop stays pushed without a PR: its
   Launch is fenced and cannot resubmit. `tomte status` shows the pushed
-  submission with its refused PR intent; an owner command to finish it is
-  parked ([parking.md](../parking.md)).
+  submission with its refused PR intent; the owner finishes it with
+  `tomte submission finish` (above).
 - A push that fails to start is recorded `AmbiguousError` and stays
   `OutcomeUnknown` (an unchanged remote never settles), for the owner.
 - Candidate objects stay in the trusted repository after their pins are

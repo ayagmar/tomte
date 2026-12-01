@@ -1040,3 +1040,87 @@ proptest! {
         }
     }
 }
+
+/// Bug caught: the durable-replay constructor rebuilding a round no
+/// transition produces (an admission off the round's binding or head, or
+/// admitted without a remaining round, or a low-risk recheck).
+#[test]
+fn restore_rebuilds_reachable_rounds_only() {
+    let change = open();
+    let round = ReviewRound::first(&change, RiskPolicy::Standard).unwrap();
+    let (attempt, intents) = prepared_attempt(&change);
+    let mut ci_obs = ci_observation(&change);
+    ci_obs.leaves.insert("test".into(), LeafVerdict::Failed);
+    let ci = ci_lane(ci_obs);
+    let permits = ResourcePermitTable::new(1, 1);
+    let (admitted, _) = round
+        .admit_rework(
+            ReworkView {
+                change: &change,
+                attempt: &attempt,
+                intents: &intents,
+                permits: &permits,
+                launches: &[],
+                ci: Some(&ci),
+                review: None,
+            },
+            op(1),
+            &mut FenceTable::at_startup(),
+        )
+        .unwrap();
+    let ReviewRoundState::ReplacementAdmitted(a) = admitted.state() else {
+        panic!("not admitted")
+    };
+    let rebuilt = |binding: EvidenceBinding, policy, kind, admission: &ReplacementAdmission| {
+        ReviewRound::restore(
+            binding,
+            policy,
+            kind,
+            ReviewRoundState::ReplacementAdmitted(ReplacementAdmission::restore(
+                admission.op_id.clone(),
+                admission.expected_remote_old.clone(),
+                admission.branch.clone(),
+                admission.binding.clone(),
+                admission.obsolete().to_vec(),
+            )),
+        )
+    };
+    let binding = admitted.binding().clone();
+    assert_eq!(
+        rebuilt(binding.clone(), RiskPolicy::Standard, RoundKind::First, a),
+        Some(admitted.clone())
+    );
+    let mut other = binding.clone();
+    other.base_oid = oid(0x99);
+    assert_eq!(
+        rebuilt(other, RiskPolicy::Standard, RoundKind::First, a),
+        None
+    );
+    assert_eq!(
+        rebuilt(
+            binding.clone(),
+            RiskPolicy::LowRiskPolicyMatched,
+            RoundKind::First,
+            a
+        ),
+        None
+    );
+    assert_eq!(
+        rebuilt(
+            binding.clone(),
+            RiskPolicy::Standard,
+            RoundKind::ScopedRecheck,
+            a
+        ),
+        None
+    );
+    assert_eq!(
+        ReviewRound::restore(
+            binding,
+            RiskPolicy::LowRiskPolicyMatched,
+            RoundKind::ScopedRecheck,
+            ReviewRoundState::Open
+        ),
+        None
+    );
+}
