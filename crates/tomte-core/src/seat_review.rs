@@ -9,7 +9,9 @@ use crate::{
     schedule::{AttemptBudget, BudgetEvent, BudgetRefusal, ScopeId},
 };
 use std::collections::BTreeMap;
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum SeatId {
     Primary,
     Secondary,
@@ -106,7 +108,7 @@ impl DualSeatReview {
         id: SeatId,
         op: OpId,
         record: &EvidenceRecord,
-    ) -> Result<(), SeatRefusal> {
+    ) -> Result<crate::shift::ReceiptEvidence, SeatRefusal> {
         let a = &self
             .seats
             .get(&id)
@@ -115,7 +117,7 @@ impl DualSeatReview {
         if record.binding() != &self.binding || record.status() != EvidenceStatus::Current {
             return Err(SeatRefusal::Stale);
         }
-        if !matches!(record.source(), EvidenceSource::Review{launch_id,generation,seat} if launch_id==&a.launch_id && generation==&a.generation && seat==&a.seat)
+        if !matches!(record.source(), EvidenceSource::Review{launch_id,generation,seat,isolated_workspace:Some(workspace)} if launch_id==&a.launch_id && generation==&a.generation && seat==&a.seat && workspace==&a.isolated_workspace)
         {
             return Err(SeatRefusal::Untrusted);
         }
@@ -126,7 +128,11 @@ impl DualSeatReview {
             | EvidenceVerdict::DraftCi(_)
             | EvidenceVerdict::BuilderClaim => return Err(SeatRefusal::Untrusted),
         };
-        self.record(id, op, result)
+        self.record(id, op, result)?;
+        Ok(crate::shift::ReceiptEvidence {
+            round_seat: Some(id),
+            ..record.into()
+        })
     }
     /// Supervisor reported a failed launch, not a code verdict.
     pub fn infra_fault(

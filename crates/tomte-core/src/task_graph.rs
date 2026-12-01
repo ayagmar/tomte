@@ -175,14 +175,15 @@ pub enum PathBlock {
     Reserved(TaskId),
 }
 impl ConflictTickets {
-    /// Supply *all* currently eligible contenders in arrival order.
-    /// Drop obsolete tickets before judging even the first contender. A refused grant can still update FIFO order.
-    pub fn consider(
+    /// Journal every eligibility change, even if no grant can be considered on this turn.
+    pub fn reconcile_eligible(&mut self, view: &AdmissionView<'_>) {
+        self.refresh_queue(view);
+    }
+
+    fn refresh_queue<'a>(
         &mut self,
-        id: &TaskId,
-        view: &AdmissionView<'_>,
-        scope: &crate::schedule::ScopeId,
-    ) -> Result<PathGrant, PathBlock> {
+        view: &AdmissionView<'a>,
+    ) -> BTreeMap<&'a TaskId, (&'a BuilderBase, &'a TaskSpec)> {
         let current: BTreeMap<_, _> = view
             .contenders
             .iter()
@@ -205,6 +206,16 @@ impl ConflictTickets {
                 }
             }
         }
+        current
+    }
+
+    pub fn consider(
+        &mut self,
+        id: &TaskId,
+        view: &AdmissionView<'_>,
+        scope: &crate::schedule::ScopeId,
+    ) -> Result<PathGrant, PathBlock> {
+        let current = self.refresh_queue(view);
         let (base, spec) = current.get(id).ok_or(PathBlock::Ineligible)?;
         for (older, _) in self.queue.iter().take_while(|(t, _)| t != id) {
             if current

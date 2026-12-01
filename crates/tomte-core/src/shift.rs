@@ -1,6 +1,6 @@
 //! Control-room transitions. Observations, including clock continuity, come from the daemon.
 use crate::{
-    evidence::EvidenceVerdict,
+    evidence::{EvidenceBinding, EvidenceRecord, EvidenceSource, EvidenceVerdict},
     ids::{BootId, CauseKey, HostId, Oid, OpId, Rationale, TaskId},
     intent::{Intent, IntentState},
     schedule::{ResourcePermitTable, ScopeId},
@@ -196,7 +196,66 @@ pub struct HealthySample {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cause {
     Manual,
-    Cooldown { not_before: BootInstant },
+    Cooldown {
+        asserted_at: BootInstant,
+        not_before: BootInstant,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+enum CauseState {
+    #[default]
+    Clear,
+    Manual,
+    Cooling {
+        asserted_at: BootInstant,
+        not_before: BootInstant,
+        prior: Option<HealthySample>,
+    },
+}
+enum CauseEvent<'a> {
+    Assert(Cause, Option<&'a HealthySample>),
+    Clear(Option<&'a HealthySample>),
+}
+impl CauseState {
+    /// None refuses the event and preserves the keyed state.
+    fn next(&self, event: CauseEvent<'_>) -> Option<Self> {
+        match (self, event) {
+            (
+                Self::Clear | Self::Manual | Self::Cooling { .. },
+                CauseEvent::Assert(cause, prior),
+            ) => Some(match cause {
+                Cause::Manual => Self::Manual,
+                Cause::Cooldown {
+                    asserted_at,
+                    not_before,
+                } => Self::Cooling {
+                    asserted_at,
+                    not_before,
+                    prior: prior.cloned(),
+                },
+            }),
+            (Self::Clear, CauseEvent::Clear(_)) => None,
+            (Self::Manual, CauseEvent::Clear(_)) => Some(Self::Clear),
+            (
+                Self::Cooling {
+                    asserted_at,
+                    not_before,
+                    prior,
+                },
+                CauseEvent::Clear(Some(s)),
+            ) if s.at.since(asserted_at).is_some_and(|delta| delta > 0)
+                && s.at.since(not_before).is_some()
+                && prior.as_ref().is_none_or(|p| {
+                    p.at.boot_id != s.at.boot_id
+                        || (s.seq > p.seq && s.at.elapsed_ms > p.at.elapsed_ms)
+                }) =>
+            {
+                Some(Self::Clear)
+            }
+            (Self::Cooling { .. }, CauseEvent::Clear(_)) => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostBlock {
@@ -210,6 +269,12 @@ enum Telemetry {
     Observed(HealthySample),
 }
 impl Telemetry {
+    fn fresh(&self, now: &BootInstant, max_age_ms: u64) -> Option<&HealthySample> {
+        match self {
+            Self::Observed(s) if now.since(&s.at).is_some_and(|age| age <= max_age_ms) => Some(s),
+            Self::Observed(_) | Self::Unknown(_) => None,
+        }
+    }
     fn last(&self) -> Option<&HealthySample> {
         match self {
             Self::Unknown(last) => last.as_ref(),
@@ -220,7 +285,7 @@ impl Telemetry {
 #[derive(Debug, Clone)]
 pub struct HostCordon {
     host: HostId,
-    causes: BTreeMap<(Capability, CauseKey), (Cause, Option<HealthySample>)>,
+    causes: BTreeMap<(Capability, CauseKey), CauseState>,
     telemetry: Telemetry,
 }
 impl HostCordon {
@@ -235,8 +300,25 @@ impl HostCordon {
         &self.host
     }
     pub fn assert(&mut self, cap: Capability, key: CauseKey, cause: Cause) {
-        self.causes
-            .insert((cap, key), (cause, self.telemetry.last().cloned()));
+        Self::transition(
+            &mut self.causes,
+            (cap, key),
+            CauseEvent::Assert(cause, self.telemetry.last()),
+        );
+    }
+    fn transition(
+        causes: &mut BTreeMap<(Capability, CauseKey), CauseState>,
+        key: (Capability, CauseKey),
+        event: CauseEvent<'_>,
+    ) -> bool {
+        match causes.get(&key).unwrap_or(&CauseState::Clear).next(event) {
+            None => false,
+            Some(CauseState::Clear) => causes.remove(&key).is_some(),
+            Some(active @ (CauseState::Manual | CauseState::Cooling { .. })) => {
+                causes.insert(key, active);
+                true
+            }
+        }
     }
     /// Call on restart, missing telemetry or clock discontinuity. Keep all causes.
     pub fn invalidate(&mut self) {
@@ -256,14 +338,6 @@ impl HostCordon {
         self.telemetry = Telemetry::Observed(sample);
         true
     }
-    fn fresh(&self, now: &BootInstant, max_age_ms: u64) -> Option<&HealthySample> {
-        match &self.telemetry {
-            Telemetry::Observed(s) if now.since(&s.at).is_some_and(|age| age <= max_age_ms) => {
-                Some(s)
-            }
-            Telemetry::Observed(_) | Telemetry::Unknown(_) => None,
-        }
-    }
     pub fn clear(
         &mut self,
         cap: Capability,
@@ -271,19 +345,11 @@ impl HostCordon {
         now: &BootInstant,
         max_age_ms: u64,
     ) -> bool {
-        let k = (cap, key.clone());
-        match self.causes.get(&k) {
-            None => false,
-            Some((Cause::Manual, _)) => self.causes.remove(&k).is_some(),
-            Some((Cause::Cooldown { not_before }, prior))
-                if self.fresh(now, max_age_ms).is_some_and(|s| {
-                    Some(s) != prior.as_ref() && s.at.since(not_before).is_some()
-                }) =>
-            {
-                self.causes.remove(&k).is_some()
-            }
-            Some((Cause::Cooldown { .. }, _)) => false,
-        }
+        Self::transition(
+            &mut self.causes,
+            (cap, key.clone()),
+            CauseEvent::Clear(self.telemetry.fresh(now, max_age_ms)),
+        )
     }
     /// `hazards` is the set of incidents affecting this admission, including acknowledged ones.
     pub fn check(
@@ -293,7 +359,7 @@ impl HostCordon {
         max_age_ms: u64,
         hazards: &[Incident],
     ) -> Result<(), HostBlock> {
-        if self.fresh(now, max_age_ms).is_none() {
+        if self.telemetry.fresh(now, max_age_ms).is_none() {
             self.invalidate();
             return Err(HostBlock::Unknown);
         }
@@ -316,6 +382,25 @@ pub enum ReceiptState {
     Succeeded,
     Exhausted,
 }
+/// Historical attribution. Deserializing a receipt never creates an authorizing EvidenceRecord.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReceiptEvidence {
+    pub binding: EvidenceBinding,
+    pub source: EvidenceSource,
+    pub verdict: EvidenceVerdict,
+    pub round_seat: Option<crate::seat_review::SeatId>,
+}
+impl From<&EvidenceRecord> for ReceiptEvidence {
+    fn from(record: &EvidenceRecord) -> Self {
+        Self {
+            binding: record.binding().clone(),
+            source: record.source().clone(),
+            verdict: record.verdict(),
+            round_seat: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OutcomeReceipt {
     pub task_id: TaskId,
@@ -324,7 +409,7 @@ pub struct OutcomeReceipt {
     pub pr_number: Option<u64>,
     pub head_oid: Option<Oid>,
     pub landed_oid: Option<Oid>,
-    pub evidence: Vec<EvidenceVerdict>,
+    pub evidence: Vec<ReceiptEvidence>,
     pub launches_spent: usize,
     pub reworks_spent: usize,
     pub open_decisions: Vec<String>,

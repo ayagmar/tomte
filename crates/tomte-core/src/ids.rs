@@ -126,6 +126,7 @@ text_serde!(Oid, Oid::parse);
 string_id!(TaskId);
 text_serde!(TaskId, TaskId::new);
 text_serde!(LaunchId, LaunchId::new);
+text_serde!(Repo, Repo::new);
 string_id!(HostId);
 string_id!(CauseKey);
 string_id!(BootId);
@@ -155,7 +156,9 @@ impl fmt::Display for RefValue {
 }
 
 /// The immutable fencing generation of one Launch (ADR-0002 §4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Generation(pub u64);
 
 impl fmt::Display for Generation {
@@ -170,7 +173,9 @@ impl fmt::Display for Generation {
 pub struct ProbeSeq(pub u64);
 
 /// A forge pull request number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PrNumber(pub u64);
 
 impl fmt::Display for PrNumber {

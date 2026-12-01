@@ -200,6 +200,107 @@ fn only_landed_pinned_prerequisites_in_this_base_enter_the_queue() -> Result<(),
 }
 
 #[test]
+fn lost_eligibility_without_a_grant_turn_expires_the_ticket_across_restart() -> Result<(), String> {
+    let a = task("a")?;
+    let b = task("b")?;
+    let spec = TaskSpec {
+        spec_oid: oid(1),
+        depends_on: BTreeSet::new(),
+        paths: WritePathSet::default(),
+        lane: LaneKind::Product,
+        seats: ReviewSeatPolicy::Single,
+    };
+    let git = BTreeMap::from([(a.clone(), spec.clone()), (b.clone(), spec)]);
+    let graph = TaskGraph::reconcile(git.clone(), &git).map_err(err)?;
+    let base = BuilderBase {
+        repo: candidate().repo,
+        target: candidate().target_ref,
+        oid: oid(4),
+        ancestors: BTreeSet::new(),
+        symlinks: BTreeSet::new(),
+    };
+    let both = AdmissionView {
+        graph: &graph,
+        landings: &Landings::new(),
+        contenders: &[(&a, &base), (&b, &base)],
+    };
+    let mut q = ConflictTickets::default();
+    assert_eq!(
+        q.consider(&b, &both, &scope("b")?),
+        Err(PathBlock::EarlierTicket(a.clone()))
+    );
+    q.reconcile_eligible(&AdmissionView {
+        contenders: &[(&b, &base)],
+        ..both
+    });
+    let mut restored: ConflictTickets =
+        serde_json::from_slice(&serde_json::to_vec(&q).map_err(err)?).map_err(err)?;
+    assert_eq!(
+        restored.consider(&a, &both, &scope("a")?),
+        Err(PathBlock::EarlierTicket(b.clone()))
+    );
+    restored.consider(&b, &both, &scope("b")?).map_err(err)?;
+    Ok(())
+}
+
+#[test]
+fn delayed_delivery_at_the_assertion_tick_cannot_clear_a_cooldown() -> Result<(), String> {
+    let mut host = HostCordon::new(HostId::new("host").map_err(err)?);
+    let key = CauseKey::new("thermal").map_err(err)?;
+    let assertion = time("boot", 30)?;
+    let delivery = time("boot", 40)?;
+    host.assert(
+        Capability::Heavy,
+        key.clone(),
+        Cause::Cooldown {
+            asserted_at: assertion.clone(),
+            not_before: assertion.clone(),
+        },
+    );
+    for (seq, tick) in [(1, 29), (2, 30)] {
+        assert!(host.observe(
+            HealthySample {
+                seq,
+                at: time("boot", tick)?
+            },
+            &delivery
+        ));
+        assert!(!host.clear(Capability::Heavy, &key, &delivery, 20));
+    }
+    assert!(host.observe(
+        HealthySample {
+            seq: 3,
+            at: time("boot", 31)?
+        },
+        &delivery
+    ));
+    assert!(host.clear(Capability::Heavy, &key, &delivery, 20));
+    assert!(!host.clear(Capability::Heavy, &key, &delivery, 20));
+
+    // A delayed assertion arrives after sample 3. Sample 4 has a higher sequence
+    // but shares sample 3's collection tick, so it cannot prove recovery either.
+    host.assert(
+        Capability::Heavy,
+        key.clone(),
+        Cause::Cooldown {
+            asserted_at: assertion.clone(),
+            not_before: assertion,
+        },
+    );
+    for (seq, tick, cleared) in [(4, 31, false), (5, 32, true)] {
+        assert!(host.observe(
+            HealthySample {
+                seq,
+                at: time("boot", tick)?
+            },
+            &delivery
+        ));
+        assert_eq!(host.clear(Capability::Heavy, &key, &delivery, 20), cleared);
+    }
+    Ok(())
+}
+
+#[test]
 fn clear_ack_and_restart_cannot_erase_independent_hazards() -> Result<(), String> {
     let mut host = HostCordon::new(HostId::new("h").map_err(err)?);
     let cap = Capability::Heavy;
@@ -218,6 +319,7 @@ fn clear_ack_and_restart_cannot_erase_independent_hazards() -> Result<(), String
         cap,
         b.clone(),
         Cause::Cooldown {
+            asserted_at: now.clone(),
             not_before: later.clone(),
         },
     );
@@ -453,6 +555,17 @@ fn either_seat_can_veto_but_only_its_own_operation_can_spend() -> Result<(), Str
     };
     let op1 = OpId::new("r1").map_err(err)?;
     let op2 = OpId::new("r2").map_err(err)?;
+    let mut wrong_workspace = s.clone();
+    wrong_workspace.isolated_workspace = p.isolated_workspace.clone();
+    let misplaced = report(&wrong_workspace, ReviewVerdict::Pass);
+    assert_eq!(
+        misplaced.verdict(),
+        EvidenceVerdict::Review(ReviewVerdict::Pass)
+    );
+    assert_eq!(
+        new_round()?.report(Seat::Secondary, op2.clone(), &misplaced),
+        Err(SeatRefusal::Untrusted)
+    );
     let mut shared = s.clone();
     shared.isolated_workspace = p.isolated_workspace.clone();
     assert!(
@@ -479,11 +592,29 @@ fn either_seat_can_veto_but_only_its_own_operation_can_spend() -> Result<(), Str
                 r.report(Seat::Secondary, op1.clone(), &report(&p, vp)),
                 Err(SeatRefusal::Untrusted)
             );
-            r.report(Seat::Primary, op1.clone(), &report(&p, vp))
+            let first = r
+                .report(Seat::Primary, op1.clone(), &report(&p, vp))
                 .map_err(err)?;
             assert_ne!(r.compile_join(&change, &ci), RoundStatus::Passed);
-            r.report(Seat::Secondary, op2.clone(), &report(&s, vs))
+            let second = r
+                .report(Seat::Secondary, op2.clone(), &report(&s, vs))
                 .map_err(err)?;
+            for (entry, id, a, v) in [
+                (&first, Seat::Primary, &p, vp),
+                (&second, Seat::Secondary, &s, vs),
+            ] {
+                assert_eq!(entry.round_seat, Some(id));
+                assert_eq!(entry.binding, binding);
+                assert_eq!(entry.verdict, EvidenceVerdict::Review(v));
+                assert!(
+                    matches!(&entry.source,EvidenceSource::Review{launch_id,generation,seat,isolated_workspace:Some(ws)} if launch_id==&a.launch_id && *generation==a.generation && *seat==a.seat && ws==&a.isolated_workspace)
+                );
+            }
+            check_receipt_round_trip(vec![
+                first,
+                second,
+                ci.current().ok_or("missing CI")?.into(),
+            ])?;
             r.report(Seat::Secondary, op2.clone(), &report(&s, vs))
                 .map_err(err)?;
             assert_ne!(r.compile_join(&change, &missing), RoundStatus::Passed);
@@ -541,8 +672,7 @@ fn either_seat_can_veto_but_only_its_own_operation_can_spend() -> Result<(), Str
     Ok(())
 }
 
-#[test]
-fn receipt_round_trips_without_accepting_an_invalid_oid() -> Result<(), String> {
+fn check_receipt_round_trip(evidence: Vec<ReceiptEvidence>) -> Result<(), String> {
     let receipt = OutcomeReceipt {
         task_id: task("a")?,
         spec_oid: oid(1),
@@ -550,7 +680,7 @@ fn receipt_round_trips_without_accepting_an_invalid_oid() -> Result<(), String> 
         pr_number: Some(3),
         head_oid: Some(oid(4)),
         landed_oid: None,
-        evidence: vec![EvidenceVerdict::Review(ReviewVerdict::Findings)],
+        evidence,
         launches_spent: 2,
         reworks_spent: 1,
         open_decisions: vec![],
