@@ -352,7 +352,14 @@ impl Daemon {
         let owner = bind(&owner_socket(&self.home))?;
         let _dashboard = self
             .dashboard
-            .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
+            .map(|port| {
+                crate::dashboard::start(
+                    &self.home,
+                    port,
+                    self.draft_ci.clone(),
+                    self.journal.clone(),
+                )
+            })
             .transpose()?;
         // Own the worker in the serving scope, not the scheduler's long-lived Arc.
         let home = self.home.clone();

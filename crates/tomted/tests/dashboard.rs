@@ -29,7 +29,7 @@ fn request(host: &str, method: &str, path: &str, headers: &str) -> BufReader<Tcp
     write!(s, "{method} {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
     BufReader::new(s)
 }
-fn frame(r: &mut impl BufRead) -> (u64, Value) {
+fn frame(r: &mut impl BufRead) -> Vec<String> {
     let mut lines = r.lines().map(|s| s.unwrap());
     assert_eq!(lines.next().as_deref(), Some("HTTP/1.1 200 OK"));
     for line in lines.by_ref() {
@@ -37,18 +37,7 @@ fn frame(r: &mut impl BufRead) -> (u64, Value) {
             break;
         }
     }
-    let id = lines
-        .next()
-        .unwrap()
-        .strip_prefix("id: ")
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(lines.next().as_deref(), Some("event: snapshot"));
-    (
-        id,
-        serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap(),
-    )
+    lines.take_while(|s| !s.is_empty()).collect()
 }
 #[test]
 fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_after_lag() {
@@ -161,6 +150,10 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
             && attributes.contains("Path=/")
     );
     assert!(!set.contains(token));
+    let csrf = login
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Tomte-CSRF: "))
+        .unwrap();
     let session = format!("{local}Cookie: unrelated=1; {cookie}\r\n");
     for (method, path, headers, code) in [
         ("POST", "/auth/session", session.as_str(), 403),
@@ -257,22 +250,41 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         .unwrap();
     assert!(!reply.contains("PRIVATE-"));
     let snapshot: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(snapshot, before["dashboard"]);
-    assert!(snapshot["work"].to_string().contains("Parked"));
+    assert_eq!(snapshot["activity"], before["dashboard"]);
+    assert!(snapshot["activity"]["work"].to_string().contains("Parked"));
+    let epoch = snapshot["epoch"].as_str().unwrap();
+    let cursor = snapshot["cursor"].as_u64().unwrap();
+    let db = rusqlite::Connection::open(home.join(DB_FILE)).unwrap();
+    let (db_epoch, high): (String, i64) = db
+        .query_row(
+            "SELECT epoch,(SELECT max(cursor) FROM sse_events) FROM sse_epoch",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(db_epoch, epoch);
+    assert!(high >= i64::try_from(cursor).unwrap());
     let mut cookie_snapshot = String::new();
     request(host, "GET", "/api/snapshot", &session)
         .read_to_string(&mut cookie_snapshot)
         .unwrap();
-    assert!(cookie_snapshot == reply);
-    let mut slow = request(host, "GET", "/api/events", &session);
-    let (first, data) = frame(&mut slow);
-    assert!(!data.to_string().contains("PRIVATE-"));
-    assert_eq!(data, snapshot);
+    assert!(cookie_snapshot.contains("Parked"));
+    for wrong in [format!("wrong:{cursor}"), format!("{epoch}:{}", u64::MAX)] {
+        assert!(
+            frame(&mut request(
+                host,
+                "GET",
+                "/api/events",
+                &format!("{session}Last-Event-ID: {wrong}\r\n")
+            ))
+            .iter()
+            .any(|s| s == "event: reset")
+        );
+    }
     // Leave the stream unread while the owner commits a lifecycle transition.
     cli(&["attempt", "resume", "att-ui", "--ack", "PRIVATE-NOTE"]);
     let after = status();
     assert!(after["dashboard"]["work"].to_string().contains("Active"));
-    drop(slow);
     common::wait_for(
         "reconnect gets current snapshot",
         Duration::from_secs(5),
@@ -284,24 +296,148 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
             reply.contains("Active")
         },
     );
-    let (id, rows) = frame(&mut request(
+    let delta = frame(&mut request(
         host,
         "GET",
         "/api/events",
-        &format!("{session}Last-Event-ID: {first}\r\n"),
+        &format!("{session}Last-Event-ID: {epoch}:{cursor}\r\n"),
     ));
-    assert!(id > first);
-    assert_eq!(rows, after["dashboard"]);
-    assert!(!rows.to_string().contains("PRIVATE-"));
-    let mut cleared = String::new();
-    request(
-        host,
-        "DELETE",
-        "/auth/session",
-        &format!("{session}Origin: http://{host}\r\n"),
+    assert_eq!(
+        delta.first().unwrap(),
+        &format!("id: {epoch}:{}", cursor + 1)
+    );
+    assert_eq!(delta[1], "event: delta");
+    let origin = format!("Origin: http://{host}\r\n");
+    let guard = format!("X-Tomte-CSRF: {csrf}\r\n");
+    let auth_write = format!("{session}{origin}{guard}");
+    let send = |method: &str, action: &str, headers: &str, key: &str, body: Value| {
+        let mut socket = TcpStream::connect(host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = body.to_string();
+        socket.write_all(format!("{method} /api/{action} HTTP/1.1\r\n{headers}Idempotency-Key: {key}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    use serde_json::json;
+    let ack = json!({"incident":"hazard","note":"seen","expected_version":1});
+    let mut second = String::new();
+    request(host, "POST", "/auth/session", &valid)
+        .read_to_string(&mut second)
+        .unwrap();
+    let other_csrf = second
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Tomte-CSRF: "))
+        .unwrap();
+    assert_ne!(other_csrf, csrf);
+    for (method, headers, code) in [
+        (
+            "POST",
+            format!("{session}{origin}X-Tomte-CSRF: {other_csrf}\r\n"),
+            403,
+        ),
+        ("GET", auth_write.clone(), 405),
+        ("POST", format!("{session}{origin}"), 403),
+        (
+            "POST",
+            format!("{session}{origin}X-Tomte-CSRF: wrong\r\n"),
+            403,
+        ),
+        ("POST", format!("{session}{guard}"), 403),
+        ("POST", format!("{session}{guard}Origin: null\r\n"), 403),
+        (
+            "POST",
+            format!("{session}{guard}Origin: http://elsewhere\r\n"),
+            403,
+        ),
+        (
+            "POST",
+            format!("Host: elsewhere\r\nCookie: {cookie}\r\n{origin}{guard}"),
+            403,
+        ),
+    ] {
+        assert!(
+            send(method, "acknowledge", &headers, "k", ack.clone())
+                .starts_with(&format!("HTTP/1.1 {code}"))
+        );
+    }
+    db.execute("INSERT INTO incidents(incident_id,severity,kind,entity,generation,status) VALUES ('hazard','critical','reap_unconfirmed','missing-launch',8,'open')",[]).unwrap();
+    let post = |action, key, body| send("POST", action, &auth_write, key, body);
+    let applied = post("acknowledge", "one", ack.clone());
+    assert!(applied.contains("acknowledged"), "{applied}");
+    assert_eq!(post("acknowledge", "one", ack.clone()), applied);
+    assert!(post("acknowledge", "two", ack).starts_with("HTTP/1.1 409"));
+    assert!(
+        post(
+            "resolve",
+            "three",
+            json!({"incident":"hazard","resolution":"seen","expected_version":2})
+        )
+        .starts_with("HTTP/1.1 409")
+    );
+    db.execute_batch("INSERT INTO host_cordons VALUES('local','heavy','one','manual','boot',1,NULL,10),('local','heavy','two','manual','boot',1,NULL,11)").unwrap();
+    let clear = json!({"host":"local","capability":"heavy","cause":"one","expected_version":10});
+    assert!(post("clear-cause", "one", clear.clone()).starts_with("HTTP/1.1 409"));
+    assert!(post("clear-cause", "clear-one", clear).starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(cause_key) FROM host_cordons WHERE capability='heavy'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "two"
+    );
+    let version: i64 = db
+        .query_row(
+            "SELECT version FROM steering_targets WHERE attempt_id='att-ui'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let steer = json!({"attempt":"att-ui","expected_version":version,"next_generation":2,"choice":"explain_blocker","note":"check\nagain"});
+    assert!(post("steer", "four", steer).contains("pending"));
+    let stored: (String, i64, String) = db
+        .query_row("SELECT attempt_id,generation,note FROM steering", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(stored, ("att-ui".into(), 2, "checkagain".into()));
+    db.execute("INSERT INTO decisions(decision_id,attempt_id,boot_id,deadline_elapsed_ms,status) VALUES ('late','att-ui','previous-boot',0,'open')",[]).unwrap();
+    assert!(
+        post(
+            "answer-decision",
+            "five",
+            json!({"decision":"late","choice":"continue","expected_version":1})
+        )
+        .contains("expired_defaulted")
+    );
+    assert!(status()["dashboard"]["work"].to_string().contains("Parked"));
+    db.execute(
+        "DELETE FROM sse_events WHERE cursor=?1",
+        [i64::try_from(cursor + 1).unwrap()],
     )
-    .read_to_string(&mut cleared)
     .unwrap();
+    for missing in [cursor, cursor + 1] {
+        let lines = frame(&mut request(
+            host,
+            "GET",
+            "/api/events",
+            &format!("{session}Last-Event-ID: {epoch}:{missing}\r\n"),
+        ));
+        assert_eq!(lines.first().unwrap(), "event: reset");
+    }
+    let mut cleared = String::new();
+    request(host, "POST", "/auth/logout", &auth_write)
+        .read_to_string(&mut cleared)
+        .unwrap();
     assert!(cleared.contains("Max-Age=0"));
+    let mut revoked = String::new();
+    request(host, "GET", "/api/snapshot", &session)
+        .read_to_string(&mut revoked)
+        .unwrap();
+    assert!(revoked.starts_with("HTTP/1.1 401"));
     assert!(!fs::read_to_string(log).unwrap().contains(token));
 }

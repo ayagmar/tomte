@@ -64,11 +64,11 @@ pub(super) fn cursor_triggers(tx: &Connection, tables: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn instant() -> Option<BootInstant> {
+pub(super) fn instant() -> Option<BootInstant> {
     use crate::telemetry::{LinuxReader, Reader};
     LinuxReader::default().now().ok()
 }
-fn text(value: String) -> Result<Rationale> {
+pub(super) fn text(value: String) -> Result<Rationale> {
     Rationale::new(value).map_err(|e| Error::Invalid(format!("invalid operator text: {e:?}")))
 }
 fn refused(why: impl std::fmt::Debug) -> Error {
@@ -255,20 +255,25 @@ impl Store {
         rationale: Option<String>,
         clock: impl FnOnce() -> Option<BootInstant>,
     ) -> Result<Value> {
-        self.immediate(|s| {
-            s.transition_decision(
-                id,
-                || {
-                    Ok(DecisionEvent::Answer {
-                        choice: text(choice)?,
-                        rationale: text(
-                            rationale.unwrap_or_else(|| "No rationale supplied".into()),
-                        )?,
-                    })
-                },
-                clock(),
-            )
-        })
+        self.immediate(|s| s.answer_locked(id, choice, rationale, clock()))
+    }
+    pub(super) fn answer_locked(
+        &self,
+        id: &str,
+        choice: String,
+        rationale: Option<String>,
+        now: Option<BootInstant>,
+    ) -> Result<Value> {
+        self.transition_decision(
+            id,
+            || {
+                Ok(DecisionEvent::Answer {
+                    choice: text(choice)?,
+                    rationale: text(rationale.unwrap_or_else(|| "No rationale supplied".into()))?,
+                })
+            },
+            now,
+        )
     }
 
     /// Observe the clock under the write lock. Only read operator input for an open, unexpired question.
@@ -351,11 +356,21 @@ impl Store {
         }
         Ok(json!({"decision":id,"status":status}))
     }
+    pub(super) fn clear_cause(&self, host: &str, capability: &str, cause: &str) -> Result<Value> {
+        if cause.starts_with("auto:") {
+            return Err(refused("reserved automatic cause"));
+        }
+        let n=self.conn.execute("DELETE FROM host_cordons WHERE host_id=?1 AND capability=?2 AND cause_key=?3 AND state='manual'",params![host,capability,cause])?;
+        if n == 0 {
+            return Err(refused("no matching manual cause"));
+        }
+        Ok(json!({"host":host,"capability":capability,"cleared":cause}))
+    }
     fn incident(&mut self, id: &str, input: IncidentInput) -> Result<Value> {
         self.immediate(|s| s.transition_incident(id, input))
     }
 
-    fn transition_incident(&self, id: &str, input: IncidentInput) -> Result<Value> {
+    pub(super) fn transition_incident(&self, id: &str, input: IncidentInput) -> Result<Value> {
         let (status,level,kind,entity,generation,note) = self.conn.query_row(
             "SELECT status,severity,kind,entity,generation,note FROM incidents WHERE incident_id=?1",
             [id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,Option<String>>(5)?)),
@@ -456,16 +471,7 @@ impl Store {
                 host,
                 capability,
                 cause,
-            } => {
-                if cause.starts_with("auto:") {
-                    return Err(refused("reserved automatic cause"));
-                }
-                let n=self.conn.execute("DELETE FROM host_cordons WHERE host_id=?1 AND capability=?2 AND cause_key=?3 AND state='manual'",params![host,capability,cause])?;
-                if n == 0 {
-                    return Err(refused("no matching manual cause"));
-                }
-                Ok(json!({"host":host,"capability":capability,"cleared":cause}))
-            }
+            } => self.clear_cause(&host, &capability, &cause),
             ShiftCommand::ListReceipts { task } => {
                 let mut stmt=self.conn.prepare("SELECT receipt_id,record FROM outcome_receipts WHERE ?1 IS NULL OR task_id=?1 ORDER BY receipt_id")?;
                 let rows = stmt
@@ -481,7 +487,7 @@ impl Store {
         }
     }
 }
-enum IncidentInput {
+pub(super) enum IncidentInput {
     Ack(Rationale),
     Resolve(Rationale),
 }

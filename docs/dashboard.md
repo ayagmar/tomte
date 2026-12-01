@@ -1,6 +1,6 @@
 # Local dashboard
 
-Build the prototype from a trusted Tomte checkout with Node 24 and pnpm. Set `state_dir` to the directory containing your `tomte.toml`:
+Build the control room from a trusted Tomte checkout with Node 24 and pnpm. Set `state_dir` to the directory containing your `tomte.toml`:
 
 ```sh
 (cd ui && pnpm install --frozen-lockfile && pnpm build)
@@ -15,4 +15,8 @@ Only the three static UI files are public. Keep `dashboard-ui` under owner contr
 
 Browser cookies are scoped to a host, not a port. Use the browser dashboard only if you trust other HTTP services you visit at `127.0.0.1` in that browser profile: they can receive its cookie. To avoid cookies, use the file token as a Bearer header directly on the two API endpoints.
 
-The dashboard reads the `dashboard` subset of `tomte status --offline --json`. A separate read-only SQLite connection samples the task projection once per second. Each SSE event contains a sequence number and the whole snapshot; a reconnect displays current state rather than replaying missed events. During a disconnect the page labels the last snapshot with its receipt time. Use the CLI to inspect journal history or change state.
+`GET /api/snapshot` reads activity, cordons, telemetry freshness, task dependencies, attempts, decisions, incidents, receipts and queued steering from one WAL snapshot. `epoch` and `cursor` identify its last committed event. Send `Last-Event-ID: epoch:cursor` to `GET /api/events`. A `delta` names the changed table, not its contents. The UI fetches a fresh snapshot on the first invalidation; that snapshot includes changes that arrived in the meantime. A `reset` requires a new snapshot, for example after a restore or a gap in the cursor log.
+
+Writes require the cookie, exact loopback Host and Origin, and the `X-Tomte-CSRF` response header from login. The tab keeps that token in session storage. Send `POST /api/{acknowledge,resolve,clear-cause,answer-decision,steer}` with a JSON body containing `expected_version` and the action fields. Use a fresh `Idempotency-Key` for each action and reuse it if the response is lost. A `409` means the request conflicted with current state or reused a key for a different request. Review the current snapshot before submitting another action.
+
+Acknowledging an incident records that you saw it. It does not release a resource, settle an unknown outcome or clear a cordon. Steering adds a typed choice and optional untrusted note to one generation’s brief. It gives the browser no terminal or Launch permissions.

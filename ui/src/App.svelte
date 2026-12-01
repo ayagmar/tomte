@@ -1,97 +1,324 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { login, logout, read } from './session';
+  import { login, logout, read, mutation, type Action } from './session';
   import { Button } from 'bits-ui';
-  import { consume, sections, snapshot, type Snapshot, type Section } from './projection';
-
-  let token = $state('');
-  let connection = $state<'locked' | 'connecting' | 'live' | 'retrying' | 'locking'>('locked');
-  let error = $state('');
-  let rows = $state<Snapshot>();
-  let updated = $state('');
+  import {
+    invalidation,
+    sections,
+    snapshot,
+    watermark,
+    neighbors,
+    canClear,
+    secondsLeft,
+    fleetCauses,
+    capabilities,
+    queued,
+    type Snapshot,
+  } from './projection';
+  let token = $state(''),
+    csrf = '',
+    connection = $state('locked'),
+    message = $state('');
+  let rows = $state<Snapshot>(),
+    received = $state(0),
+    tick = $state(0),
+    selected = $state('');
   let session: AbortController | undefined;
-  const empty: Record<Section, string> = {now:'No live launches.', work:'No tasks.', waits:'No recorded waits.', why:'No attempts to explain.', evidence:'No review or CI observations.', budgets:'No journaled budgets.', permits:'No reserved permits.'};
+  let busy = $state(false);
   function close() {
-    session?.abort(); session = undefined;
-    token = ''; rows = undefined; updated = ''; connection = 'locked';
+    session?.abort();
+    session = undefined;
+    rows = undefined;
+    csrf = '';
+    token = '';
+    busy = false;
+    message = '';
+    connection = 'locked';
+    sessionStorage.removeItem('tomte.csrf');
   }
   onMount(() => {
-    const controller = begin();
-    void observe(controller);
-    return close;
+    csrf = sessionStorage.getItem('tomte.csrf') ?? '';
+    if (csrf) void observe(begin());
+    const timer = setInterval(() => (tick = performance.now()), 500);
+    return () => {
+      session?.abort();
+      clearInterval(timer);
+    };
   });
   function begin() {
+    session?.abort();
     session = new AbortController();
-    error = ''; connection = 'connecting';
+    connection = 'connecting';
+    message = '';
     return session;
   }
   async function lock() {
+    const exchange = logout(csrf);
     close();
     connection = 'locking';
     try {
-      if (!(await logout()).ok) throw Error();
-    } catch { error = 'Could not clear the browser cookie. Restart the daemon to invalidate it.'; }
+      if (!(await exchange).ok) throw Error();
+    } catch {
+      message = 'Cookie could not be cleared. Restart the daemon to revoke it.';
+    }
     connection = 'locked';
   }
-  async function signIn(event: SubmitEvent) {
-    event.preventDefault();
+  async function signIn(e: SubmitEvent) {
+    e.preventDefault();
     const controller = begin();
     const exchange = login(token, controller.signal);
     token = '';
     try {
-      const response = await exchange;
-      if (!response.ok) throw Error();
+      const r = await exchange;
+      csrf = r.headers.get('X-Tomte-CSRF') ?? '';
+      if (!r.ok || !csrf) throw Error();
+      sessionStorage.setItem('tomte.csrf', csrf);
     } catch {
-      if (!controller.signal.aborted) { close(); error = 'Sign-in failed. Check the daemon and its current token.'; }
+      close();
+      message = 'Sign-in failed. Check the current dashboard.token.';
       return;
     }
     await observe(controller);
   }
   async function observe(controller: AbortController) {
-    function apply(next: Snapshot) {
-      if (controller.signal.aborted) return;
-      rows = next; updated = new Date().toLocaleTimeString(); connection = 'live';
-    }
-    while (!controller.signal.aborted) {
+    const signal = controller.signal;
+    while (!signal.aborted) {
       try {
-        for (const path of ['/api/snapshot', '/api/events'] as const) {
-          const response = await read(path, controller.signal);
-          if (controller.signal.aborted) return;
-          if (response.status === 401) { close(); return; }
-          if (!response.ok || !response.body) throw Error('Projection unavailable');
-          if (path === '/api/snapshot') apply(snapshot(await response.json()));
-          else await consume(response.body, apply);
+        const r = await read('/api/snapshot', signal);
+        if (r.status === 401) {
+          if (!signal.aborted) close();
+          return;
         }
-      } catch { /* Dropped connections restart from a full snapshot. */ }
-      if (controller.signal.aborted) return;
-      connection = 'retrying';
-      await new Promise(resolve => setTimeout(resolve, 1500));
+        if (!r.ok) throw Error();
+        const next = snapshot(await r.json());
+        if (signal.aborted) return;
+        rows = next;
+        received = tick = performance.now();
+        connection = 'live';
+        const stream = await read('/api/events', signal, watermark(next));
+        if (!stream.ok || !stream.body) throw Error();
+        await invalidation(stream.body, next);
+      } catch {
+        if (signal.aborted) return;
+        connection = 'retrying';
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     }
   }
+  async function send(
+    action: Action,
+    version: number,
+    fields: Record<string, unknown>,
+  ) {
+    if (!session || busy || connection !== 'live') return;
+    const signal = session.signal;
+    busy = true;
+    message = '';
+    const submit = mutation(action, version, fields, csrf, signal);
+    try {
+      let response;
+      try {
+        response = await submit();
+      } catch {
+        if (signal.aborted) return;
+        response = await submit();
+      }
+      if (!signal.aborted)
+        message = response.ok
+          ? 'Recorded.'
+          : response.status === 409
+            ? 'Refused. Check the current state before trying again.'
+            : 'Request refused. Sign in again if your session expired.';
+    } catch {
+      if (!signal.aborted)
+        message = 'Outcome unknown. Check the current state.';
+    } finally {
+      if (!signal.aborted) busy = false;
+    }
+  }
+  function form(e: SubmitEvent) {
+    e.preventDefault();
+    return new FormData(e.currentTarget as HTMLFormElement);
+  }
+  let elapsed = $derived(Math.max(0, tick - received));
 </script>
-<header><strong>Tomte</strong><span>Local dashboard</span></header>
+
+<header><strong>Tomte</strong><span>Local control room</span></header>
 <main>
-  {#if connection === 'locked'}
-    <h1>Open your dashboard</h1>
-    <p>Use the token in <code>dashboard.token</code> in your daemon’s state directory.</p>
+  {#if connection === 'locked'}<h1>Open the control room</h1>
     <form onsubmit={signIn}>
-      <label for="token">Session token</label>
-      <input id="token" type="password" autocomplete="off" required bind:value={token} />
-      <Button.Root type="submit">Sign in</Button.Root>
+      <label
+        >Token from <code>dashboard.token</code>
+        <input
+          type="password"
+          required
+          autocomplete="off"
+          bind:value={token}
+        /></label
+      ><Button.Root type="submit">Sign in</Button.Root>
     </form>
-    {#if error}<p role="alert">{error}</p>{/if}
-  {:else if connection === 'locking'}
-    <p role="status">Clearing session…</p>
-  {:else}
-    <div class="heading"><h1>Activity</h1><Button.Root onclick={lock}>Lock dashboard</Button.Root></div>
-    <p><span role="status">{connection === 'live' ? 'Connected' : connection === 'connecting' ? 'Connecting…' : 'Disconnected. Retrying…'}</span>{updated ? ` · Last snapshot ${updated}` : ''}</p>
-    {#if rows}
-      {#each sections as key}
-        <section><h2>{key}</h2>
-          {#if rows[key].length}<ul>{#each rows[key] as row}<li>{row}</li>{/each}</ul>
-          {:else}<p>{empty[key]}</p>{/if}
-        </section>
-      {/each}
-    {/if}
+  {:else}<div class="heading">
+      <h1>Control room</h1>
+      <Button.Root onclick={lock} disabled={connection === 'locking'}
+        >Lock dashboard</Button.Root
+      >
+    </div>
+    <p role="status">{connection}</p>{/if}
+  {#if message}<p role="status">{message}</p>{/if}
+  {#if rows}{@const room = rows.room}
+    <section>
+      <h2>Fleet</h2>
+      <p>
+        Local telemetry: {room.sample_age_ms === null
+          ? 'unknown'
+          : room.sample_age_ms + elapsed > room.fresh_for_ms
+            ? 'stale'
+            : 'fresh'}
+      </p>
+      {#each new Set(['local', ...room.cordons.map((c) => c.host)]) as host}<h3>
+          {host}
+        </h3>
+        <dl>
+          {#each capabilities as capability}<dt>{capability}</dt>
+            <dd>
+              {fleetCauses(room.cordons, host, capability)
+                .map((c) => c.cause)
+                .join(', ') || 'No cordon'}
+            </dd>{/each}
+        </dl>{/each}
+      {#each room.cordons as c}<p>
+          {c.host} / {c.capability}: {c.cause} ({c.state}) {#if canClear(c)}<button
+              disabled={busy}
+              onclick={() =>
+                send('clear-cause', c.version, {
+                  host: c.host,
+                  capability: c.capability,
+                  cause: c.cause,
+                })}>Clear cause</button
+            >{/if}
+        </p>{:else}<p>No active cordons.</p>{/each}
+    </section>
+    <section>
+      <h2>Blocker neighborhood</h2>
+      <label
+        >Task <select bind:value={selected}
+          ><option value="">Select a task</option>{#each room.tasks as t}<option
+              value={t.id}>{t.id} ({t.lane ?? 'unknown lane'})</option
+            >{/each}</select
+        ></label
+      >
+      {#if selected}{@const n = neighbors(room.tasks, selected)}
+        <p>
+          {room.tasks.find((t) => t.id === selected)?.reason ??
+            'No attempt recorded.'}
+        </p>
+        <p>
+          Depends on: {n.before?.join(', ') || (n.before ? 'none' : 'unknown')}
+        </p>
+        <p>Required by: {n.after.join(', ') || 'none'}</p>{/if}
+    </section>
+    <section>
+      <h2>Decision inbox</h2>
+      {#each room.decisions as d (d.id + ':' + d.version)}<form
+          onsubmit={(e) =>
+            send('answer-decision', d.version, {
+              decision: d.id,
+              choice: form(e).get('choice'),
+            })}
+        >
+          <p>
+            {d.id} · {d.attempt} · {secondsLeft(d.remaining_ms, elapsed)} s until
+            park
+          </p>
+          <label>Answer <input required name="choice" maxlength="256" /></label
+          ><button disabled={busy}>Answer decision</button>
+        </form>{:else}<p>No open decisions.</p>{/each}
+    </section>
+    <section>
+      <h2>Incidents</h2>
+      {#each room.incidents.filter((i) => i.status !== 'resolved') as i (i.id + ':' + i.version)}<form
+          onsubmit={(e) => {
+            const text = form(e).get('reason');
+            return i.status === 'open'
+              ? send('acknowledge', i.version, { incident: i.id, note: text })
+              : send('resolve', i.version, {
+                  incident: i.id,
+                  resolution: text,
+                });
+          }}
+        >
+          <p>{i.severity}: {i.kind} · {i.entity} · {i.status}</p>
+          <label>Reason <input name="reason" required maxlength="256" /></label
+          ><button disabled={busy}
+            >{i.status === 'open' ? 'Acknowledge' : 'Resolve'}</button
+          >
+        </form>{:else}<p>No open incidents.</p>{/each}
+    </section>
+    <section>
+      <h2>Attempts and next-turn steering</h2>
+      {#each room.attempts as a (a.id + ':' + a.version)}<p>
+          {a.task} / {a.id} · {a.state} · workers {a.workers.join(', ') ||
+            'unassigned'}
+        </p>
+        {#if queued(room, a)}<p>
+            {queued(room, a)?.choice} queued for generation {a.generation}.
+          </p>
+        {:else if !a.terminal}<form
+            onsubmit={(e) => {
+              const f = form(e);
+              return send('steer', a.version, {
+                attempt: a.id,
+                next_generation: a.generation,
+                choice: f.get('choice'),
+                note: f.get('note') || null,
+              });
+            }}
+          >
+            <label
+              >Next turn <select name="choice"
+                ><option value="explain_blocker">Explain the blocker</option
+                ><option value="summarize_evidence">Summarize evidence</option
+                ><option value="verify_assumptions">Verify assumptions</option
+                ></select
+              ></label
+            ><label
+              >Optional untrusted note <input
+                name="note"
+                maxlength="256"
+              /></label
+            ><button disabled={busy}>Queue for generation {a.generation}</button
+            >
+          </form>{/if}{:else}<p>No attempts.</p>{/each}
+    </section>
+    <section>
+      <h2>Outcome receipts</h2>
+      {#each room.receipts as r}<p>
+          {r.id}: {r.task} · {r.state} · {r.launches} launches, {r.reworks} reworks
+          · {r.spec}
+        </p>
+        <p>
+          {r.evidence.length} evidence records · PR {r.pr ?? 'none'} · landed {r.landed ??
+            'not recorded'}
+        </p>
+        <p>
+          Open decisions: {r.decisions.join(', ') || 'none'} · Incidents: {r.incidents.join(
+            ', ',
+          ) || 'none'}
+        </p>
+        {#if r.evidence.length}<details>
+            <summary>Evidence bindings and verdicts</summary
+            >{#each r.evidence as entry}<pre>{JSON.stringify(
+                  entry,
+                  null,
+                  2,
+                )}</pre>{/each}
+          </details>{/if}{:else}<p>No receipts.</p>{/each}
+    </section>
+    {#each sections as key}{#if rows.activity[key].length}<section>
+          <h2>{key}</h2>
+          <ul>
+            {#each rows.activity[key] as row}<li>{row}</li>{/each}
+          </ul>
+        </section>{/if}{/each}
   {/if}
 </main>

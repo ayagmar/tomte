@@ -470,3 +470,15 @@ The local daemon samples every five seconds. Samples older than 15 seconds canno
 | Debit rework | Current candidate, frozen seat and the operation that actually recorded its Changes verdict. Apply the existing Attempt budget's epoch/op acceptance. | Other seats, ops, verdicts and candidates cannot debit. Identical replay spends nothing; a second op that epoch or exhausted budget refuses. Wake on guarded rework or owner park, not a second charge. |
 
 Schema v14 freezes both Dual seat launch IDs and causal operation IDs in the round transaction. Registration permits these two reviewers to coexist, but not a builder with an obsolete reviewer. Rework drains obsolete scopes before dispatch. `OutcomeReceipt` is the serializable summary for a parked, succeeded or exhausted Attempt. Each receipt evidence entry retains the exact repo/PR/head/base/epoch binding, compiled verdict and source. Accepted seat reports also name Primary or Secondary alongside the supervisor seat number, launch, generation and workspace; CI retains workflow and run provenance. These entries are historical summaries, not inputs to `compile_join`, evidence of landing or authority to resume. The S3-02 prototype's verdict-only receipt format is not accepted; it was not persisted by the daemon.
+
+### Next-turn steering (S3-06)
+
+| State | Event and guard | Result |
+|---|---|---|
+| Absent | Owner submits a typed choice for the observed attempt version and next generation, before the attempt is terminal | `Pending`, unique for this attempt and generation |
+| Pending | Daemon prepares a private brief for the exact attempt and generation | Still `Pending`; bind the staged brief to its Launch ID. Failed preparation or refused registration does not consume the request. |
+| Pending | The bound Launch registers | `Consumed` in the registration transaction. A competing staged Launch cannot subsequently publish that steering. |
+| Pending | A different brief registers for that generation, or a later generation registers | `Expired` in the registration transaction |
+| Consumed or Expired | Another submission or delivery for that turn | Refused |
+
+The brief labels the optional Class-2 note as untrusted owner data. Steering does not change admission, permits, the Launch manifest, evidence or landing. The dashboard's five write routes use version checks and durable replay keys on the journal writer; replaying a successful request does not emit another transition.
