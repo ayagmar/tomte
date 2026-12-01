@@ -1,6 +1,6 @@
 {
   "name": "@ayagmar/tomte",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Tomte: an evidence-driven change authorization engine for coding agents",
   "license": "MIT",
   "homepage": "https://github.com/ayagmar/tomte",

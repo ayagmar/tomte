@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/tomte-core", "crates/tomted", "crates/tomte"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -15,8 +15,8 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 # `version` is required for crates.io; keep it equal to workspace.package.version.
-tomte-core = { path = "crates/tomte-core", version = "=0.0.1" }
-tomted = { path = "crates/tomted", version = "=0.0.1" }
+tomte-core = { path = "crates/tomte-core", version = "=0.0.2" }
+tomted = { path = "crates/tomted", version = "=0.0.2" }
 # SQLite is compiled in (`bundled`) so the WAL/`synchronous` behaviour does not
 # depend on the host library; `backup` provides the online backup API.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
