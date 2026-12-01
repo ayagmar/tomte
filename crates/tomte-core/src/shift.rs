@@ -222,6 +222,25 @@ impl CauseState {
     fn next(&self, event: CauseEvent<'_>) -> Option<Self> {
         match (self, event) {
             (
+                Self::Cooling {
+                    asserted_at: active_at,
+                    not_before: deadline,
+                    ..
+                },
+                CauseEvent::Assert(
+                    Cause::Cooldown {
+                        asserted_at,
+                        not_before,
+                    },
+                    _,
+                ),
+            ) if active_at.boot_id == asserted_at.boot_id
+                && (asserted_at.elapsed_ms < active_at.elapsed_ms
+                    || deadline.since(&not_before).is_some_and(|delta| delta > 0)) =>
+            {
+                None
+            }
+            (
                 Self::Clear | Self::Manual | Self::Cooling { .. },
                 CauseEvent::Assert(cause, prior),
             ) => Some(match cause {
@@ -299,12 +318,13 @@ impl HostCordon {
     pub fn host(&self) -> &HostId {
         &self.host
     }
-    pub fn assert(&mut self, cap: Capability, key: CauseKey, cause: Cause) {
+    /// A refused reassertion leaves the active cause and its sampling barrier intact.
+    pub fn assert(&mut self, cap: Capability, key: CauseKey, cause: Cause) -> bool {
         Self::transition(
             &mut self.causes,
             (cap, key),
             CauseEvent::Assert(cause, self.telemetry.last()),
-        );
+        )
     }
     fn transition(
         causes: &mut BTreeMap<(Capability, CauseKey), CauseState>,

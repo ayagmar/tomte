@@ -301,6 +301,40 @@ fn delayed_delivery_at_the_assertion_tick_cannot_clear_a_cooldown() -> Result<()
 }
 
 #[test]
+fn delayed_reassertion_cannot_shorten_an_active_cooldown() -> Result<(), String> {
+    let key = CauseKey::new("thermal").map_err(err)?;
+    let cap = Capability::Heavy;
+    let cooldown = |at, deadline| -> Result<Cause, String> {
+        Ok(Cause::Cooldown {
+            asserted_at: time("boot", at)?,
+            not_before: time("boot", deadline)?,
+        })
+    };
+    let mut host = HostCordon::new(HostId::new("host").map_err(err)?);
+    assert!(host.assert(cap, key.clone(), cooldown(30, 60)?));
+    assert!(!host.assert(cap, key.clone(), cooldown(10, 20)?));
+    for (seq, taken, delivered, cleared) in
+        [(1, 25, 35, false), (2, 59, 59, false), (3, 60, 60, true)]
+    {
+        let now = time("boot", delivered)?;
+        assert!(host.observe(
+            HealthySample {
+                seq,
+                at: time("boot", taken)?
+            },
+            &now
+        ));
+        assert_eq!(host.clear(cap, &key, &now, 20), cleared);
+    }
+    // Neither bound can compensate for rolling back the other.
+    assert!(host.assert(cap, key.clone(), cooldown(70, 100)?));
+    assert!(!host.assert(cap, key.clone(), cooldown(69, 101)?));
+    assert!(!host.assert(cap, key.clone(), cooldown(71, 99)?));
+    assert!(host.assert(cap, key, cooldown(71, 101)?));
+    Ok(())
+}
+
+#[test]
 fn clear_ack_and_restart_cannot_erase_independent_hazards() -> Result<(), String> {
     let mut host = HostCordon::new(HostId::new("h").map_err(err)?);
     let cap = Capability::Heavy;

@@ -439,7 +439,8 @@ One `HostCordon` owns one immutable host ID. Each `(capability, cause key)` has 
 | From | Event | Next state / guard |
 |---|---|---|
 | Clear, Manual, Cooling | Assert manual | `Manual`. Wait for explicit clear or reassessment. |
-| Clear, Manual, Cooling | Assert cooldown | `Cooling`. Record the boot-scoped assertion instant, cooldown deadline and last delivered sample. Reassertion replaces the barrier. |
+| Clear, Manual | Assert cooldown | `Cooling`. Record the boot-scoped assertion instant, cooldown deadline and last delivered sample. |
+| Cooling | Assert cooldown | Refuse a same-boot reassertion if either its assertion tick or its same-boot deadline moves backward. Keep the active cause and its sampling barrier unchanged. Otherwise record the new barrier; ticks from different boots are not ordered. |
 | Clear | Clear | Refused; no active cause. |
 | Manual | Clear | `Clear`. No sample needed; independent causes and incidents still block. |
 | Cooling | Clear | `Clear` only on a fresh healthy sample **taken strictly after** the assertion instant and **at or after** the cooldown deadline on the same boot. Its tick and sequence must both exceed the last same-boot sample recorded at assertion. Delayed delivery or a larger sequence in the assertion tick proves nothing. Otherwise stay `Cooling` until a qualifying observation or reassessment. |
