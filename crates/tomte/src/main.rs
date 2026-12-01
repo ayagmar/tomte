@@ -57,7 +57,11 @@ enum Command {
     /// Probe the host, accept the Confidentiality Disclosure and write tomte.toml.
     Init(init::InitArgs),
     /// Run the daemon in the foreground with the settings in tomte.toml.
-    Serve,
+    Serve {
+        /// Start the read-only loopback dashboard (default port 4780).
+        #[arg(long, num_args = 0..=1, default_missing_value = "4780", value_name = "PORT")]
+        dashboard: Option<u16>,
+    },
     /// Run one Claude builder Launch for a task, end to end.
     Try {
         /// Task id or #alias.
@@ -268,7 +272,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
     };
     match cli.command {
         Command::Init(args) => return init::run(&home, &repo, args),
-        Command::Serve => return run::serve(&home),
+        Command::Serve { dashboard } => return run::serve(&home, dashboard),
         Command::Try { task, json } => return run::try_task(&home, &task, json),
         _ => {}
     }
@@ -388,7 +392,7 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
         | Command::Attempt(_)
         | Command::Intent(_)
         | Command::Submission(_)
-        | Command::Serve
+        | Command::Serve { .. }
         | Command::Try { .. }
         | Command::Status { .. }
         | Command::Why { .. }

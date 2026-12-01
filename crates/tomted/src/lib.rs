@@ -40,6 +40,7 @@ pub mod codec;
 pub mod config;
 pub mod control;
 pub mod daemon;
+mod dashboard;
 pub mod engine;
 pub mod error;
 pub mod fence;

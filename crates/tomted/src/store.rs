@@ -533,6 +533,14 @@ impl Store {
         })
     }
 
+    /// Pin one WAL snapshot across the projection's multiple SELECTs. Drop the
+    /// connection (and thus the read transaction) before touching any socket.
+    pub(crate) fn open_projection(path: &Path) -> Result<Self> {
+        let store = Self::open_read_only(path)?;
+        store.conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(store)
+    }
+
     /// Opens the database read-only: no writer lock, no migration, no
     /// recovery. For reading while `tomted` serves the home (it reconciled
     /// at its own start). Refuses a database at another schema version.

@@ -36,6 +36,10 @@ pub enum WaitEvent {
 impl Store {
     /// The committed Wait Ledger.
     pub fn wait_ledger(&self) -> Result<WaitLedger> {
+        if !self.conn.is_autocommit() {
+            // The dashboard already pinned a read transaction for the full report.
+            return load(&self.conn);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let ledger = load(&tx)?;
         tx.commit()?;

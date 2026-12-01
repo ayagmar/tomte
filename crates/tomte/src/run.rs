@@ -51,9 +51,11 @@ pub fn managed_repo(
 }
 
 /// `tomte serve`: the daemon in the foreground, configured by tomte.toml.
-pub fn serve(home: &Path) -> Result<ExitCode, Error> {
+pub fn serve(home: &Path, dashboard: Option<u16>) -> Result<ExitCode, Error> {
     let settings = Settings::require(home)?;
-    daemon::serve(settings.daemon_config(home, helper()?))?;
+    let mut config = settings.daemon_config(home, helper()?);
+    config.dashboard = dashboard;
+    daemon::serve(config)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -280,10 +282,7 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
     }
     let mut report = status::report(access.store())?;
     let policy = reporting_policy(&home)?;
-    let now = tomte_core::ids::ObservedAt(tomted::ids::now_ms());
-    for attempt in report.tasks.iter_mut().filter_map(|t| t.attempt.as_mut()) {
-        attempt.enrich(access.store(), policy.as_ref(), now)?;
-    }
+    report.enrich(access.store(), policy.as_ref())?;
     if json {
         println!(
             "{}",
@@ -291,6 +290,7 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
                 "daemon": daemon,
                 "observed": observed,
                 "report": report.to_json(),
+                "dashboard": report.dashboard(),
             })
         );
         return Ok(ExitCode::SUCCESS);

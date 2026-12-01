@@ -741,6 +741,7 @@ version = "0.0.2"
 dependencies = [
  "close_fds",
  "constant_time_eq",
+ "httparse",
  "landlock",
  "rusqlite",
  "rustix",
