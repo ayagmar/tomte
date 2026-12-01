@@ -22,7 +22,12 @@ use tomte_core::{
     schedule::{ScopeId, WorkClass, WorkId},
 };
 
-pub(crate) const LAUNCH_LIMIT: usize = 4;
+pub(crate) fn launch_limit(policy: tomte_core::seat_review::ReviewSeatPolicy) -> usize {
+    match policy {
+        tomte_core::seat_review::ReviewSeatPolicy::Single => 4,
+        tomte_core::seat_review::ReviewSeatPolicy::Dual => 6,
+    }
+}
 pub(crate) const REWORK_LIMIT: usize = 1;
 
 pub(crate) const CADENCE: NonZeroU64 = match NonZeroU64::new(1000) {
@@ -30,6 +35,11 @@ pub(crate) const CADENCE: NonZeroU64 = match NonZeroU64::new(1000) {
     None => NonZeroU64::MIN,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dispatch {
+    Attended,
+    Periodic,
+}
 enum Action {
     Drain,
     Poll(OpId),
@@ -40,13 +50,25 @@ enum Action {
 fn select(
     e: &mut Engine,
     lanes_enabled: bool,
+    mode: Dispatch,
     broker: bool,
     running: &BTreeSet<AttemptId>,
     readable: &BTreeSet<OpId>,
     now: ObservedAt,
 ) -> Result<Option<(WorkId, Action)>> {
     let mut work = BTreeMap::new();
+    let lanes_enabled = lanes_enabled
+        && e.store.shift_dispatch()?
+        && (e.store.running_shift()?.is_none()
+            || e.host_ready(&BTreeSet::from([tomte_core::schedule::Resource::Heavy]))?);
     let slot = e.lane_slot_available(&[])?;
+    let candidates = match e.shift_candidates() {
+        Ok(ready) => ready,
+        Err(err) => {
+            log(&format!("shift admission blocked: {err}"));
+            Some(BTreeSet::new())
+        }
+    };
     let tasks = status::task_reports(e.store())?;
     let landed: BTreeSet<_> = tasks
         .iter()
@@ -60,13 +82,22 @@ fn select(
     for task in tasks {
         let spec = &task.task.spec;
         let ready = lanes_enabled
+            && (mode == Dispatch::Attended || candidates.is_some())
             && slot
             && spec.tombstone.is_none()
-            && spec.deps.iter().all(|dep| landed.contains(dep));
+            && candidates.as_ref().map_or_else(
+                || spec.deps.iter().all(|dep| landed.contains(dep)),
+                |ready| ready.contains(&spec.task_id),
+            );
         let ids = e.store.attempts(&spec.task_id)?;
         if ids.is_empty() && ready {
             let id = crate::ids::new_attempt_id()?;
-            e.store.queue_first(&id, &spec.task_id, now.0)?;
+            e.store.queue_first(
+                &id,
+                &spec.task_id,
+                launch_limit(spec.policy.review_seats),
+                now.0,
+            )?;
             work.insert(
                 WorkId {
                     attempt: id,
@@ -97,11 +128,20 @@ fn select(
             {
                 work.insert(put(WorkClass::Reconcile), Action::Poll(i.op_id().clone()));
             }
+            let seats = match &r.review_round {
+                Some(round) if round.state() == &ReviewRoundState::Open => {
+                    e.store.seats(&id, round)?
+                }
+                _ => Vec::new(),
+            };
+            let peer = |l: &tomte_core::launch::Launch| {
+                seats.iter().any(|s| &s.assignment.launch_id == l.id())
+            };
             if !lanes_enabled
                 || !slot
                 || !r.journaled
                 || r.attempt.budget().remaining_launches() == 0
-                || !r.launches.iter().all(lanes::reaped)
+                || !r.launches.iter().all(|l| lanes::reaped(l) || peer(l))
                 || !r.view().unresolved_intents().is_empty()
             {
                 continue;
@@ -138,6 +178,7 @@ fn select(
             let scopes: Vec<_> = r
                 .launches
                 .iter()
+                .filter(|l| !peer(l))
                 .map(|l| ScopeId {
                     launch: l.id().clone(),
                     generation: l.generation(),
@@ -169,13 +210,25 @@ fn select(
                     _ => continue,
                 };
                 let g = lanes::generation(round, role)?;
-                if r.launches.iter().any(|l| l.generation() == g) {
+                if r.launches.iter().any(|l| l.generation() == g)
+                    && !seats.iter().any(|s| {
+                        s.result.is_none()
+                            && !r.launches.iter().any(|l| l.id() == &s.assignment.launch_id)
+                    })
+                {
                     continue;
                 }
                 class
             } else {
                 WorkClass::RoundOneReview
             };
+            if class == WorkClass::Rework
+                && candidates
+                    .as_ref()
+                    .is_some_and(|ready| !ready.contains(&spec.task_id))
+            {
+                continue;
+            }
             work.insert(put(class), Action::Lane);
         }
     }
@@ -194,6 +247,7 @@ impl Scheduler {
         &mut self,
         d: &Arc<Daemon>,
         readable: BTreeSet<OpId>,
+        mode: Dispatch,
     ) -> Result<Option<WorkId>> {
         self.builders.retain(|_, j| !j.is_finished());
         let running = self.builders.keys().cloned().collect();
@@ -203,6 +257,7 @@ impl Scheduler {
             select(
                 e,
                 enabled,
+                mode,
                 broker,
                 &running,
                 &readable,
@@ -258,7 +313,7 @@ pub(crate) fn stop_owned(d: &Daemon, id: &tomte_core::ids::LaunchId) -> Result<(
     }
     Ok(())
 }
-fn drain(d: &Daemon, id: AttemptId) -> Result<()> {
+pub(crate) fn drain(d: &Daemon, id: AttemptId) -> Result<()> {
     let key = id.clone();
     let launches = d.ask(move |e| {
         let report = status::attempt_report(e.store(), key)?;
@@ -332,6 +387,7 @@ mod tests {
             select(
                 e,
                 true,
+                Dispatch::Attended,
                 true,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
@@ -373,6 +429,7 @@ mod tests {
         let next = select(
             &mut e,
             true,
+            Dispatch::Attended,
             true,
             &staging,
             &BTreeSet::new(),

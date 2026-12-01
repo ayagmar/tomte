@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tomte_core::change::{CandidateEpoch, Change};
 use tomte_core::evidence::{
@@ -590,9 +590,65 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = ingestion.compile();
+        let mut evidence = tomte_core::shift::ReceiptEvidence::from(&record);
+        let code = match record.verdict() {
+            tomte_core::evidence::EvidenceVerdict::Review(ReviewVerdict::Pass) => "pass",
+            tomte_core::evidence::EvidenceVerdict::Review(ReviewVerdict::Findings) => "changes",
+            _ => "infra",
+        };
+        if let Some((prior, seat, workspace, frozen)) = tx
+            .query_row(
+                "SELECT s.result,s.seat,s.workspace,r.record FROM review_seats s JOIN review_rounds r USING(attempt_id,epoch) WHERE s.launch_id=?1",
+                [ingestion.sender.launch.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let round=super::review_rounds::decode(&frozen).map_err(Error::Invalid)?;
+            let a = &ingestion.observation.assignment;
+            if a.isolated_workspace != workspace
+                || a.seat.0.get() != u64::from(seat)
+                || a.launch_id != ingestion.sender.launch
+                || a.generation != ingestion.sender.generation
+                || a.generation!=crate::lanes::generation(&round, ReviewRole::Reviewer)?
+                || round.binding()!=&a.binding
+            {
+                return Err(Error::Admission(
+                    "obsolete or mismatched seat provenance".into(),
+                ));
+            }
+            evidence.round_seat = Some(if seat == 1 {
+                tomte_core::seat_review::SeatId::Primary
+            } else {
+                tomte_core::seat_review::SeatId::Secondary
+            });
+            if let Some(prior) = prior {
+                return if prior == code {
+                    Ok(record)
+                } else {
+                    Err(Error::Admission("conflicting frozen seat result".into()))
+                };
+            }
+            tx.execute(
+                "UPDATE review_seats SET result=?2 WHERE launch_id=?1",
+                params![ingestion.sender.launch.as_str(), code],
+            )?;
+        }
         insert(&tx, ingestion.binding(), "review", (None, None), &json, now)?;
+        let summary =
+            serde_json::to_string(&evidence).map_err(|e| Error::Invalid(e.to_string()))?;
+        super::guard_structured("review provenance", &summary)?;
+        tx.execute("INSERT OR IGNORE INTO receipt_evidence SELECT attempt_id,?2 FROM launches WHERE launch_id=?1 AND EXISTS(SELECT 1 FROM attempt_specs s WHERE s.attempt_id=launches.attempt_id)",params![ingestion.sender.launch.as_str(),summary])?;
         tx.commit()?;
-        Ok(ingestion.compile())
+        Ok(record)
     }
 
     /// The review records of `binding`, oldest first, each recompiled from

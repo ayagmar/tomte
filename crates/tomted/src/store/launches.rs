@@ -68,6 +68,18 @@ impl Store {
         claims: &LaunchClaims,
         now: u64,
     ) -> Result<()> {
+        self.register_guarded(launch, scope_unit, manifest, claims, now, || Ok(()))
+    }
+
+    pub(crate) fn register_guarded(
+        &self,
+        launch: &Launch,
+        scope_unit: &str,
+        manifest: &str,
+        claims: &LaunchClaims,
+        now: u64,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if launch.state() != LaunchState::Preparing {
             return Err(Error::Invalid(format!(
                 "launch {} registered in {:?}, not Preparing",
@@ -84,9 +96,9 @@ impl Store {
                 i64::MAX
             ))
         })?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        guard()?;
+        super::admission::reserve_paths(&tx, launch, claims)?;
         if let Some(journal) = super::attempt_events::load(&tx, launch.attempt())? {
             let accepted = tomte_core::schedule::BudgetEvent::LaunchAccepted(launch.id().clone());
             if !journal.attempt.budget().accepted(&accepted) {
@@ -206,7 +218,7 @@ impl Store {
     /// A pending review must not be consumed as a builder report after a crash.
     /// A non-terminal Launch cannot yet have been superseded.
     pub(crate) fn interrupted_reviewer(&self, id: &LaunchId) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM active_launch_artifacts WHERE launch_id=?1 AND role='reviewer')", [id.as_str()], |r| r.get(0))?)
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM active_launch_artifacts WHERE launch_id=?1 AND role='reviewer' UNION ALL SELECT 1 FROM review_seats WHERE launch_id=?1)", [id.as_str()], |r| r.get(0))?)
     }
 
     /// One registered Launch, replayed.

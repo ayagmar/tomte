@@ -22,6 +22,15 @@ pub enum Commands {
 }
 #[derive(Subcommand)]
 pub enum Shift {
+    /// Start a shift only if the live rehearsal passes.
+    Run {
+        #[arg(long)]
+        max_duration_secs: u64,
+        #[arg(long)]
+        max_launches: u64,
+        #[arg(long)]
+        json: bool,
+    },
     Rehearse {
         #[arg(long)]
         max_duration_secs: Option<u64>,
@@ -93,7 +102,7 @@ pub enum Receipt {
 impl Commands {
     pub fn run(self, config: tomted::Config) -> Result<std::process::ExitCode, tomted::Error> {
         let json = match &self {
-            Self::Shift(Shift::Rehearse { json, .. })
+            Self::Shift(Shift::Rehearse { json, .. } | Shift::Run { json, .. })
             | Self::Decision(Decision::Answer { json, .. })
             | Self::Incident(Incident::Ack { json, .. } | Incident::Resolve { json, .. })
             | Self::Cordon(Cordon::Set(Cause { json, .. }) | Cordon::Clear(Cause { json, .. }))
@@ -167,6 +176,18 @@ fn render(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
 impl From<Commands> for tomted::control::RecoveryRequest {
     fn from(command: Commands) -> Self {
         let command = match command {
+            Commands::Shift(Shift::Run {
+                max_duration_secs,
+                max_launches,
+                ..
+            }) => {
+                return Self::StartShift {
+                    bounds: tomted::control::ShiftBounds {
+                        max_duration_secs: Some(max_duration_secs),
+                        max_launches: Some(max_launches),
+                    },
+                };
+            }
             Commands::Shift(Shift::Rehearse {
                 max_duration_secs,
                 max_launches,

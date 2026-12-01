@@ -48,7 +48,7 @@ fn graph_entry(s: task::TaskSpec) -> Result<(TaskId, TaskSpec)> {
     ))
 }
 impl Engine {
-    fn reconciled_graph(&self) -> Result<TaskGraph> {
+    pub(crate) fn reconciled_graph(&self) -> Result<TaskGraph> {
         let refs = self.git.list_refs(task::TASK_PREFIX)?;
         let mut git = BTreeMap::new();
         let mut index = BTreeMap::new();

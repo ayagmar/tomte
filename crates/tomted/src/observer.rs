@@ -14,6 +14,12 @@ use crate::store::change_label;
 
 /// One pass for a running daemon; returns log lines.
 pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
+    tick(daemon, crate::scheduler::Dispatch::Attended)
+}
+pub(crate) fn tick(
+    daemon: &std::sync::Arc<Daemon>,
+    mode: crate::scheduler::Dispatch,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let mut readable = std::collections::BTreeSet::new();
     let mut observations = Vec::new();
@@ -59,7 +65,7 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
         .scheduler
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tick(daemon, readable)
+        .tick(daemon, readable, mode)
     {
         Ok(work) => work,
         Err(err) => {

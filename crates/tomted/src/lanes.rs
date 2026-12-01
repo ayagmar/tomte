@@ -106,11 +106,22 @@ pub(crate) fn check_registration(
         (ReviewRoundState::ReplacementAdmitted(_), Some(ReviewRole::Builder)) => REWORK_PREFIX,
         _ => return Err(Error::Admission("round closed to this role".into())),
     };
+    let seats = store.seats(launch.attempt(), round)?;
+    let parallel = role == Some(ReviewRole::Reviewer) && !seats.is_empty();
+    if parallel
+        && !seats
+            .iter()
+            .any(|s| &s.assignment.launch_id == launch.id() && s.result.is_none())
+    {
+        return Err(Error::Admission("reviewer is not a frozen seat".into()));
+    }
     if !launch.id().as_str().starts_with(prefix)
         || Some(launch.generation()) != role.map(|r| generation(round, r)).transpose()?
         || !matches!(report.attempt.state(), AttemptState::PreparedForHuman(_))
         || EvidenceBinding::current(report.view().change).as_ref() != Some(round.binding())
-        || !report.launches.iter().all(reaped)
+        || !report.launches.iter().all(|l| {
+            reaped(l) || parallel && seats.iter().any(|s| &s.assignment.launch_id == l.id())
+        })
         || report
             .view()
             .intents
@@ -203,18 +214,28 @@ pub(crate) fn advance(
         }
     }
     let attempt_report = d.ask(move |e| crate::status::attempt_report(e.store(), id))?;
+    let seats = {
+        let id = attempt.clone();
+        let r = round.clone();
+        d.ask(move |e| e.store.seats(&id, &r))?
+    };
     let can_stage = |class| {
         if !selected.is_some_and(|w| w.attempt == attempt && w.class == class) {
             return Ok(false);
         }
+        let peer = |l: &Launch| {
+            class != tomte_core::schedule::WorkClass::Rework
+                && seats.iter().any(|s| &s.assignment.launch_id == l.id())
+        };
         if attempt_report.attempt.budget().remaining_launches() == 0
-            || !attempt_report.launches.iter().all(reaped)
+            || !attempt_report.launches.iter().all(|l| reaped(l) || peer(l))
         {
             return Ok(false);
         }
         let prior = attempt_report
             .launches
             .iter()
+            .filter(|l| !peer(l))
             .map(|l| ScopeId {
                 launch: l.id().clone(),
                 generation: l.generation(),
@@ -329,10 +350,11 @@ pub(crate) fn advance(
             }
             let launch = lane_id(REWORK_PREFIX)?;
             let reviewer_gen = generation(&round, ReviewRole::Reviewer)?;
-            let reviewer = attempt_report
-                .launches
-                .iter()
-                .find(|l| l.generation() == reviewer_gen);
+            let causal = seats.iter().find(|s| s.op == a.op_id);
+            let reviewer = attempt_report.launches.iter().find(|l| {
+                l.generation() == reviewer_gen
+                    && causal.is_none_or(|s| &s.assignment.launch_id == l.id())
+            });
             let epoch = a.binding.epoch;
             let cause = d.ask(move |e| e.store.rework_cause(&id, epoch))?;
             let route = match cause {
@@ -386,6 +408,70 @@ pub(crate) fn advance(
             Ok(())
         }
         ReviewRoundState::Open => {
+            if !seats.is_empty() {
+                if let Some(policy) = observed {
+                    if let Some(event) = crate::forge::observe_change(
+                        broker.forge(),
+                        change.state(),
+                        tomte_core::ids::ObservedAt(now_ms()),
+                    )
+                    .map_err(|e| Error::Invalid(e.to_string()))?
+                    {
+                        record_observed(d, original.clone(), change.clone(), event)?;
+                        return Ok(());
+                    }
+                    consume(d, &attempt, &round, policy, true)?;
+                } else if seats
+                    .iter()
+                    .any(|s| s.result == Some(tomte_core::seat_review::SeatResult::Changes))
+                {
+                    consume(d, &attempt, &round, policy, false)?;
+                }
+                let id = attempt.clone();
+                if d.ask(move |e| e.store.review_round(&id))?.as_ref() != Some(&round) {
+                    return Ok(());
+                }
+                for seat in &seats {
+                    let launch = &seat.assignment.launch_id;
+                    let prior = attempt_report.launches.iter().find(|l| l.id() == launch);
+                    if seat.result == Some(tomte_core::seat_review::SeatResult::InfraFault)
+                        || prior.is_some_and(reaped) && seat.result.is_none()
+                    {
+                        let key = launch.clone();
+                        let id = attempt.clone();
+                        d.ask(move |e| {
+                            e.store.seat_fault(&key)?;
+                            e.store
+                                .apply_review_round(
+                                    &id,
+                                    RoundInput::LaneEndedWithoutOutput(ReviewRole::Reviewer),
+                                )
+                                .map(drop)
+                        })?;
+                        return Ok(());
+                    }
+                }
+                let class = match round.kind() {
+                    RoundKind::First => tomte_core::schedule::WorkClass::RoundOneReview,
+                    RoundKind::ScopedRecheck => tomte_core::schedule::WorkClass::ScopedRecheck,
+                };
+                for seat in &seats {
+                    let launch = &seat.assignment.launch_id;
+                    if seat.result.is_none()
+                        && !attempt_report.launches.iter().any(|l| l.id() == launch)
+                        && can_stage(class)?
+                        && let Err(err) =
+                            start_review(d, &attempt, &builder, &round, launch.clone(), original)
+                    {
+                        if !matches!(err, Error::Admission(_)) {
+                            let id = launch.clone();
+                            d.ask(move |e| e.store.seat_fault(&id))?;
+                        }
+                        return Err(err);
+                    }
+                }
+                return Ok(());
+            }
             let reviewer_gen = generation(&round, ReviewRole::Reviewer)?;
             if attempt_report
                 .launches
@@ -539,9 +625,11 @@ fn consume(
         }
         let b = expected.binding();
         let ci = e.store.ci_lane(&id, b, &policy)?;
-        let reviews = e.store.review_evidence(&id, b)?;
+        let (review, cause_op) = e
+            .store
+            .joined_review(&id, &expected, view.change, Some(&ci))?;
         if !fresh_ci
-            && !reviews.last().is_some_and(|r| {
+            && !review.as_ref().is_some_and(|r| {
                 r.verdict()
                     == tomte_core::evidence::EvidenceVerdict::Review(
                         tomte_core::evidence::ReviewVerdict::Findings,
@@ -554,7 +642,7 @@ fn consume(
             view.change,
             &expected,
             Some(&ci),
-            reviews.last(),
+            review.as_ref(),
             view.intents,
             &e.store.permits(PermitCapacity::default())?,
         ) {
@@ -563,7 +651,10 @@ fn consume(
                     .apply_review_round(&id, RoundInput::JoinPassed(&policy))?;
             }
             verdict if verdict.rework().is_some() => {
-                let op = crate::ids::new_op_id()?;
+                let op = match cause_op {
+                    Some(op) => op,
+                    None => crate::ids::new_op_id()?,
+                };
                 let mut staged = fences.rule();
                 let admitted = e
                     .store
@@ -649,8 +740,25 @@ fn start_review(
         seat: SeatId(NonZeroU64::MIN),
         isolated_workspace: d.sup.launch_dirs(id).work.to_string_lossy().into_owned(),
     };
+    let actual_workspace = dirs.work.to_string_lossy().into_owned();
     let builder = assignment(builder.id(), builder.generation(), ReviewRole::Builder);
-    let reviewer = assignment(&launch, g, ReviewRole::Reviewer);
+    let id = attempt.clone();
+    let r = round.clone();
+    let key = launch.clone();
+    let reviewer = d
+        .ask(move |e| {
+            Ok(e.store
+                .seats(&id, &r)?
+                .into_iter()
+                .find(|s| s.assignment.launch_id == key)
+                .map(|s| s.assignment))
+        })?
+        .unwrap_or_else(|| assignment(&launch, g, ReviewRole::Reviewer));
+    if reviewer.isolated_workspace != actual_workspace {
+        return Err(Error::Invalid(
+            "frozen reviewer workspace no longer matches the launch".into(),
+        ));
+    }
     let running = p
         .with_resources([Resource::Heavy])
         .spawn()

@@ -77,9 +77,10 @@ pub(crate) fn publish(
         .map_err(|_| Error::Invalid("artifact generation out of range".into()))?;
     let blocked: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM launches l WHERE attempt_id=?1 AND launch_id!=?2 AND
+         NOT EXISTS(SELECT 1 FROM review_seats peer JOIN review_seats me USING(attempt_id,epoch) WHERE me.launch_id=?2 AND peer.launch_id=l.launch_id AND ?4 AND l.generation=?3) AND
          (generation >= ?3 OR terminal=0 OR NOT EXISTS(
             SELECT 1 FROM confirmed_launch_absence a WHERE a.launch_id=l.launch_id)))",
-        params![launch.attempt().as_str(), launch.id().as_str(), generation],
+        params![launch.attempt().as_str(), launch.id().as_str(), generation, role==tomte_core::evidence::ReviewRole::Reviewer],
         |r| r.get(0),
     )?;
     if blocked {

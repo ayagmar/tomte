@@ -495,6 +495,9 @@ impl Attempt {
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::DrainingLaunch(target) => match event {
+                AttemptEvent::OwnerParked => {
+                    park_or_drain(view, ParkReason::OwnerParked, &mut effects)
+                }
                 // Either dependency arriving re-evaluates the joint guard, so
                 // the arrival order cannot strand the Attempt.
                 AttemptEvent::AllLaunchesTerminal | AttemptEvent::IntentsSettled => {
@@ -519,12 +522,14 @@ impl Attempt {
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::ReviewRoundParked(_)
-                | AttemptEvent::OwnerParked
                 | AttemptEvent::ChangeObserved
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::AwaitingReconciliation => match event {
+                AttemptEvent::OwnerParked => {
+                    park_or_drain(view, ParkReason::OwnerParked, &mut effects)
+                }
                 // Any dependency arriving re-evaluates the joint guard,
                 // including the Change recording the created PR last.
                 AttemptEvent::IntentsSettled
@@ -555,12 +560,14 @@ impl Attempt {
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
                 | AttemptEvent::ReviewRoundParked(_)
-                | AttemptEvent::OwnerParked
                 | AttemptEvent::IncidentRaised
                 | AttemptEvent::OwnerRequestedRework
                 | AttemptEvent::OwnerResumed(_) => return Err(AttemptRefusal::NotValidInState),
             },
             AttemptState::PreparedForHuman(bound) => match event {
+                AttemptEvent::OwnerParked => {
+                    park_or_drain(view, ParkReason::OwnerParked, &mut effects)
+                }
                 AttemptEvent::CandidateReplaced => {
                     if !launches_terminal {
                         return Err(AttemptRefusal::LaunchesNotTerminal);
@@ -643,7 +650,6 @@ impl Attempt {
                 AttemptEvent::CandidateSubmitted
                 | AttemptEvent::IntentAmbiguous
                 | AttemptEvent::BudgetExhausted
-                | AttemptEvent::OwnerParked
                 | AttemptEvent::IncidentRaised
                 | AttemptEvent::AllLaunchesTerminal
                 | AttemptEvent::IntentsSettled

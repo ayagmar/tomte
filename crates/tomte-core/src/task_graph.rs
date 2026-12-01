@@ -117,7 +117,8 @@ impl TaskGraph {
                 })
                 .is_some_and(|c| match c.state() {
                     ChangeState::LandedMatchingCandidate { landing, .. } => {
-                        landing.repo == base.repo
+                        landing.human_merger
+                            && landing.repo == base.repo
                             && landing.target_ref == base.target
                             && (landing.landed_sha == base.oid
                                 || base.ancestors.contains(&landing.landed_sha))

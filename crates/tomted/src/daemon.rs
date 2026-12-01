@@ -173,6 +173,19 @@ impl Daemon {
         engine_config.raw_recording = raw_recording;
         engine_config.permits = permits;
         let mut engine = Engine::open(engine_config)?;
+        if let Some(f) = &forge {
+            engine.admission_target = Some((
+                tomte_core::ids::Repo::new(&f.repo)?,
+                tomte_core::ids::RefName::new(format!("refs/heads/{}", f.base_branch))?,
+            ));
+        }
+        engine.runtime_capability = runtime.as_ref().map(|r| {
+            if r.pi().is_some() {
+                "runtime-pi"
+            } else {
+                "runtime-claude"
+            }
+        });
         let restarted = engine.restart_launches()?;
         let (journal, entries) = mpsc::channel();
         let git = tools.git.clone();
@@ -397,13 +410,42 @@ impl Daemon {
                 if needs_broker {
                     let _ = ready.send(());
                 }
+                // A slow forge poll must not postpone a boot deadline.
+                let timer = Arc::downgrade(&daemon);
+                thread::spawn(move || {
+                    while let Some(d) = timer.upgrade() {
+                        let pending = d.ask(|e| {
+                            use crate::telemetry::{LinuxReader, Reader};
+                            let clock = || LinuxReader::default().now().ok();
+                            let expired = e.store.sweep_decisions(clock)?;
+                            if e.store.sweep_shift(clock)? || expired > 0 {
+                                e.store.default_drains()
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        });
+                        match pending {
+                            Ok(ids) => {
+                                for id in ids {
+                                    if let Err(err) = crate::scheduler::drain(&d, id) {
+                                        log(&format!("shift drain: {err}"));
+                                    }
+                                }
+                            }
+                            Err(err) => log(&format!("shift deadline: {err}")),
+                        }
+                        drop(d);
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                });
                 let mut cursor = String::new();
                 loop {
                     if let Err(err) = daemon.reconcile_terminal_permit(&mut cursor) {
                         log(&format!("terminal scope: {err}"));
                     }
                     thread::sleep(daemon.observe_interval.max(Duration::from_secs(1)));
-                    for line in crate::observer::observe(&daemon) {
+                    for line in crate::observer::tick(&daemon, crate::scheduler::Dispatch::Periodic)
+                    {
                         log(&line);
                     }
                 }
@@ -671,7 +713,16 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
     use crate::control::RecoveryRequest;
     use tomte_core::ids::OpId;
     match request {
-        RecoveryRequest::Rehearse { bounds } => {
+        RecoveryRequest::Rehearse { bounds } | RecoveryRequest::StartShift { bounds } => {
+            let start = matches!(request, RecoveryRequest::StartShift { .. });
+            if start
+                && (daemon.draft_ci.is_none()
+                    || daemon.runtime.as_ref().and_then(|r| r.pi()).is_none())
+            {
+                return Err(Error::Admission(
+                    "unattended shift requires Pi reviewers and trusted Draft CI".into(),
+                ));
+            }
             let tier1 = crate::host::probe(daemon.sup.tools.clone())
                 .map(drop)
                 .map_err(|e| Error::Admission(e.to_string()));
@@ -681,12 +732,20 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
                 .ok_or_else(|| Error::Admission("no forge configured".into()))
                 .and_then(|b| b.forge().auth_ready());
             daemon.ask(move |engine| {
-                Ok(engine.rehearse(
-                    bounds,
-                    tier1,
-                    forge,
-                    &crate::telemetry::LinuxReader::default(),
-                ))
+                use crate::telemetry::{LinuxReader, Reader};
+                let report = engine.rehearse(bounds, tier1, forge, &LinuxReader::default());
+                if !start {
+                    return Ok(report);
+                }
+                if report.get("pass").and_then(Value::as_bool) != Some(true) {
+                    return Err(Error::Admission(format!(
+                        "shift rehearsal failed: {report}"
+                    )));
+                }
+                let id = engine
+                    .store
+                    .start_shift(bounds, &LinuxReader::default().now()?)?;
+                Ok(serde_json::json!({"shift_id":id,"state":"running"}))
             })
         }
         RecoveryRequest::Shift { command } => daemon.ask(move |e| e.shift_command(command)),

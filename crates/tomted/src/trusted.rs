@@ -34,6 +34,8 @@ use std::time::Duration;
 use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, fstat, openat};
 use tomte_core::ids::{BranchName, Oid, RefName, RefValue, Remote};
 
+use tomte_core::write_paths::{RepoPath, TreeEdit, WritePathSet};
+
 use crate::cmd;
 use crate::error::{Error, Result, io_at};
 use crate::forge::ForgeToken;
@@ -111,6 +113,8 @@ pub enum Rejection {
     NotDescendant,
     /// The change touches a forbidden path.
     ForbiddenPath,
+    /// A changed entry is not within the builder's pinned write set.
+    OutsideGrant,
     /// The change adds, changes or removes a submodule.
     Submodule,
     /// The change touches more files than allowed.
@@ -127,6 +131,7 @@ impl Rejection {
             Self::IsBase => "no-change",
             Self::NotDescendant => "not-based-on-target",
             Self::ForbiddenPath => "forbidden-path",
+            Self::OutsideGrant => "outside-admitted-write-paths",
             Self::Submodule => "submodule-change",
             Self::TooManyFiles => "too-many-files",
             Self::DiffTooLarge => "diff-too-large",
@@ -350,6 +355,16 @@ impl TrustedRepo {
         base: &Oid,
         policy: &CandidatePolicy,
     ) -> Result<Result<ValidCandidate, Rejection>> {
+        self.validate_paths(candidate, base, policy, &WritePathSet::default())
+    }
+
+    pub fn validate_paths(
+        &self,
+        candidate: &Oid,
+        base: &Oid,
+        policy: &CandidatePolicy,
+        paths: &WritePathSet,
+    ) -> Result<Result<ValidCandidate, Rejection>> {
         let kind = self.run(["cat-file", "-t", candidate.as_str()])?;
         if kind.trim() != "commit" {
             return Ok(Err(Rejection::NotACommit));
@@ -370,7 +385,7 @@ impl TrustedRepo {
             Some(1) => return Ok(Err(Rejection::NotDescendant)),
             _ => return Err(git_error("merge-base --is-ancestor", &ran.describe())),
         }
-        if let Err(rejection) = self.check_diff(base, candidate, policy)? {
+        if let Err(rejection) = self.check_diff(base, candidate, policy, paths)? {
             return Ok(Err(rejection));
         }
         Ok(Ok(ValidCandidate {
@@ -386,6 +401,7 @@ impl TrustedRepo {
         base: &Oid,
         candidate: &Oid,
         policy: &CandidatePolicy,
+        paths: &WritePathSet,
     ) -> Result<Result<(), Rejection>> {
         let raw = self.run([
             "diff-tree",
@@ -415,6 +431,14 @@ impl TrustedRepo {
             };
             if old_mode == "160000" || new_mode == "160000" {
                 return Ok(Err(Rejection::Submodule));
+            }
+            // --no-renames represents a move as deletion plus addition, so neither
+            // endpoint can escape this check. Never authorize a lossy path spelling.
+            let Ok(entry) = RepoPath::try_from(path.to_owned()) else {
+                return Ok(Err(Rejection::OutsideGrant));
+            };
+            if paths.check_diff(&[TreeEdit::Changed(entry)]).is_err() {
+                return Ok(Err(Rejection::OutsideGrant));
             }
             if policy.forbids(path) {
                 return Ok(Err(Rejection::ForbiddenPath));

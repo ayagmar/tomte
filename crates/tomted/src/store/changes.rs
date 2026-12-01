@@ -23,6 +23,26 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> Result<()> {
+        self.conn.execute("INSERT INTO incidents(incident_id,severity,kind,entity,status) VALUES(?1,'warning','other',?2,'open')",params![format!("outside-grant:{op}"),launch.as_str()])?;
+        Ok(())
+    }
+
+    pub(crate) fn admitted_paths(
+        &self,
+        launch: &LaunchId,
+    ) -> Result<crate::gitbroker::BuilderScope> {
+        let (paths,base):(String,Option<String>) = self.conn.query_row("SELECT s.write_paths,d.base_oid FROM builder_grants g JOIN lane_leases l USING(worker_id) JOIN attempt_specs s USING(attempt_id) LEFT JOIN dag_snapshots d ON d.launch_id=g.launch_id WHERE g.launch_id=?1", [launch.as_str()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| Error::Admission(format!("{launch}: missing admitted task specification")))?;
+        Ok(crate::gitbroker::BuilderScope {
+            paths: serde_json::from_str(&paths).map_err(|e| Error::Invalid(e.to_string()))?,
+            base: base
+                .as_deref()
+                .map(Oid::parse)
+                .transpose()
+                .map_err(|_| Error::Invalid("invalid admitted base".into()))?,
+        })
+    }
+
     pub(crate) fn is_latest_attempt(&self, id: &AttemptId) -> Result<bool> {
         Ok(self.conn.query_row("SELECT attempt_id=?1 FROM attempts WHERE task_id=(SELECT task_id FROM attempts WHERE attempt_id=?1) ORDER BY rowid DESC LIMIT 1",[id.as_str()],|r|r.get(0))?)
     }
@@ -303,6 +323,8 @@ struct LandingDto {
     target_ref: String,
     merged_pr_head_oid: String,
     landed_sha: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    human_merger: bool,
     observed_at: u64,
 }
 
@@ -374,6 +396,7 @@ pub fn encode(event: &ChangeEvent) -> String {
                 target_ref: l.target_ref.to_string(),
                 merged_pr_head_oid: l.merged_pr_head_oid.to_string(),
                 landed_sha: l.landed_sha.to_string(),
+                human_merger: l.human_merger,
                 observed_at: l.observed_at.0,
             },
         },
@@ -409,6 +432,7 @@ fn decode(json: &str) -> std::result::Result<ChangeEvent, String> {
             target_ref: RefName::new(l.target_ref).map_err(id)?,
             merged_pr_head_oid: oid(&l.merged_pr_head_oid)?,
             landed_sha: oid(&l.landed_sha)?,
+            human_merger: l.human_merger,
             observed_at: ObservedAt(l.observed_at),
         }),
         EventDto::Closed => ChangeEvent::ForgeObservedClosed,

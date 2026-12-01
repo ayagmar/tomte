@@ -124,6 +124,9 @@ pub fn resolution_reply(intent: &tomte_core::intent::Intent) -> Value {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryRequest {
+    StartShift {
+        bounds: ShiftBounds,
+    },
     Rehearse {
         bounds: ShiftBounds,
     },

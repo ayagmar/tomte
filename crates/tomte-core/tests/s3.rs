@@ -180,6 +180,7 @@ fn only_landed_pinned_prerequisites_in_this_base_enter_the_queue() -> Result<(),
             target_ref: candidate().target_ref,
             merged_pr_head_oid: candidate().pr_head_oid,
             landed_sha: oid(5),
+            human_merger: true,
             observed_at: ObservedAt(0),
         }))
         .map_err(err)?;

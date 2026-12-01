@@ -45,6 +45,8 @@ pub struct LandingObserved {
     pub merged_pr_head_oid: Oid,
     /// The resulting commit (differs from the head for squash and merge commits).
     pub landed_sha: Oid,
+    /// The forge identified the merger as a user, rather than a bot or unknown actor.
+    pub human_merger: bool,
     /// When `tomted` observed it.
     pub observed_at: ObservedAt,
 }

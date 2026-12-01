@@ -67,10 +67,23 @@ pub const BROKER_DIR: &str = "broker";
 /// The verb prefix of a candidate submission.
 pub const SUBMIT: &str = "submit:";
 
+/// The pinned write set and (for a shift) the checked-out builder base.
+#[derive(Debug, Clone)]
+pub struct BuilderScope {
+    pub paths: tomte_core::write_paths::WritePathSet,
+    pub base: Option<Oid>,
+}
+
 /// Where intents and submissions are journaled. The daemon routes every
 /// call to its single writer thread ([`WriterLog`]); tests may use an engine
 /// directly.
 pub trait IntentLog: Send + Sync + fmt::Debug {
+    /// Write authority frozen before this builder started. Missing grants fail closed.
+    fn admitted_paths(&self, launch: &LaunchId) -> Result<BuilderScope>;
+
+    /// Persist policy refusals before returning them to the builder.
+    fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> Result<()>;
+
     /// Resolve a rework builder's assignment from the durable round. A log
     /// without a coordinator cannot authorize a replacement.
     fn replacement(
@@ -114,6 +127,12 @@ fn engine(mutex: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 }
 
 impl IntentLog for Mutex<Engine> {
+    fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> Result<()> {
+        engine(self).store.outside_grant(launch, op)
+    }
+    fn admitted_paths(&self, launch: &LaunchId) -> Result<BuilderScope> {
+        engine(self).store.admitted_paths(launch)
+    }
     fn replacement(
         &self,
         launch: &LaunchId,
@@ -205,6 +224,14 @@ impl WriterLog {
 }
 
 impl IntentLog for WriterLog {
+    fn outside_grant(&self, launch: &LaunchId, op: &OpId) -> Result<()> {
+        let (launch, op) = (launch.clone(), op.clone());
+        self.ask(move |e| e.store.outside_grant(&launch, &op))
+    }
+    fn admitted_paths(&self, launch: &LaunchId) -> Result<BuilderScope> {
+        let id = launch.clone();
+        self.ask(move |e| e.store.admitted_paths(&id))
+    }
     fn replacement(
         &self,
         launch: &LaunchId,
@@ -575,6 +602,9 @@ impl GitBroker {
             Ok(Ok(submission)) => submission,
             Ok(Err(code)) => {
                 let _ = self.trusted.unpin(&head_pin);
+                if code == crate::trusted::Rejection::OutsideGrant.code() {
+                    self.log.outside_grant(launch, &push_op).at(Step::Journal)?;
+                }
                 return Ok(Reply::Error(code.into()));
             }
             Err(failed) => {
@@ -665,22 +695,37 @@ impl GitBroker {
             .trusted
             .fetch_base(&self.remote, &self.base_branch, base_pin)
             .at(Step::FetchBase)?;
+        let scope = self.log.admitted_paths(launch).at(Step::Validate)?;
+        if let Some(pinned) = scope.base
+            && pinned != base
+            && let Err(rejection) = self
+                .trusted
+                .validate_paths(candidate, &pinned, &self.policy, &scope.paths)
+                .at(Step::Validate)?
+        {
+            return Ok(Err(rejection.code()));
+        }
         let valid = match self
             .trusted
-            .validate(candidate, &base, &self.policy)
+            .validate_paths(candidate, &base, &self.policy, &scope.paths)
             .at(Step::Validate)?
         {
             Ok(valid) => valid,
             Err(rejection) => return Ok(Err(rejection.code())),
         };
         if let RefValue::At(old) = expected
-            && self
+            && let Err(rejection) = self
                 .trusted
-                .validate(candidate, old, &self.policy)
+                .validate_paths(candidate, old, &self.policy, &scope.paths)
                 .at(Step::Validate)?
-                .is_err()
         {
-            return Ok(Err("replacement-not-descendant"));
+            return Ok(Err(
+                if rejection == crate::trusted::Rejection::OutsideGrant {
+                    rejection.code()
+                } else {
+                    "replacement-not-descendant"
+                },
+            ));
         }
         // First submissions require absence. Rework always journals and dispatches
         // the original lease, even if an intervening push will cause rejection.

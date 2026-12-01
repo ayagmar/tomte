@@ -84,17 +84,24 @@ pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Ran> {
     };
     Ok(Ran {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: String::from_utf8(
+            out.join()
+                .map_err(|_| io::Error::other("stdout reader stopped"))??,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        stderr: String::from_utf8_lossy(
+            &err.join()
+                .map_err(|_| io::Error::other("stderr reader stopped"))??,
+        )
+        .into_owned(),
     })
 }
 
-fn read_all(pipe: Option<&mut impl Read>) -> String {
+fn read_all(pipe: Option<&mut impl Read>) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buf);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
+    pipe.ok_or_else(|| io::Error::other("missing command pipe"))?
+        .read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Clears `cmd`'s environment down to what `systemd-run --user` and
