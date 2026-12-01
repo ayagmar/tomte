@@ -18,10 +18,10 @@ match the same checksum.
 The script exits non-zero if the positive check finds a violation, the registry
 check fails, or any mutation does not produce its expected violation.
 
-It runs the following checks for both modules, with separate mutation registries:
+It runs the following checks for all three modules, with separate mutation registries. The LaunchFencing and ShiftSafety suites run concurrently in separate scratch directories.
 
 1. **Positive check:** each `.tla` module with its matching `.cfg`. It must
-   finish with no invariant violation and no deadlock. Neither model checks
+   finish with no invariant violation and no deadlock. None of the models check
    liveness or fairness. `ExternalOwnerEdit` in `IntentJournal` is always
    enabled, so its deadlock check does not prove protocol progress.
 2. **Registry check:** the `MUTATION-POINT` markers in the spec must match the
@@ -164,6 +164,41 @@ abstracts evidence producer validation into trusted observations and immutable
 review bindings; it does not model artifact bytes, CI leaf validation, or
 multiple independent resource classes. A divergent remote outcome can remain
 unknown indefinitely. It does not prove eventual recovery or scheduler fairness.
+
+## S3-01: Unattended shift safety
+
+[`ShiftSafety.tla`](ShiftSafety.tla) checks the admission, decision and review
+boundaries in [ADR-0004](../../adr/0004-unattended-shift-cordon-and-dag.md).
+TLC starts from five initial states. Three exercise the same atomic admission
+with different inputs: a changing Git DAG, a competing writer, or a hazardous
+host. The other two exercise a single question and a single review round.
+Restart and recovery can interleave in every case. This split bounds the search;
+it does not explore every combination of faults across the five cases.
+
+| Invariants | What TLC checks |
+|---|---|
+| `DagReadinessSafety` | B requires A. A spec edit can add a back edge. The grant pins both reconciled Git revisions, the human landing observation for A's revision, and its inclusion in B's base. An open or green PR is not a landing. Later ref edits do not update the grant. |
+| `WritePathDisjointness`, `AcceptedChangesWithinAuthorizedWriteSet` | A parked incumbent still holds `lib/mod` until reap. `lib` overlaps that reservation; `library` does not. The broker checks edits and both rename endpoints from the candidate tree against the grant. A builder may omit a path from its submission; the accepted diff still includes it. The invariants use explicit subtree sets rather than the broker's prefix predicate. |
+| `UnresolvedLaunchHazardSafety`, `CordonAdmissionSafety` | Reap and intent settlement each remove one hazard. Acknowledgement, manual cause clear, cooldown and restart do not settle either. Clearing a keyed cause preserves its neighbors. A cleared cause can recur, including after a fresh sample. Heavy work needs a fresh sample and no Heavy or All cause; a Browser-only cause does not block it. |
+| `DecisionDeadlineSafety`, `DecisionTerminalOutcomeUnique` | The answer handler tests the boot and monotonic tick in the terminal write. At the deadline it defaults and parks, even if the timer has not fired. Loss of continuity defaults an open question. Both handlers compete for one terminal outcome. The invariant checks the recorded terminal tick directly, independently of the handler’s cutoff. |
+| `DualSeatJoinSafety`, `BudgetConservation` | Draft CI and both frozen seats must pass on the same head, base and epoch. Narrowing the live policy cannot remove a seat. A change request can propose one causal rework operation per seat; at most one wins the epoch, and replay cannot debit twice. Every debit must match a change request from that seat on that exact candidate. |
+| `RestartRecoverySafety` | Restart invalidates admission authority and host telemetry while retaining the grant, cordon causes, terminal outcome and entire review round. In every case restart discards the previous sample. Recovery must read a fresh post-restart sample before it can restore admission authority. |
+
+The model takes canonical paths, forge observations, authenticated seat reports
+and clock samples as inputs. One host stands for a fixed host key, one tick for
+the deadline, and one rework ID per seat for competing causal operations. It
+does not check Git ancestry computation, path normalization, SQLite crash
+atomicity or supervisor authentication. The mutation registry in `check-tlc.sh`
+names the invariant expected to fail for each weakened guard or lost write.
+
+Pinned TLC v1.7.4 generated 111,082 states, found 10,515 distinct states and
+reached depth 12 with no violations. All 37 ShiftSafety mutations stopped on
+the expected invariant (exit 12).
+
+An independent `gpt-6.2-astra` (medium) review of `b5eeb73` requested changes
+to recovery observations, broker inputs, debit authorization, deadline checks
+and recurring cordons. The model and mutation registry now cover those five
+findings. A review of the revision and the `sol 6.2` challenge remain open.
 
 ## Known gaps
 

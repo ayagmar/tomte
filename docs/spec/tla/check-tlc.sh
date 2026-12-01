@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-check IntentJournal.tla and LaunchFencing.tla with a pinned TLC, then prove the safety
+# Model-check the registered modules with a pinned TLC, then prove the safety
 # invariants are not vacuous: removing each MUTATION-POINT guard must make
 # TLC report the named invariant violation. Exits non-zero on any surprise.
 #
@@ -28,11 +28,11 @@ echo "$TLA_SHA256  $jar" | sha256sum -c --quiet - \
 
 mkdir -p "$cache"
 work="$(mktemp -d "$cache/tomte-tlc.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'wait; rm -rf "$work"' EXIT
 
 # run_tlc <dir>: model-check the selected module; prints output, returns TLC's exit code.
 run_tlc() {
-  (cd "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+  (cd "$1" && java -XX:+UseParallelGC -Djava.io.tmpdir="$1" -cp "$jar" tlc2.TLC \
     -workers 1 -cleanup -metadir "$1/states" \
     -config "$module.cfg" "$module.tla" 2>&1)
 }
@@ -133,7 +133,11 @@ check_module() {
 }
 
 check_module IntentJournal "${MUTATIONS[@]}"
-check_module LaunchFencing \
+# These two suites share neither inputs nor scratch space. Buffer the launch
+# suite's output so its counterexamples stay together in the combined log.
+check_launch_fencing() (
+  overall_fail=0
+  check_module LaunchFencing \
   'unique-admission|ReplacementUniqueness|d' \
   'fresh-head|StaleEvidenceExclusion|d' \
   'fresh-base|StaleEvidenceExclusion|d' \
@@ -150,6 +154,52 @@ check_module LaunchFencing \
   'report-fence|RestartSafety|d' \
   "revoke-fence|RestartSafety|s/fence' = {}/UNCHANGED fence/"
 
+  exit "$overall_fail"
+)
+check_launch_fencing >"$work/launch.log" 2>&1 &
+launch_pid=$!
+
+check_module ShiftSafety \
+  'pinned-index|DagReadinessSafety|d' \
+  'present-refs|DagReadinessSafety|d' \
+  'acyclic|DagReadinessSafety|d' \
+  'human-landed|DagReadinessSafety|d' \
+  'landed-revision|DagReadinessSafety|d' \
+  'prerequisite-base|DagReadinessSafety|d' \
+  'reserve-disjoint|WritePathDisjointness|d' \
+  'tree-edits|AcceptedChangesWithinAuthorizedWriteSet|s/tree.edits/submitted/' \
+  'rename-source|AcceptedChangesWithinAuthorizedWriteSet|d' \
+  'rename-destination|AcceptedChangesWithinAuthorizedWriteSet|d' \
+  'confirmed-reap|UnresolvedLaunchHazardSafety|d' \
+  'settled-intent|UnresolvedLaunchHazardSafety|d' \
+  'acknowledge-only|UnresolvedLaunchHazardSafety|s/!.hazards = host.hazards/!.hazards = {}/' \
+  'durable-hazards|UnresolvedLaunchHazardSafety|s/!.hazards = host.hazards/!.hazards = {}/' \
+  'assert-cause|CordonAdmissionSafety|s/host.causes .* {k}/host.causes/' \
+  'clear-one|CordonAdmissionSafety|s/host.causes .* {k}/{}/' \
+  'healthy-cooldown|CordonAdmissionSafety|s/host.sample = "fresh"/TRUE/' \
+  'all-causes|CordonAdmissionSafety|d' \
+  'fresh-sample|CordonAdmissionSafety|d' \
+  'inclusive-deadline|DecisionDeadlineSafety|s/c.tick < d.tick/c.tick <= d.tick/' \
+  'timely-answer|DecisionDeadlineSafety|s/InTime(question.now, question.deadline)/TRUE/' \
+  'discontinuity-default|DecisionDeadlineSafety|s/Default(q)/q/' \
+  'timer-terminal-cas|DecisionTerminalOutcomeUnique|s/question.outcomes = {}/TRUE/' \
+  'timer-due|DecisionDeadlineSafety|d' \
+  'atomic-park|DecisionDeadlineSafety|s/!.parked = TRUE/!.parked = FALSE/' \
+  'terminal-cas|DecisionTerminalOutcomeUnique|s/question.outcomes = {}/TRUE/' \
+  'draft-ci|DualSeatJoinSafety|d' \
+  'complete-round|DualSeatJoinSafety|s/round.frozen/round.policy/' \
+  'verdict-pass|DualSeatJoinSafety|d' \
+  'exact-review|DualSeatJoinSafety|d' \
+  'causal-verdict|BudgetConservation|d' \
+  'one-rework|BudgetConservation|d' \
+  'replay-debit|BudgetConservation|s/IF <<l,Candidate>> .* ELSE @ + 1/@ + 1/' \
+  'invalidate-sample|RestartRecoverySafety|s/!.sample = "missing"/!.sample = host.sample/' \
+  'observe-before-recovery|RestartRecoverySafety|d' \
+  'restore-round|RestartRecoverySafety|s/= round /= EmptyRound /' \
+  'recover-first|RestartRecoverySafety|d'
+
+if ! wait "$launch_pid"; then overall_fail=1; fi
+cat "$work/launch.log"
 echo
 if [[ $overall_fail -ne 0 ]]; then echo "RESULT: FAIL"; exit 1; fi
 echo "RESULT: OK"
