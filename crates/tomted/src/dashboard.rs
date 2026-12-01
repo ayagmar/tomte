@@ -176,7 +176,7 @@ fn start_with(
     crate::daemon::log(&format!("dashboard: http://{}", dashboard.address));
     Ok(dashboard)
 }
-const SECURITY: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nConnection: close\r\n";
+const SECURITY: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nConnection: close\r\n";
 fn response(mut s: &TcpStream, status: &str, kind: &str, data: &[u8]) -> io::Result<()> {
     write!(
         s,
