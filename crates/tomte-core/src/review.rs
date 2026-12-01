@@ -1,8 +1,8 @@
 //! Review rounds and single-admission barrier for a candidate epoch.
 
 use crate::attempt::{Attempt, AttemptState};
-use crate::change::{Change, ChangeEvent, ChangeRefusal};
-use crate::evidence::{EvidenceBinding, EvidenceRecord, JoinVerdict, compile_join};
+use crate::change::{Change, ChangeEvent, ChangeRefusal, ChangeState};
+use crate::evidence::{CiLane, EvidenceBinding, EvidenceRecord, JoinVerdict, compile_join};
 use crate::fence::FenceTable;
 use crate::ids::{BranchName, Oid, OpId, RefValue};
 use crate::intent::{AppliedBasis, Intent, IntentState, IntentTarget};
@@ -53,10 +53,15 @@ impl ReplacementAdmission {
     pub fn can_dispatch(
         &self,
         change: &Change,
+        proposed: &Intent,
         permits: &ResourcePermitTable,
         intents: &[Intent],
     ) -> bool {
-        EvidenceBinding::current(change).as_ref() == Some(&self.binding)
+        matches!(proposed.state(), IntentState::Pending)
+            && proposed.op_id() == &self.op_id
+            && matches!(proposed.target(), IntentTarget::RemotePush { repo, branch, expected_remote_old: RefValue::At(old), .. }
+                if repo == &self.binding.repo && branch == &self.branch && old == &self.expected_remote_old)
+            && EvidenceBinding::current(change).as_ref() == Some(&self.binding)
             && permits.drained(&self.obsolete)
             && intents
                 .iter()
@@ -71,6 +76,7 @@ pub enum RoundParkReason {
     VetoedPathTouched,
     ReplacementRejected,
     ReplacementOwnerResolved,
+    StaleAdmission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +115,7 @@ pub enum RoundRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoundEvent<'a> {
     JoinPassed {
-        ci: &'a EvidenceRecord,
+        ci: &'a CiLane,
         review: &'a EvidenceRecord,
     },
     ReplacementRejected {
@@ -162,7 +168,7 @@ impl ReviewRound {
                 if !view
                     .attempt
                     .budget()
-                    .accepted(&BudgetEvent::ReworkAccepted(op_id))
+                    .accepted(&BudgetEvent::ReworkAccepted(self.binding.epoch, op_id))
                 {
                     return Err(RoundRefusal::WrongOperation);
                 }
@@ -219,17 +225,19 @@ impl ReviewRound {
             next.state = ReviewRoundState::Parked(RoundParkReason::RoundBudgetExhausted);
             return Ok((next, view.attempt.clone()));
         }
-        if view
-            .attempt
-            .budget()
-            .accepted(&BudgetEvent::ReworkAccepted(op_id.clone()))
-            || view.intents.iter().any(|i| i.op_id() == &op_id)
+        if view.attempt.budget().accepted(&BudgetEvent::ReworkAccepted(
+            self.binding.epoch,
+            op_id.clone(),
+        )) || view.intents.iter().any(|i| i.op_id() == &op_id)
         {
             return Err(RoundRefusal::WrongOperation);
         }
         let attempt = view
             .attempt
-            .accept_budget(&BudgetEvent::ReworkAccepted(op_id.clone()))
+            .accept_budget(&BudgetEvent::ReworkAccepted(
+                self.binding.epoch,
+                op_id.clone(),
+            ))
             .map_err(|e| match e {
                 crate::attempt::BudgetAcceptanceRefusal::Budget(b) => RoundRefusal::Budget(b),
                 crate::attempt::BudgetAcceptanceRefusal::Inactive => RoundRefusal::AttemptNotActive,
@@ -325,10 +333,36 @@ impl ReviewRound {
             ) => {
                 return Err(RoundRefusal::WrongOperation);
             }
-            (
-                ReviewRoundState::ReplacementAdmitted(_),
-                RoundEvent::JoinPassed { .. } | RoundEvent::BaseMoved,
-            )
+            (ReviewRoundState::ReplacementAdmitted(a), RoundEvent::BaseMoved) => {
+                // A head poll can arrive before the base poll and the settled push.
+                // In either case the original candidate is retained until the
+                // replacement proof is consumed.
+                let candidate = match change.state() {
+                    ChangeState::OpenPrepared(candidate) => candidate,
+                    ChangeState::StaleSuperseded { candidate, .. }
+                        if candidate.target_base_oid != a.binding.base_oid =>
+                    {
+                        candidate
+                    }
+                    ChangeState::Drafting
+                    | ChangeState::StaleSuperseded { .. }
+                    | ChangeState::LandedMatchingCandidate { .. }
+                    | ChangeState::LandedModifiedExternally { .. }
+                    | ChangeState::ClosedUnmerged(_) => return Err(RoundRefusal::StaleCandidate),
+                };
+                if candidate.repo != a.binding.repo
+                    || candidate.pr_number != a.binding.pr_number
+                    || candidate.pr_head_oid != a.binding.head_oid
+                    || change.epoch() <= a.binding.epoch
+                {
+                    return Err(RoundRefusal::StaleCandidate);
+                }
+                if intents.iter().any(|i| !i.state().is_terminal()) {
+                    return Err(RoundRefusal::UnresolvedIntent);
+                }
+                ReviewRoundState::Parked(RoundParkReason::StaleAdmission)
+            }
+            (ReviewRoundState::ReplacementAdmitted(_), RoundEvent::JoinPassed { .. })
             | (
                 ReviewRoundState::Passed,
                 RoundEvent::JoinPassed { .. }
@@ -367,7 +401,12 @@ impl ReviewRound {
         if &admission.op_id != push.op_id() {
             return Err(RoundRefusal::WrongOperation);
         }
-        if !self.current(change) {
+        let already_observed = matches!(change.state(), ChangeState::StaleSuperseded { candidate, observed_head }
+            if candidate.repo == self.binding.repo && candidate.pr_number == self.binding.pr_number
+                && candidate.pr_head_oid == self.binding.head_oid && candidate.target_base_oid == self.binding.base_oid
+                && self.binding.epoch.0.checked_add(1) == Some(change.epoch().0)
+                && matches!(push.target(), IntentTarget::RemotePush { candidate, .. } if candidate == observed_head));
+        if !self.current(change) && !already_observed {
             return Err(RoundRefusal::StaleCandidate);
         }
         if !permits.drained(&admission.obsolete) {
@@ -426,6 +465,7 @@ impl ReviewRound {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ReworkView<'a> {
     pub change: &'a Change,
     pub attempt: &'a Attempt,
@@ -433,6 +473,6 @@ pub struct ReworkView<'a> {
     pub permits: &'a ResourcePermitTable,
     /// Every owned registered Launch, including terminal but unconfirmed reaps.
     pub launches: &'a [Launch],
-    pub ci: Option<&'a EvidenceRecord>,
+    pub ci: Option<&'a CiLane>,
     pub review: Option<&'a EvidenceRecord>,
 }

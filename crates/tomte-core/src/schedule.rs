@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
+use crate::change::CandidateEpoch;
 use crate::fence::FenceTable;
 use crate::ids::{AttemptId, Generation, LaunchId, ObservedAt, OpId};
 
@@ -11,19 +12,20 @@ pub struct AttemptBudget {
     max_launches: usize,
     max_rework_rounds: usize,
     launches: BTreeSet<LaunchId>,
-    reworks: BTreeSet<OpId>,
+    reworks: BTreeMap<CandidateEpoch, OpId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetEvent {
     LaunchAccepted(LaunchId),
-    ReworkAccepted(OpId),
+    ReworkAccepted(CandidateEpoch, OpId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetRefusal {
     LaunchBudgetExhausted,
     ReworkBudgetExhausted,
+    ReworkAlreadyAdmitted,
 }
 
 impl AttemptBudget {
@@ -32,7 +34,7 @@ impl AttemptBudget {
             max_launches,
             max_rework_rounds,
             launches: BTreeSet::new(),
-            reworks: BTreeSet::new(),
+            reworks: BTreeMap::new(),
         }
     }
     pub fn launches_used(&self) -> usize {
@@ -50,8 +52,11 @@ impl AttemptBudget {
     pub fn accepted(&self, event: &BudgetEvent) -> bool {
         match event {
             BudgetEvent::LaunchAccepted(id) => self.launches.contains(id),
-            BudgetEvent::ReworkAccepted(id) => self.reworks.contains(id),
+            BudgetEvent::ReworkAccepted(epoch, id) => self.reworks.get(epoch) == Some(id),
         }
+    }
+    pub fn rework_accepted(&self, id: &OpId) -> bool {
+        self.reworks.values().any(|op| op == id)
     }
     pub fn apply(&self, event: &BudgetEvent) -> Result<Self, BudgetRefusal> {
         if self.accepted(event) {
@@ -65,11 +70,14 @@ impl AttemptBudget {
                 }
                 next.launches.insert(id.clone());
             }
-            BudgetEvent::ReworkAccepted(id) => {
+            BudgetEvent::ReworkAccepted(epoch, id) => {
+                if self.reworks.contains_key(epoch) || self.rework_accepted(id) {
+                    return Err(BudgetRefusal::ReworkAlreadyAdmitted);
+                }
                 if self.remaining_reworks() == 0 {
                     return Err(BudgetRefusal::ReworkBudgetExhausted);
                 }
-                next.reworks.insert(id.clone());
+                next.reworks.insert(*epoch, id.clone());
             }
         }
         Ok(next)
@@ -260,7 +268,6 @@ pub struct WorkId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaitEntry {
     since: ObservedAt,
-    last_reconcile: Option<ObservedAt>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -274,37 +281,51 @@ enum ReconcileTurn {
 pub struct WaitLedger {
     entries: BTreeMap<WorkId, WaitEntry>,
     high_water: u64,
+    last_tick: Option<u64>,
+    logical_tick: u128,
+    last_reconcile: BTreeMap<WorkId, u128>,
     turn: ReconcileTurn,
 }
 
 impl WaitLedger {
+    fn observe_tick(&mut self, now: ObservedAt) {
+        let delta = match self.last_tick {
+            Some(last) if now.0 >= last && now.0 != u64::MAX => now.0.saturating_sub(last),
+            Some(last) if now.0 > last => now.0.saturating_sub(last),
+            Some(_) => 1,
+            None => 0,
+        };
+        self.logical_tick = self.logical_tick.saturating_add(u128::from(delta));
+        self.last_tick = Some(now.0);
+        self.high_water = self.high_water.max(now.0);
+    }
+
     /// Duplicate eligibility reports do not reset wait age. Backward ticks
     /// cannot move the effective clock backward or invent earlier start times.
     pub fn eligible(&mut self, id: WorkId, now: ObservedAt) {
-        self.high_water = self.high_water.max(now.0);
+        self.observe_tick(now);
         self.entries.entry(id).or_insert(WaitEntry {
             since: ObservedAt(self.high_water),
-            last_reconcile: None,
         });
     }
     pub fn ineligible(&mut self, id: &WorkId) {
         self.entries.remove(id);
     }
     pub fn reconciled(&mut self, id: &WorkId, now: ObservedAt) {
-        self.high_water = self.high_water.max(now.0);
-        if id.class == WorkClass::Reconcile
-            && let Some(entry) = self.entries.get_mut(id)
-        {
-            entry.last_reconcile = Some(ObservedAt(self.high_water));
+        self.observe_tick(now);
+        if id.class == WorkClass::Reconcile {
+            self.last_reconcile.insert(id.clone(), self.logical_tick);
             self.turn = ReconcileTurn::YieldToWork;
         }
     }
     /// Dispatch of eligible non-reconciliation work clears the fairness yield.
     pub fn dispatched(&mut self, id: &WorkId, now: ObservedAt) {
-        self.high_water = self.high_water.max(now.0);
         if id.class == WorkClass::Reconcile {
-            self.reconciled(id, now);
+            if self.entries.contains_key(id) {
+                self.reconciled(id, now);
+            }
         } else if self.entries.contains_key(id) {
+            self.observe_tick(now);
             self.turn = ReconcileTurn::Due;
             self.ineligible(id);
         }
@@ -325,8 +346,13 @@ fn priority(class: WorkClass) -> u8 {
 
 /// The ledger holds eligible work only. Reconciliation dispatch must be
 /// recorded before running the next ranking; its cooldown frees other lanes.
-pub fn rank_finish_first(ledger: &WaitLedger, now: ObservedAt, cadence: NonZeroU64) -> Vec<WorkId> {
-    let now = ledger.high_water.max(now.0);
+pub fn rank_finish_first(
+    ledger: &mut WaitLedger,
+    now: ObservedAt,
+    cadence: NonZeroU64,
+) -> Vec<WorkId> {
+    ledger.observe_tick(now);
+    let now = ledger.logical_tick;
     let yield_to_work = ledger.turn == ReconcileTurn::YieldToWork
         && ledger
             .entries
@@ -335,23 +361,24 @@ pub fn rank_finish_first(ledger: &WaitLedger, now: ObservedAt, cadence: NonZeroU
     let mut work: Vec<_> = ledger
         .entries
         .iter()
-        .filter(|(id, entry)| {
+        .filter(|(id, _)| {
             id.class != WorkClass::Reconcile
                 || (!yield_to_work
-                    && entry
+                    && ledger
                         .last_reconcile
-                        .is_none_or(|last| now.saturating_sub(last.0) >= cadence.get()))
+                        .get(id)
+                        .is_none_or(|last| now.saturating_sub(*last) >= u128::from(cadence.get())))
         })
         .collect();
     work.sort_by_key(|(id, entry)| {
         (
             priority(id.class),
             match id.class {
-                WorkClass::Reconcile => entry.last_reconcile.unwrap_or(entry.since),
+                WorkClass::Reconcile => ledger.last_reconcile.get(id).copied(),
                 WorkClass::Rework
                 | WorkClass::ScopedRecheck
                 | WorkClass::RoundOneReview
-                | WorkClass::Ready => entry.since,
+                | WorkClass::Ready => Some(u128::from(entry.since.0)),
             },
             *id,
         )

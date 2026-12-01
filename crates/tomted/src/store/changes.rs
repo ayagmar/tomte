@@ -381,6 +381,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frozen_s1_event_rows_decode() {
+        let rows = [
+            r#"{"kind":"pr_created","candidate":{"repo":"owner/repo","pr_number":7,"pr_head_oid":"1111111111111111111111111111111111111111","tree_oid":"2222222222222222222222222222222222222222","target_ref":"refs/heads/main","target_base_oid":"3333333333333333333333333333333333333333","metadata_hash":"m1"}}"#,
+            r#"{"kind":"head_moved","head":"4444444444444444444444444444444444444444"}"#,
+            r#"{"kind":"landing_observed","landing":{"repo":"owner/repo","pr_number":7,"target_ref":"refs/heads/main","merged_pr_head_oid":"4444444444444444444444444444444444444444","landed_sha":"5555555555555555555555555555555555555555","observed_at":42}}"#,
+            r#"{"kind":"closed"}"#,
+        ];
+        for row in rows {
+            assert_eq!(encode(&decode(row).unwrap()), row);
+        }
+    }
+
+    #[test]
     fn s2_events_round_trip_without_changing_the_s1_creation_encoding() {
         let candidate = CandidateEvaluated {
             repo: Repo::new("owner/repo").unwrap(),

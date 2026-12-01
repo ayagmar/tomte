@@ -672,7 +672,7 @@ impl Why {
             JoinVerdict::RoundParked => (
                 "EvidenceBlocked",
                 Consumer::Owner,
-                vec![Wake::Owner(OwnerAction::Park)],
+                vec![Wake::Owner(OwnerAction::InvestigateIncident)],
             ),
             JoinVerdict::StaleEvidenceExclusion
             | JoinVerdict::MissingEvidence
@@ -1125,6 +1125,7 @@ impl fmt::Display for Reason {
             Self::BudgetBlocked(reason) => f.write_str(match reason {
                 BudgetRefusal::LaunchBudgetExhausted => "durable launch budget exhausted",
                 BudgetRefusal::ReworkBudgetExhausted => "durable rework budget exhausted",
+                BudgetRefusal::ReworkAlreadyAdmitted => "rework already admitted for epoch or operation",
             }),
             Self::PermitBlocked(reason) => f.write_str(match reason {
                 PermitRefusal::OccupancyUnknown => "restart occupancy must be reconciled before admission",
@@ -1150,6 +1151,7 @@ fn round_park_reason(reason: RoundParkReason) -> &'static str {
         RoundParkReason::ScopeExpanded => "rework expanded beyond the recheck scope",
         RoundParkReason::VetoedPathTouched => "rework touched a vetoed path",
         RoundParkReason::ReplacementRejected => "replacement push rejected",
+        RoundParkReason::StaleAdmission => "replacement admission binding is stale",
         RoundParkReason::ReplacementOwnerResolved => {
             "owner resolved replacement; no authoritative replacement proof"
         }

@@ -28,6 +28,7 @@ fn timed_out(op: &str, target: IntentTarget) -> Intent {
 
 fn view<'a>(launches: &'a [Launch], intents: &'a [Intent], change: &'a Change) -> AttemptView<'a> {
     AttemptView {
+        review_round: None,
         launches,
         intents,
         change,

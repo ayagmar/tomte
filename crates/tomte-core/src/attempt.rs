@@ -18,7 +18,7 @@ use crate::change::{CandidateEvaluated, Change, ChangeState};
 use crate::ids::{AttemptId, BranchName, LaunchId, Oid, PrNumber, RefValue, Repo};
 use crate::intent::{AppliedBasis, Intent, IntentState, IntentTarget, OwnerDecision};
 use crate::launch::Launch;
-use crate::review::RoundParkReason;
+use crate::review::{ReviewRound, ReviewRoundState, RoundParkReason};
 use crate::schedule::{AttemptBudget, BudgetEvent, BudgetRefusal};
 
 /// Why an Attempt is parked. Resuming requires acknowledging the reason.
@@ -146,6 +146,7 @@ pub enum AttemptRefusal {
     ParkReasonNotAcknowledged,
     /// No authoritative push binds the old prepared head to the new one.
     ReplacementNotBound,
+    ReviewRoundNotParked,
 }
 
 /// The owned entities an Attempt's guards read.
@@ -157,6 +158,8 @@ pub struct AttemptView<'a> {
     pub intents: &'a [Intent],
     /// The Attempt's Change.
     pub change: &'a Change,
+    /// Authoritative owned review round, if one exists.
+    pub review_round: Option<&'a ReviewRound>,
 }
 
 /// Which kind of candidate intent.
@@ -230,6 +233,17 @@ impl BindingError {
 }
 
 impl AttemptView<'_> {
+    fn review_round_parked(&self, reason: RoundParkReason) -> bool {
+        self.review_round.is_some_and(|round| {
+            round.state() == &ReviewRoundState::Parked(reason)
+                && self.change.state().candidate().is_some_and(|candidate| {
+                    candidate.repo == round.binding().repo
+                        && candidate.pr_number == round.binding().pr_number
+                        && candidate.pr_head_oid == round.binding().head_oid
+                })
+        })
+    }
+
     /// Owned Launches not yet terminal, in id order.
     pub fn live_launches(&self) -> Vec<&Launch> {
         let mut live: Vec<&Launch> = self
@@ -440,6 +454,9 @@ impl Attempt {
                     park_or_drain(view, ParkReason::OwnerParked, &mut effects)
                 }
                 AttemptEvent::ReviewRoundParked(reason) => {
+                    if !view.review_round_parked(reason) {
+                        return Err(AttemptRefusal::ReviewRoundNotParked);
+                    }
                     park_or_drain(view, ParkReason::ReviewRound(reason), &mut effects)
                 }
                 AttemptEvent::IncidentRaised => {
@@ -537,9 +554,7 @@ impl Attempt {
                             .map_err(AttemptRefusal::CandidateNotBound)?;
                         if candidate.repo != bound.repo
                             || candidate.pr_number != bound.pr
-                            || !self
-                                .budget
-                                .accepted(&BudgetEvent::ReworkAccepted(push.op_id().clone()))
+                            || !self.budget.rework_accepted(push.op_id())
                             || !matches!(
                                 push.state(),
                                 IntentState::ObservedApplied(
@@ -589,6 +604,9 @@ impl Attempt {
                     next
                 }
                 AttemptEvent::ReviewRoundParked(reason) => {
+                    if !view.review_round_parked(reason) {
+                        return Err(AttemptRefusal::ReviewRoundNotParked);
+                    }
                     park_or_drain(view, ParkReason::ReviewRound(reason), &mut effects)
                 }
                 AttemptEvent::OwnerRequestedRework => {

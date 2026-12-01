@@ -7,7 +7,9 @@ use common::*;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
-use tomte_core::attempt::{Attempt, AttemptEvent, AttemptState, AttemptView, ParkReason};
+use tomte_core::attempt::{
+    Attempt, AttemptEvent, AttemptRefusal, AttemptState, AttemptView, ParkReason,
+};
 use tomte_core::change::{CandidateEpoch, Change, ChangeEvent, ChangeRefusal};
 use tomte_core::evidence::*;
 use tomte_core::fence::{Admission, FenceTable};
@@ -16,6 +18,7 @@ use tomte_core::intent::{Intent, IntentEvent, IntentTarget, SuccessEvidence};
 use tomte_core::launch::Launch;
 use tomte_core::review::*;
 use tomte_core::schedule::*;
+use tomte_core::why::{OwnerAction, Wake, Why};
 
 fn open() -> Change {
     Change::drafting()
@@ -56,6 +59,7 @@ fn prepared_attempt(change: &Change) -> (Attempt, Vec<Intent>) {
         .apply(
             AttemptEvent::CandidateSubmitted,
             &AttemptView {
+                review_round: None,
                 launches: &[],
                 intents: &intents,
                 change,
@@ -82,6 +86,7 @@ fn ci_observation(change: &Change) -> DraftCiObservation {
         binding,
         producer: "forge".into(),
         workflow: "ci".into(),
+        run_number: NonZeroU64::new(1),
         run_attempt: NonZeroU64::new(1),
         trusted_observer: true,
         leaves: BTreeMap::from([
@@ -89,6 +94,17 @@ fn ci_observation(change: &Change) -> DraftCiObservation {
             ("lint".into(), LeafVerdict::Passed),
         ]),
         gate: CiGate::Passed,
+    }
+}
+fn ci_lane(observation: DraftCiObservation) -> CiLane {
+    let mut lane = CiLane::new(observation.binding.clone(), policy());
+    lane.observe(&observation);
+    lane
+}
+fn sender(assignment: &ReviewAssignment) -> ScopeId {
+    ScopeId {
+        launch: assignment.launch_id.clone(),
+        generation: assignment.generation,
     }
 }
 fn assignments(change: &Change) -> (ReviewAssignment, ReviewAssignment, FenceTable) {
@@ -118,7 +134,12 @@ fn review(change: &Change, verdict: ReviewVerdict) -> EvidenceRecord {
         assignment: reviewer.clone(),
         verdict,
     }
-    .compile(&reviewer, &builder, &fences)
+    .compile(
+        &sender(&reviewer),
+        std::slice::from_ref(&reviewer),
+        &builder,
+        &fences,
+    )
 }
 fn replace_event() -> ChangeEvent {
     let mut new_candidate = candidate();
@@ -217,6 +238,37 @@ fn ci_requires_complete_authoritative_binding_and_distinguishes_draft_refusal() 
 }
 
 #[test]
+fn obsolete_ci_attempt_cannot_restore_a_pass() {
+    let change = open();
+    let round = ReviewRound::first(&change, RiskPolicy::Standard).unwrap();
+    let pass = ci_observation(&change);
+    let mut lane = ci_lane(pass.clone());
+    let review = review(&change, ReviewVerdict::Pass);
+    let permits = ResourcePermitTable::new(1, 1);
+    assert_eq!(
+        compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+        JoinVerdict::Ready
+    );
+    let mut failure = pass.clone();
+    failure.run_attempt = NonZeroU64::new(2);
+    failure.leaves.insert("test".into(), LeafVerdict::Failed);
+    lane.observe(&failure);
+    lane.observe(&pass);
+    assert_eq!(
+        compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+        JoinVerdict::CiBlocked(DraftCiVerdict::LeafFailure)
+    );
+    let mut new_run = pass.clone();
+    new_run.run_number = NonZeroU64::new(2);
+    lane.observe(&new_run);
+    lane.observe(&failure);
+    assert_eq!(
+        compile_join(&change, &round, Some(&lane), Some(&review), &[], &permits),
+        JoinVerdict::Ready
+    );
+}
+
+#[test]
 fn independent_review_checks_registered_seat_workspace_and_generation() {
     let change = open();
     let (builder, reviewer, mut fences) = assignments(&change);
@@ -225,35 +277,83 @@ fn independent_review_checks_registered_seat_workspace_and_generation() {
         verdict: ReviewVerdict::Pass,
     };
     assert_eq!(
-        obs.compile(&reviewer, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&reviewer),
+            std::slice::from_ref(&reviewer),
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::Pass)
     );
     obs.assignment.seat = SeatId(NonZeroU64::new(2).unwrap());
     assert_eq!(
-        obs.compile(&reviewer, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&reviewer),
+            std::slice::from_ref(&reviewer),
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::Unknown)
     );
-    obs.assignment = builder.clone();
+    obs.assignment = reviewer.clone();
     assert_eq!(
-        obs.compile(&reviewer, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&builder),
+            &[builder.clone(), reviewer.clone()],
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::BuilderClaim)
+    );
+    let mut foreign_builder = builder.clone();
+    foreign_builder.binding.epoch = CandidateEpoch(99);
+    assert_eq!(
+        obs.compile(
+            &sender(&reviewer),
+            std::slice::from_ref(&reviewer),
+            &foreign_builder,
+            &fences
+        )
+        .verdict(),
+        EvidenceVerdict::Review(ReviewVerdict::Unknown)
     );
     obs.assignment = reviewer.clone();
     obs.assignment.generation = Generation(2);
     assert_eq!(
-        obs.compile(&obs.assignment, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&obs.assignment),
+            std::slice::from_ref(&obs.assignment),
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::Unknown)
     );
     obs.assignment = reviewer.clone();
     obs.assignment.isolated_workspace = builder.isolated_workspace.clone();
     assert_eq!(
-        obs.compile(&obs.assignment, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&obs.assignment),
+            std::slice::from_ref(&obs.assignment),
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::Unknown)
     );
     obs.assignment = reviewer.clone();
     fences.fence(&reviewer.launch_id, reviewer.generation);
     assert_eq!(
-        obs.compile(&reviewer, &builder, &fences).verdict(),
+        obs.compile(
+            &sender(&reviewer),
+            std::slice::from_ref(&reviewer),
+            &builder,
+            &fences
+        )
+        .verdict(),
         EvidenceVerdict::Review(ReviewVerdict::Unknown)
     );
 }
@@ -261,7 +361,7 @@ fn independent_review_checks_registered_seat_workspace_and_generation() {
 #[test]
 fn stale_and_unknown_join_exclusion_including_base_aba() {
     let change = open();
-    let mut ci = ci_observation(&change).compile(&policy());
+    let mut ci = ci_lane(ci_observation(&change));
     let rev = review(&change, ReviewVerdict::Pass);
     let round = ReviewRound::first(&change, RiskPolicy::Standard).unwrap();
     let permits = ResourcePermitTable::new(2, 1);
@@ -274,7 +374,7 @@ fn stale_and_unknown_join_exclusion_including_base_aba() {
         compile_join(&change, &round, Some(&ci), Some(&rev), &[unknown], &permits),
         JoinVerdict::UnknownOutcomeExclusion
     );
-    let builder_claim = EvidenceRecord::builder_claim(ci.binding().clone());
+    let builder_claim = EvidenceRecord::builder_claim(ci.current().unwrap().binding().clone());
     assert_ne!(
         compile_join(
             &change,
@@ -306,7 +406,7 @@ fn stale_and_unknown_join_exclusion_including_base_aba() {
     );
     ci.invalidate(&moved);
     ci.invalidate(&change);
-    assert_eq!(ci.status(), EvidenceStatus::Superseded);
+    assert_eq!(ci.current().unwrap().status(), EvidenceStatus::Superseded);
     let human = change
         .apply(&ChangeEvent::ForgeObservedHeadMoved(oid(42)))
         .unwrap();
@@ -338,7 +438,7 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
     permits.spawn(&old).unwrap();
     let mut ci_obs = ci_observation(&change);
     ci_obs.leaves.insert("test".into(), LeafVerdict::Failed);
-    let ci = ci_obs.compile(&policy());
+    let ci = ci_lane(ci_obs);
     let rev = review(&change, ReviewVerdict::Findings);
     let first = ReworkView {
         change: &change,
@@ -365,19 +465,35 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
         Err(RoundRefusal::Closed)
     );
     assert_eq!(charged.budget().reworks_used(), 1);
+    assert_eq!(
+        round.admit_rework(second, op(2), &mut fences),
+        Err(RoundRefusal::Budget(BudgetRefusal::ReworkAlreadyAdmitted))
+    );
     let ReviewRoundState::ReplacementAdmitted(a) = admitted.state() else {
         panic!("no admission")
     };
     assert_eq!(a.expected_remote_old, oid(CANDIDATE));
-    assert!(!a.can_dispatch(&change, &permits, &[]));
+    assert!(!a.can_dispatch(&change, &pending_push(op(1)), &permits, &[]));
     assert_ne!(
         fences.admit(&reviewer.launch_id, reviewer.generation),
         Admission::Admitted
     );
     permits.stop(&old).unwrap();
-    assert!(!a.can_dispatch(&change, &permits, &[]));
+    assert!(!a.can_dispatch(&change, &pending_push(op(1)), &permits, &[]));
     permits.confirm_gone(&old).unwrap();
-    assert!(a.can_dispatch(&change, &permits, &[]));
+    assert!(a.can_dispatch(&change, &pending_push(op(1)), &permits, &[]));
+    let wrong = Intent::new(
+        op(1),
+        IntentTarget::RemotePush {
+            remote: Remote::new("origin").unwrap(),
+            repo: candidate().repo,
+            branch: BranchName::new("tomte/tm-01").unwrap(),
+            expected_remote_old: at(42),
+            candidate: oid(3),
+        },
+        None,
+    );
+    assert!(!a.can_dispatch(&change, &wrong, &permits, &[]));
     let push = executing_push(op(1));
     let unknown = push.apply(&IntentEvent::TimedOut).unwrap();
     assert_eq!(
@@ -395,7 +511,32 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
             SuccessEvidence::PushExitedOk,
         ))
         .unwrap();
-    assert!(!a.can_dispatch(&change, &permits, std::slice::from_ref(&applied)));
+    assert!(!a.can_dispatch(
+        &change,
+        &pending_push(op(1)),
+        &permits,
+        std::slice::from_ref(&applied)
+    ));
+    let moved = change
+        .apply(&ChangeEvent::ForgeObservedBaseMoved {
+            new_base_oid: oid(42),
+        })
+        .unwrap();
+    assert!(!a.can_dispatch(&moved, &pending_push(op(1)), &permits, &[]));
+    assert_eq!(
+        admitted.apply(&RoundEvent::BaseMoved, &moved, &[unknown], &permits),
+        Err(RoundRefusal::UnresolvedIntent)
+    );
+    for settled in [&[][..], std::slice::from_ref(&applied)] {
+        let parked = admitted
+            .apply(&RoundEvent::BaseMoved, &moved, settled, &permits)
+            .unwrap();
+        assert_eq!(parked.binding(), admitted.binding());
+        assert_eq!(
+            parked.state(),
+            &ReviewRoundState::Parked(RoundParkReason::StaleAdmission)
+        );
+    }
     let (next, replaced) = admitted
         .replaced(
             &change,
@@ -406,6 +547,38 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
         )
         .unwrap();
     assert_eq!(replaced.epoch(), CandidateEpoch(2));
+    let poll_first = change
+        .apply(&ChangeEvent::ForgeObservedHeadMoved(oid(3)))
+        .unwrap();
+    assert_eq!(
+        admitted.replaced(
+            &poll_first,
+            &applied,
+            &replace_event(),
+            ScopeAssessment::WithinScope,
+            &permits
+        ),
+        Ok((next.clone(), replaced.clone()))
+    );
+    let human = change
+        .apply(&ChangeEvent::ForgeObservedHeadMoved(oid(42)))
+        .unwrap();
+    assert_eq!(
+        admitted.replaced(
+            &human,
+            &applied,
+            &replace_event(),
+            ScopeAssessment::WithinScope,
+            &permits
+        ),
+        Err(RoundRefusal::StaleCandidate)
+    );
+    assert_eq!(
+        replaced
+            .apply(&ChangeEvent::ForgeObservedHeadMoved(oid(3)))
+            .unwrap(),
+        replaced
+    );
     assert_eq!(next.kind(), RoundKind::ScopedRecheck);
     assert_eq!(
         compile_join(&replaced, &next, Some(&ci), Some(&rev), &[], &permits),
@@ -429,6 +602,7 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
             .apply(
                 AttemptEvent::ReviewRoundParked(reason),
                 &AttemptView {
+                    review_round: Some(&parked),
                     launches: &[],
                     intents: &[],
                     change: &new_change,
@@ -446,6 +620,7 @@ fn competing_failure_admission_is_unique_and_drain_precedes_replacement() {
         .apply(
             AttemptEvent::CandidateReplaced,
             &AttemptView {
+                review_round: None,
                 launches: &[],
                 intents: &intents,
                 change: &replaced,
@@ -506,10 +681,47 @@ fn low_risk_round_and_budget_do_not_reset_on_resume() {
     let reason = RoundParkReason::RoundBudgetExhausted;
     assert_eq!(parked.state(), &ReviewRoundState::Parked(reason));
     let view = AttemptView {
+        review_round: Some(&parked),
         launches: &[],
         intents: &intents,
         change: &change,
     };
+    for invalid in [None, Some(&round)] {
+        assert_eq!(
+            charged
+                .apply(
+                    AttemptEvent::ReviewRoundParked(reason),
+                    &AttemptView {
+                        review_round: invalid,
+                        ..view
+                    }
+                )
+                .unwrap_err(),
+            AttemptRefusal::ReviewRoundNotParked
+        );
+    }
+    assert_eq!(
+        charged
+            .apply(
+                AttemptEvent::ReviewRoundParked(RoundParkReason::ScopeExpanded),
+                &view
+            )
+            .unwrap_err(),
+        AttemptRefusal::ReviewRoundNotParked
+    );
+    let pending = pending_push(op(3));
+    assert_eq!(
+        compile_join(&change, &parked, None, None, &[pending], &permits),
+        JoinVerdict::ReplacementPending
+    );
+    assert_eq!(
+        compile_join(&change, &parked, None, None, &[], &permits),
+        JoinVerdict::RoundParked
+    );
+    assert_eq!(
+        Why::evidence_join(candidate().pr_number, JoinVerdict::RoundParked).wake,
+        vec![Wake::Owner(OwnerAction::InvestigateIncident)]
+    );
     let attempt = charged
         .apply(AttemptEvent::ReviewRoundParked(reason), &view)
         .unwrap()
@@ -557,7 +769,7 @@ fn finish_first_yields_to_other_work_even_if_reconciliation_is_always_due() {
     assert_eq!(ledger.wait_since(&recheck), Some(ObservedAt(3)));
     let cadence = NonZeroU64::new(10).unwrap();
     assert_eq!(
-        rank_finish_first(&ledger, ObservedAt(100), cadence),
+        rank_finish_first(&mut ledger, ObservedAt(100), cadence),
         vec![
             reconcile.clone(),
             recheck.clone(),
@@ -568,7 +780,7 @@ fn finish_first_yields_to_other_work_even_if_reconciliation_is_always_due() {
     );
     ledger.dispatched(&reconcile, ObservedAt(100));
     assert_eq!(
-        rank_finish_first(&ledger, ObservedAt(999), cadence),
+        rank_finish_first(&mut ledger, ObservedAt(999), cadence),
         vec![
             recheck.clone(),
             rework.clone(),
@@ -578,8 +790,24 @@ fn finish_first_yields_to_other_work_even_if_reconciliation_is_always_due() {
     );
     ledger.dispatched(&recheck, ObservedAt(999));
     assert_eq!(
-        rank_finish_first(&ledger, ObservedAt(10), cadence),
+        rank_finish_first(&mut ledger, ObservedAt(10), cadence),
         vec![reconcile, rework, review, ready]
+    );
+}
+
+#[test]
+fn reconciliation_cooldown_survives_eligibility_churn_and_clock_rollback() {
+    let mut ledger = WaitLedger::default();
+    let id = work(0, WorkClass::Reconcile);
+    let cadence = NonZeroU64::new(10).unwrap();
+    ledger.eligible(id.clone(), ObservedAt(u64::MAX));
+    ledger.reconciled(&id, ObservedAt(u64::MAX));
+    ledger.ineligible(&id);
+    ledger.eligible(id.clone(), ObservedAt(0));
+    assert!(rank_finish_first(&mut ledger, ObservedAt(1), cadence).is_empty());
+    assert_eq!(
+        rank_finish_first(&mut ledger, ObservedAt(10), cadence),
+        vec![id]
     );
 }
 
@@ -590,7 +818,7 @@ proptest! {
         let mut budget = AttemptBudget::new(3, 2);
         let mut launches = BTreeSet::new(); let mut reworks = BTreeSet::new();
         for (launch, n) in actions {
-            let event = if launch { BudgetEvent::LaunchAccepted(scope(n).launch) } else { BudgetEvent::ReworkAccepted(op(n)) };
+            let event = if launch { BudgetEvent::LaunchAccepted(scope(n).launch) } else { BudgetEvent::ReworkAccepted(CandidateEpoch(u64::from(n)), op(n)) };
             let expected = if launch { launches.contains(&n) || launches.len() < 3 } else { reworks.contains(&n) || reworks.len() < 2 };
             let next = budget.apply(&event);
             prop_assert_eq!(next.is_ok(), expected);
@@ -626,7 +854,7 @@ proptest! {
         let (mut attempt, initial_intents) = prepared_attempt(&change);
         let mut round = ReviewRound::first(&change, RiskPolicy::Standard).unwrap();
         let rev = review(&change, ReviewVerdict::Findings);
-        let ci = ci_observation(&change).compile(&policy());
+        let ci = ci_lane(ci_observation(&change));
         let pass = review(&change, ReviewVerdict::Pass);
         let mut intents = initial_intents;
         let mut permits = ResourcePermitTable::new(2, 1);
@@ -652,7 +880,7 @@ proptest! {
                 3 => { let _ = permits.confirm_live(&old); }
                 4 => { permits.confirm_gone(&old).unwrap(); }
                 5 => {
-                    if let ReviewRoundState::ReplacementAdmitted(a) = round.state() && a.can_dispatch(&change, &permits, &intents) {
+                    if let ReviewRoundState::ReplacementAdmitted(a) = round.state() && a.can_dispatch(&change, &pending_push(a.op_id.clone()), &permits, &intents) {
                         prop_assert_eq!(permits.occupancy(&old), Some(Occupancy::Gone));
                         intents.push(executing_push(a.op_id.clone()).apply(&IntentEvent::TimedOut).unwrap());
                     }
@@ -681,13 +909,13 @@ proptest! {
             ledger.eligible(younger.clone(), ObservedAt(tick)); ledger.eligible(older.clone(), ObservedAt(tick));
             prop_assert_eq!(ledger.wait_since(&older), Some(ObservedAt(100)));
             prop_assert_eq!(ledger.wait_since(&younger), Some(ObservedAt(200)));
-            prop_assert_eq!(rank_finish_first(&ledger, ObservedAt(tick), NonZeroU64::MIN), vec![older.clone(), younger.clone()]);
+            prop_assert_eq!(rank_finish_first(&mut ledger, ObservedAt(tick), NonZeroU64::MIN), vec![older.clone(), younger.clone()]);
         }
     }
 
     #[test]
     fn stale_evidence_never_reanimates_after_ref_motion(moves in prop::collection::vec((any::<bool>(), any::<u8>()), 1..50)) {
-        let initial = open(); let ci = ci_observation(&initial).compile(&policy()); let rev = review(&initial, ReviewVerdict::Pass);
+        let initial = open(); let ci = ci_lane(ci_observation(&initial)); let rev = review(&initial, ReviewVerdict::Pass);
         let round = ReviewRound::first(&initial, RiskPolicy::Standard).unwrap(); let permits = ResourcePermitTable::new(2, 1);
         let mut current = initial.clone();
         for (base, n) in moves {

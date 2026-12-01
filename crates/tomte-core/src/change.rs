@@ -252,7 +252,8 @@ impl Change {
                 }
             }
             (
-                ChangeState::OpenPrepared(candidate),
+                ChangeState::OpenPrepared(candidate)
+                | ChangeState::StaleSuperseded { candidate, .. },
                 ChangeEvent::CandidateReplaced {
                     new_candidate,
                     expected_old_oid,
@@ -271,11 +272,19 @@ impl Change {
                 if candidate.pr_head_oid == new_candidate.pr_head_oid {
                     return Err(ChangeRefusal::CandidateImmutable);
                 }
-                advance = true;
+                match &self.state {
+                    ChangeState::StaleSuperseded { observed_head, .. } => {
+                        if observed_head != &new_candidate.pr_head_oid {
+                            return Err(ChangeRefusal::ExpectedOldMismatch);
+                        }
+                    }
+                    ChangeState::OpenPrepared(_) => advance = true,
+                    ChangeState::Drafting
+                    | ChangeState::LandedMatchingCandidate { .. }
+                    | ChangeState::LandedModifiedExternally { .. }
+                    | ChangeState::ClosedUnmerged(_) => return Err(ChangeRefusal::NotValidInState),
+                }
                 ChangeState::OpenPrepared(new_candidate.clone())
-            }
-            (ChangeState::StaleSuperseded { .. }, ChangeEvent::CandidateReplaced { .. }) => {
-                return Err(ChangeRefusal::ExpectedOldMismatch);
             }
             (
                 ChangeState::OpenPrepared(candidate)

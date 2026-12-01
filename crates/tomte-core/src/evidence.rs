@@ -93,6 +93,7 @@ pub struct DraftCiObservation {
     pub tested: TestedPair,
     pub producer: String,
     pub workflow: String,
+    pub run_number: Option<NonZeroU64>,
     pub run_attempt: Option<NonZeroU64>,
     pub trusted_observer: bool,
     pub leaves: BTreeMap<String, LeafVerdict>,
@@ -114,6 +115,7 @@ impl DraftCiObservation {
             || !self.tested.matches(&self.binding)
             || self.producer != policy.producer
             || self.workflow != policy.workflow
+            || self.run_number.is_none()
             || self.run_attempt.is_none()
             || policy.producer.is_empty()
             || policy.workflow.is_empty()
@@ -145,6 +147,7 @@ impl DraftCiObservation {
             EvidenceSource::DraftCi {
                 producer: self.producer.clone(),
                 workflow: self.workflow.clone(),
+                run_number: self.run_number,
                 run_attempt: self.run_attempt,
             },
         )
@@ -188,14 +191,20 @@ impl ReviewObservation {
     /// The assignments are registered by the supervisor, not taken from the report.
     pub fn compile(
         &self,
-        registered: &ReviewAssignment,
+        sender: &crate::schedule::ScopeId,
+        assignments: &[ReviewAssignment],
         builder: &ReviewAssignment,
         fences: &FenceTable,
     ) -> EvidenceRecord {
         let r = &self.assignment;
-        let verdict = if r.role == ReviewRole::Builder || r.launch_id == builder.launch_id {
+        let mut registered = assignments
+            .iter()
+            .filter(|a| a.launch_id == sender.launch && a.generation == sender.generation);
+        let verdict = if sender.launch == builder.launch_id {
             ReviewVerdict::BuilderClaim
-        } else if r != registered
+        } else if registered.next() != Some(r)
+            || registered.next().is_some()
+            || builder.binding != r.binding
             || r.role != ReviewRole::Reviewer
             || builder.role != ReviewRole::Builder
             || builder.isolated_workspace.is_empty()
@@ -211,8 +220,8 @@ impl ReviewObservation {
             r.binding.clone(),
             EvidenceVerdict::Review(verdict),
             EvidenceSource::Review {
-                launch_id: r.launch_id.clone(),
-                generation: r.generation,
+                launch_id: sender.launch.clone(),
+                generation: sender.generation,
                 seat: r.seat.clone(),
             },
         )
@@ -237,6 +246,7 @@ pub enum EvidenceSource {
     DraftCi {
         producer: String,
         workflow: String,
+        run_number: Option<NonZeroU64>,
         run_attempt: Option<NonZeroU64>,
     },
     Review {
@@ -293,6 +303,70 @@ impl EvidenceRecord {
     }
 }
 
+/// Current CI lane for one binding and policy. Persist the projection, not a
+/// caller-selected historical pass. Run numbers are authoritative workflow run
+/// sequence numbers; attempts order reruns of the same run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiLane {
+    binding: EvidenceBinding,
+    policy: DraftCiPolicy,
+    current: Option<EvidenceRecord>,
+}
+
+impl CiLane {
+    pub fn new(binding: EvidenceBinding, policy: DraftCiPolicy) -> Self {
+        Self {
+            binding,
+            policy,
+            current: None,
+        }
+    }
+    pub fn observe(&mut self, observation: &DraftCiObservation) {
+        let policy = &self.policy;
+        if observation.binding != self.binding
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|record| record.status() == EvidenceStatus::Superseded)
+            || !observation.trusted_observer
+            || observation.producer != policy.producer
+            || observation.workflow != policy.workflow
+        {
+            return;
+        }
+        let Some(key) = observation.run_number.zip(observation.run_attempt) else {
+            return;
+        };
+        if let Some(current) = &self.current
+            && let EvidenceSource::DraftCi {
+                run_number,
+                run_attempt,
+                ..
+            } = current.source()
+            && let Some(old) = run_number.zip(*run_attempt)
+            && (key < old
+                || (key == old
+                    && matches!(
+                        current.verdict(),
+                        EvidenceVerdict::DraftCi(
+                            DraftCiVerdict::LeafFailure | DraftCiVerdict::GateFailure
+                        )
+                    )))
+        {
+            return;
+        }
+        self.current = Some(observation.compile(policy));
+    }
+    pub fn current(&self) -> Option<&EvidenceRecord> {
+        self.current.as_ref()
+    }
+    pub fn invalidate(&mut self, change: &Change) {
+        if let Some(record) = &mut self.current {
+            record.invalidate(change);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinVerdict {
     Ready,
@@ -311,7 +385,7 @@ pub enum JoinVerdict {
 pub fn compile_join(
     change: &Change,
     round: &ReviewRound,
-    ci: Option<&EvidenceRecord>,
+    ci: Option<&CiLane>,
     review: Option<&EvidenceRecord>,
     intents: &[Intent],
     permits: &ResourcePermitTable,
@@ -327,12 +401,15 @@ pub fn compile_join(
     }
     match round.state() {
         ReviewRoundState::ReplacementAdmitted(_) => return JoinVerdict::ReplacementPending,
-        ReviewRoundState::Parked(_) => return JoinVerdict::RoundParked,
-        ReviewRoundState::Open | ReviewRoundState::Passed => {}
+        ReviewRoundState::Open | ReviewRoundState::Passed | ReviewRoundState::Parked(_) => {}
     }
     if intents.iter().any(|i| !i.state().is_terminal()) {
         return JoinVerdict::ReplacementPending;
     }
+    if matches!(round.state(), ReviewRoundState::Parked(_)) {
+        return JoinVerdict::RoundParked;
+    }
+    let ci = ci.and_then(CiLane::current);
     let Some(binding) = EvidenceBinding::current(change) else {
         return JoinVerdict::StaleEvidenceExclusion;
     };
