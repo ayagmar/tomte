@@ -539,8 +539,18 @@ fn report_file(path: &Path) -> bool {
 /// True when this process was executed through the [`HOST_SHELL`] mount,
 /// whatever its `argv[0]`: inside an agent-dir Launch that path is this
 /// binary, and on a host it is never `tomted`.
+/// System shell binaries that an `agent_dir` Launch may replace with the
+/// workspace-shell wrapper (covers both Arch `/bin/sh -> bash` and Debian/Ubuntu
+/// `/bin/sh -> dash`).
+pub(crate) fn is_replaceable_shell(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(HOST_SHELL | "/bin/bash" | "/usr/bin/dash" | "/bin/dash" | "/usr/bin/sh" | "/bin/sh")
+    )
+}
+
 pub fn running_as_shell() -> std::io::Result<bool> {
-    std::fs::read_link("/proc/self/exe").map(|exe| exe == Path::new(HOST_SHELL))
+    std::fs::read_link("/proc/self/exe").map(|exe| is_replaceable_shell(&exe))
 }
 
 #[cfg(test)]

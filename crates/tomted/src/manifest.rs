@@ -238,7 +238,7 @@ impl fmt::Display for ManifestError {
             Self::MissingShell(path) => {
                 write!(
                     f,
-                    "agent launch requires {} to resolve to {HOST_SHELL}",
+                    "agent launch requires {} to resolve to an executable system shell",
                     path.display()
                 )
             }
@@ -274,6 +274,7 @@ pub struct IsolationManifest {
     runtime: Vec<RuntimeFile>,
     token_env: bool,
     agent_dir: bool,
+    shell_targets: Vec<PathBuf>,
     staged_report: Option<PathBuf>,
     runtime_version: Option<String>,
     command: Vec<OsString>,
@@ -348,12 +349,23 @@ impl IsolationManifest {
                 return Err(ManifestError::InvalidEnv(key.clone()));
             }
         }
+        let mut shell_targets = Vec::new();
         if extras.agent_dir {
+            if !Path::new(HOST_SHELL).is_file() {
+                return Err(ManifestError::MissingShell(HOST_SHELL.into()));
+            }
             for alias in [HOST_SHELL, "/bin/bash", "/bin/sh", "/usr/bin/sh"] {
-                if !Path::new(alias).is_file()
-                    || !std::fs::canonicalize(alias).is_ok_and(|p| p == Path::new(HOST_SHELL))
-                {
+                if !Path::new(alias).is_file() {
                     return Err(ManifestError::MissingShell(alias.into()));
+                }
+                let Ok(canonical) = std::fs::canonicalize(alias) else {
+                    return Err(ManifestError::MissingShell(alias.into()));
+                };
+                if !crate::sandbox::is_replaceable_shell(&canonical) {
+                    return Err(ManifestError::MissingShell(alias.into()));
+                }
+                if !shell_targets.contains(&canonical) {
+                    shell_targets.push(canonical);
                 }
             }
         }
@@ -387,6 +399,7 @@ impl IsolationManifest {
             runtime: extras.runtime,
             token_env: extras.token_env,
             agent_dir: extras.agent_dir,
+            shell_targets,
             staged_report: None,
             runtime_version: extras.runtime_version,
             command,
@@ -528,10 +541,14 @@ impl IsolationManifest {
                 "--ro-bind".into(),
                 HOST_SHELL.into(),
                 REAL_SHELL.into(),
-                "--ro-bind".into(),
-                t.sandbox_helper.clone().into(),
-                HOST_SHELL.into(),
             ]);
+            for target in &self.shell_targets {
+                argv.extend([
+                    "--ro-bind".into(),
+                    t.sandbox_helper.clone().into(),
+                    target.clone().into(),
+                ]);
+            }
             read_write.push(AGENT_DIR.into());
         }
         let cwd = if self.agent_dir { AGENT_HOME } else { WORK_DIR };
