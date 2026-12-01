@@ -8,7 +8,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 VARIABLES slice, dag, host, grant, diff, known, question, round, writer, recoveryOK
 shift == <<slice, dag, host, grant, diff, known, question, round>>
 vars == <<shift, writer, recoveryOK>>
-CONSTANT None
+CONSTANTS None, TreeEdits
 Refs == [t \in {"A", "B"} |-> 1]
 \* B always requires A. Revision 3 of A introduces a back edge to B.
 Deps(refs,t) == IF t = "B" THEN {"A"} ELSE IF refs[t] = 3 THEN {"B"} ELSE {}
@@ -24,18 +24,19 @@ Overlap(p,q) == Prefix(p,q) \/ Prefix(q,p)
 \* Independent denotation of these finite subtrees for the safety checks.
 Child == Append(File,"test")
 SiblingFile == Append(Sibling,"mod")
+BoundedEdits == SUBSET {File,Sibling}
 Tree(p) == CASE p = Lib -> {Lib,File,Child} [] p = File -> {File,Child}
              [] p = Sibling -> {Sibling,SiblingFile} [] OTHER -> {p}
 Hazards == {"ReapUnconfirmed", "OutcomeUnknown"}
 Keys == {<<"Heavy","thermal">>, <<"Heavy","ram">>, <<"All","disk">>, <<"Browser","ram">>}
 Blocking == {k \in Keys : k[1] \in {"Heavy","All"}}
 HealthyHost == [hazards |-> {}, settled |-> {}, causes |-> {}, sample |-> "fresh", ack |-> FALSE,
-                erasedOther |-> FALSE]
+                badCauseUpdate |-> FALSE]
 
 Clock == [boot |-> 1, tick |-> 0, continuous |-> TRUE]
 OpenQuestion == [now |-> Clock, deadline |-> [boot |-> 1, tick |-> 1],
                  outcomes |-> {}, terminalAt |-> Clock, parked |-> FALSE]
-InTime(c,d) == c.boot = d.boot /\ c.continuous /\ c.tick < d.tick
+InTime(c,d) == c.boot = d.boot /\ c.continuous /\ c.tick < d.tick  \* MUTATION-POINT: inclusive-deadline
 Seats == {"Primary", "Secondary"}
 Lanes == Seats \cup {"CI"}
 Candidate == <<"head", "base", 1>>
@@ -71,13 +72,17 @@ HostEvent ==
   /\ \/ \E h \in host.hazards : host' = [host EXCEPT !.hazards = @ \ {h}, !.settled = @ \cup {h}]  \* authoritative settlement/reap
      \/ host' = [host EXCEPT !.ack = TRUE, !.hazards = host.hazards]  \* MUTATION-POINT: acknowledge-only
      \/ \E v \in {"fresh", "stale"} : host' = [host EXCEPT !.sample = v]
+     \/ \E k \in Keys \ host.causes :
+          LET asserted == host.causes \cup {k}  \* MUTATION-POINT: assert-cause
+          IN host' = [host EXCEPT !.causes = asserted,
+                       !.badCauseUpdate = @ \/ k \notin asserted]
      \/ \E k \in host.causes :
           LET remaining == host.causes \ {k}  \* MUTATION-POINT: clear-one
           IN host' = [host EXCEPT !.causes = remaining,
-                       !.erasedOther = @ \/ ~((host.causes \ {k}) \subseteq remaining)]
+                       !.badCauseUpdate = @ \/ ~((host.causes \ {k}) \subseteq remaining)]
      \/ /\ host.sample = "fresh"              \* MUTATION-POINT: healthy-cooldown
         /\ host' = [host EXCEPT !.causes = @ \ {<<"Heavy","thermal">>},
-                    !.erasedOther = @ \/ (<<"Heavy","thermal">> \in host.causes /\ host.sample # "fresh")]
+                    !.badCauseUpdate = @ \/ (<<"Heavy","thermal">> \in host.causes /\ host.sample # "fresh")]
   /\ UNCHANGED <<slice, dag, grant, diff, known, question, round>>
 
 \* The incumbent holds lib/mod (including while parked). An unresolved scope
@@ -100,12 +105,13 @@ Admit(paths) ==
   /\ grant' = [pin |-> dag.index, observed |-> dag, host |-> host, paths |-> paths, recovered |-> known]
   /\ UNCHANGED <<slice, dag, host, diff, known, question, round>>
 
-Broker(edits,src,dst) ==
-  /\ slice = "paths" /\ grant # None
-  /\ \E p \in grant.paths : Prefix(p,src)      \* MUTATION-POINT: rename-source
-  /\ \E p \in grant.paths : Prefix(p,dst)      \* MUTATION-POINT: rename-destination
-  /\ \A f \in edits : \E p \in grant.paths : Prefix(p,f)  \* MUTATION-POINT: tree-edits
-  /\ diff' = edits \cup {src,dst}
+\* tree is the candidate's broker-observed diff; submitted is the builder's
+\* independent claim about non-rename edits, which can omit an entire path.
+Broker(tree,submitted) ==
+  /\ \E p \in grant.paths : Prefix(p,tree.src)  \* MUTATION-POINT: rename-source
+  /\ \E p \in grant.paths : Prefix(p,tree.dst)  \* MUTATION-POINT: rename-destination
+  /\ \A f \in tree.edits : \E p \in grant.paths : Prefix(p,f)  \* MUTATION-POINT: tree-edits
+  /\ diff' = tree.edits \cup {tree.src,tree.dst}
   /\ UNCHANGED <<slice, dag, host, grant, known, question, round>>
 
 Default(q) == [q EXCEPT !.outcomes = @ \cup {"ExpiredDefaulted"}, !.terminalAt = q.now, !.parked = TRUE]  \* MUTATION-POINT: atomic-park
@@ -124,7 +130,8 @@ Decide ==
 
 Restart(c) ==
   /\ known' = FALSE
-  /\ host' = IF slice = "host" THEN [host EXCEPT !.sample = "missing", !.hazards = host.hazards] ELSE host  \* MUTATION-POINT: durable-hazards
+  /\ host' = [host EXCEPT !.sample = "missing",  \* MUTATION-POINT: invalidate-sample
+                         !.hazards = host.hazards]  \* MUTATION-POINT: durable-hazards
   /\ LET q == [question EXCEPT !.now = c]
      IN question' = IF q.outcomes = {} /\ (c.boot # q.deadline.boot \/ ~c.continuous)
                     THEN Default(q)            \* MUTATION-POINT: discontinuity-default
@@ -132,9 +139,16 @@ Restart(c) ==
   /\ round' = round                            \* MUTATION-POINT: restore-round
   /\ UNCHANGED <<slice, dag, grant, diff>>
   /\ recoveryOK' = (recoveryOK /\ ~known' /\ grant' = grant /\ round' = round
-         /\ (slice = "host" => host'.sample = "missing" /\ host'.causes = host.causes)
+         /\ host'.sample = "missing" /\ host'.causes = host.causes
          /\ (question.outcomes # {} => question'.outcomes = question.outcomes))
-Recover == ~known /\ known' = TRUE /\ UNCHANGED <<slice, dag, host, grant, diff, question, round>>
+ObserveAfterRestart ==
+  /\ ~known /\ host' = [host EXCEPT !.sample = "fresh"]
+  /\ UNCHANGED <<slice, dag, grant, diff, known, question, round, recoveryOK, writer>>
+Recover ==
+  /\ ~known /\ known' = TRUE
+  /\ host.sample = "fresh"                     \* MUTATION-POINT: observe-before-recovery
+  /\ recoveryOK' = (recoveryOK /\ host.sample = "fresh")
+  /\ UNCHANGED <<slice, dag, host, grant, diff, question, round, writer>>
 
 Reported == {l \in Lanes : round.reports[l] # None}
 Review ==
@@ -143,7 +157,7 @@ Review ==
      \/ /\ round.frozen # {} /\ round' = [round EXCEPT !.policy = {"Primary"}]
      \/ \E l \in Lanes, b \in Bindings, v \in {"Pass", "Changes", "InfraFault"} :
           /\ round.frozen # {} /\ round.reports[l] = None
-          /\ v = "Pass" \/ b = Candidate
+          /\ v = "Pass" \/ b = Candidate \/ (v = "Changes" /\ b = <<"head", "base", 0>>)
           /\ round' = [round EXCEPT !.reports[l] = <<v,b>>]
      \/ /\ round.frozen # {}
         /\ round.reports["CI"] # None          \* MUTATION-POINT: draft-ci
@@ -151,22 +165,25 @@ Review ==
         /\ \A l \in Reported : round.reports[l][1] = "Pass"  \* MUTATION-POINT: verdict-pass
         /\ \A l \in Reported : round.reports[l][2] = Candidate  \* MUTATION-POINT: exact-review
         /\ round' = [round EXCEPT !.joined = TRUE]
-     \/ \E l \in Seats :
-          /\ round.reports[l] # None /\ round.reports[l] = <<"Changes",Candidate>>
-          /\ round.ops = {} \/ l \in round.ops  \* MUTATION-POINT: one-rework
-          /\ round' = [round EXCEPT !.ops = @ \cup {l},
-                    !.spent = IF l \in round.ops THEN @ ELSE @ + 1]  \* MUTATION-POINT: replay-debit
+     \/ \E l \in round.frozen :
+          /\ round.reports[l] = <<"Changes",Candidate>>  \* MUTATION-POINT: causal-verdict
+          /\ round.ops = {} \/ <<l,Candidate>> \in round.ops  \* MUTATION-POINT: one-rework
+          /\ round' = [round EXCEPT !.ops = @ \cup {<<l,Candidate>>},
+                    !.spent = IF <<l,Candidate>> \in round.ops THEN @ ELSE @ + 1]  \* MUTATION-POINT: replay-debit
   /\ UNCHANGED <<slice, dag, host, grant, diff, known, question>>
 
 ShiftStep ==
   \/ /\ slice = "dag" /\ grant # None
      /\ dag' = [dag EXCEPT !.git["B"] = 2]
      /\ UNCHANGED <<slice, host, grant, diff, known, question, round>>
-  \/ DagEvent \/ HostEvent \/ Decide \/ Review \/ Recover
+  \/ DagEvent \/ HostEvent \/ Decide \/ Review
   \/ \E paths \in {{Sibling}, {Lib}, {File}, {Child}, {Sibling,File}} : Admit(paths)
-  \/ \E edits \in {{},{File},{Sibling}}, src,dst \in {File,Child,Sibling,SiblingFile} : Broker(edits,src,dst)
+  \/ /\ slice = "paths" /\ grant # None
+     /\ \E tree \in [edits : TreeEdits, src : {File,Child,Sibling,SiblingFile}, dst : {File,Child,Sibling,SiblingFile}] :
+          \E submitted \in SUBSET tree.edits : Broker(tree,submitted)
 Next ==
   \/ ShiftStep /\ UNCHANGED <<writer, recoveryOK>>
+  \/ ObserveAfterRestart \/ Recover
   \/ Restart(question.now) /\ UNCHANGED writer
   \/ /\ slice = "decision" /\ UNCHANGED writer
      /\ \E c \in {IF question.now.boot = 1 THEN [Clock EXCEPT !.boot = 2] ELSE question.now,
@@ -185,14 +202,21 @@ AcceptedChangesWithinAuthorizedWriteSet == grant # None => diff \subseteq UNION 
 UnresolvedLaunchHazardSafety ==
   /\ slice = "host" => host.hazards = Hazards \ host.settled
   /\ grant # None /\ grant.host.hazards # {} => (\A p \in grant.paths : Tree(p) \cap Tree(File) = {})
-CordonAdmissionSafety == ~host.erasedOther /\ (grant # None => grant.host.causes \cap Blocking = {} /\ grant.host.sample = "fresh")
+CordonAdmissionSafety == ~host.badCauseUpdate /\ (grant # None => grant.host.causes \cap Blocking = {} /\ grant.host.sample = "fresh")
 DecisionDeadlineSafety ==
-  /\ question.outcomes = {"Answered"} => InTime(question.terminalAt, question.deadline)
-  /\ question.outcomes = {"ExpiredDefaulted"} => ~InTime(question.terminalAt, question.deadline)
+  /\ question.outcomes = {"Answered"} =>
+       /\ question.terminalAt.boot = question.deadline.boot /\ question.terminalAt.continuous
+       /\ question.terminalAt.tick < question.deadline.tick
+  /\ question.outcomes = {"ExpiredDefaulted"} =>
+       question.terminalAt.boot # question.deadline.boot \/ ~question.terminalAt.continuous
+         \/ question.terminalAt.tick >= question.deadline.tick
   /\ question.parked = ("ExpiredDefaulted" \in question.outcomes)
   /\ question.outcomes = {} => question.now.boot = question.deadline.boot /\ question.now.continuous
 DecisionTerminalOutcomeUnique == Cardinality(question.outcomes) <= 1
 DualSeatJoinSafety == round.joined => \A l \in Lanes : round.reports[l] = <<"Pass",Candidate>>
-BudgetConservation == round.spent = Cardinality(round.ops) /\ round.spent <= 1
+BudgetConservation ==
+  /\ round.spent = Cardinality(round.ops) /\ round.spent <= 1
+  /\ \A op \in round.ops : op[1] \in round.frozen /\ op[2] = Candidate
+                          /\ round.reports[op[1]] = <<"Changes",op[2]>>
 RestartRecoverySafety == recoveryOK /\ (grant # None => grant.recovered)
 =============================================================================
