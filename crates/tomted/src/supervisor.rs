@@ -5,7 +5,8 @@
 //! ```text
 //! prepare: probe host ── miss ──> Failed(IsolationUnsupported), nothing created
 //!          manifest + private clone + socket dir + token + broker socket
-//! spawn:   durable registration (when journaled) ── fail ──> nothing spawned
+//! spawn:   durable registration (when journaled), with its resource
+//!          permits reserved in the same transaction ── fail ──> nothing spawned
 //!          PTY + attach bridge + readiness pipe; helper reports ready after
 //!          sealing fds and enforcing Landlock ──> Running, Authorize
 //!          (exit before ready ──> Failed(IsolationUnsupported))
@@ -13,13 +14,22 @@
 //! stop:    Revoke, stop scope (SIGTERM, grace, SIGKILL) ──> Failed(Stopped)
 //! ```
 //!
+//! Resource permits (ADR-0003 §4) exist only for a journaled supervisor: a
+//! Launch asking for one, or for staged artifacts, without a journal is
+//! refused before anything is created. A permit follows the journaled
+//! Launch events and is released only by a confirmed reap or absence:
+//! `ScopeReaped`/`ScopeConfirmedGone`, or [`JournalEntry::ScopeGone`] when
+//! the supervisor itself confirmed the scope gone after a setup failure or a
+//! stop that ended a `Preparing` Launch. A scope not confirmed gone keeps
+//! its permit until a later probe confirms it.
+//!
 //! Every Launch lives in a shared cell, so [`Supervisor::stop`] works from
 //! any thread: it fences at the ordering point and stops the scope by its
 //! deterministic name, touching only memory and `systemctl`, never SQLite.
 //! Each applied event is sent to the optional [`JournalEntry`] channel in the
 //! order it was applied; the daemon's writer appends it when SQLite lets it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -42,6 +52,7 @@ use tomte_core::launch::{
     LaunchState, REAP_KILL_ESCALATION, REAP_TERM_GRACE, SETUP_TIMEOUT, attach_socket_file,
     home_tag, scope_unit,
 };
+use tomte_core::schedule::{Resource, ScopeId};
 
 use crate::attach::{Bridge, OutputTap};
 use crate::broker::{self, BROKER_SOCKET, Broker, Dispatcher, NoBrokerOps};
@@ -246,8 +257,23 @@ pub enum JournalEntry {
         scope_unit: String,
         /// The rendered manifest command line.
         manifest: Vec<String>,
-        /// Answered once the registration committed, or failed.
-        durable: mpsc::Sender<Result<(), String>>,
+        /// Resource classes reserved for the scope in the registration's
+        /// transaction; empty reserves nothing.
+        resources: BTreeSet<Resource>,
+        /// The manifest's generation artifacts are staged; the registration
+        /// publishes them as the active generation in its transaction.
+        artifact_role: Option<tomte_core::evidence::ReviewRole>,
+        /// Answered once the registration committed, or failed. A
+        /// rendezvous channel: the answer is handed over only to a spawn
+        /// still waiting for it, so a send that fails after a commit proves
+        /// the spawn gave up and will never create the scope.
+        durable: mpsc::SyncSender<Result<(), String>>,
+    },
+    /// The supervisor confirmed the scope gone outside a journaled
+    /// `ScopeReaped`/`ScopeConfirmedGone`: release its resource permit.
+    ScopeGone {
+        /// The scope.
+        scope: ScopeId,
     },
     /// An event the in-memory Launch accepted.
     Event {
@@ -515,6 +541,7 @@ impl Supervisor {
             manifest,
             attach_socket,
             output: None,
+            resources: BTreeSet::new(),
         })
     }
 
@@ -569,10 +596,25 @@ impl Supervisor {
     /// `ExitedReportPending` becomes `Completed`. Any other state is left
     /// as it is. Returns the state afterwards.
     pub fn report_consumed(&self, launch: &LaunchId) -> Result<LaunchState, LaunchError> {
+        self.report_finished(launch, true)
+    }
+
+    pub(crate) fn report_finished(
+        &self,
+        launch: &LaunchId,
+        valid: bool,
+    ) -> Result<LaunchState, LaunchError> {
         let cell = self.cell(launch)?;
         let state = cell.launch().state();
         if let LaunchState::ExitedReportPending(_) = state {
-            cell.step_from(state, LaunchEvent::ReportConsumed)?;
+            cell.step_from(
+                state,
+                if valid {
+                    LaunchEvent::ReportConsumed
+                } else {
+                    LaunchEvent::ReportInvalid
+                },
+            )?;
         }
         Ok(cell.launch().state())
     }
@@ -866,6 +908,10 @@ impl Cell {
         };
         drop(lock(&self.broker).take());
         let scope = self.reap_scope();
+        match scope {
+            ScopeStop::Reaped | ScopeStop::AlreadyGone => self.released(),
+            ScopeStop::Unconfirmed => {}
+        }
         // Calls that crossed before the fence and ended ambiguously during
         // the reap stay unknown too.
         unknown.extend(self.fences.in_flight(&id));
@@ -922,8 +968,9 @@ impl Cell {
         &self,
         journal: &mpsc::Sender<JournalEntry>,
         manifest: &IsolationManifest,
+        resources: BTreeSet<Resource>,
     ) -> Result<(), LaunchError> {
-        let (durable, done) = mpsc::channel();
+        let (durable, done) = mpsc::sync_channel(0);
         let entry = JournalEntry::Register {
             launch: self.launch(),
             scope_unit: self.unit.clone(),
@@ -932,18 +979,61 @@ impl Cell {
                 .into_iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect(),
+            resources,
+            artifact_role: manifest.artifact_role(),
             durable,
         };
         journal
             .send(entry)
             .map_err(|_| LaunchError::Unregistered("journal writer gone".into()))?;
-        match done.recv_timeout(REGISTRATION_TIMEOUT) {
+        let answer = done.recv_timeout(REGISTRATION_TIMEOUT);
+        // Dropped before returning, so a commit the writer finishes later
+        // fails its handoff and the writer abandons the registration.
+        drop(done);
+        match answer {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(LaunchError::Unregistered(err)),
             Err(_) => Err(LaunchError::Unregistered(format!(
                 "not durable within {REGISTRATION_TIMEOUT:?}"
             ))),
         }
+    }
+
+    /// Queues the release of the scope's resource permit, once the scope is
+    /// confirmed gone. Only for a terminal Launch, whose terminal event was
+    /// queued first: a non-terminal one is settled by its own reap event
+    /// (`ScopeReaped`/`ScopeConfirmedGone`), so the permit and the Launch
+    /// never disagree. Without a journal there is no permit.
+    fn released(&self) {
+        let tracked = lock(&self.tracked);
+        if !tracked.launch.state().is_terminal() {
+            return;
+        }
+        if let Some(journal) = &tracked.journal {
+            let _ = journal.send(JournalEntry::ScopeGone {
+                scope: ScopeId {
+                    launch: tracked.launch.id().clone(),
+                    generation: tracked.launch.generation(),
+                },
+            });
+        }
+    }
+
+    /// Releases the permit only on an authoritative absence: the unit is
+    /// not loaded and no launcher can still create it.
+    fn release_if_gone(&self) {
+        if self.probe() == ScopeProbe::Gone {
+            self.released();
+        }
+    }
+
+    /// A registered Launch whose spawn failed before a [`RunningLaunch`]
+    /// owned it: end it (unless a stop already did) and release its permit
+    /// if the scope is confirmed absent. Otherwise the permit stays until a
+    /// later probe confirms the scope gone.
+    fn abandon(&self) {
+        let _ = self.step_from(LaunchState::Preparing, LaunchEvent::CapabilityProbeFailed);
+        self.release_if_gone();
     }
 }
 
@@ -1045,6 +1135,7 @@ pub struct PreparedLaunch {
     manifest: IsolationManifest,
     attach_socket: PathBuf,
     output: Option<OutputTap>,
+    resources: BTreeSet<Resource>,
 }
 
 impl PreparedLaunch {
@@ -1058,6 +1149,13 @@ impl PreparedLaunch {
         &self.manifest
     }
 
+    /// Stages this generation's brief and report before durable registration.
+    /// A failed write consumes the prepared Launch; it cannot be spawned.
+    pub fn stage_artifacts(mut self, brief: &[u8]) -> Result<Self, LaunchError> {
+        self.manifest.stage_artifacts(brief)?;
+        Ok(self)
+    }
+
     /// Offers a copy of every PTY output chunk to `output`, for the
     /// recorder. The terminal never waits for it: output the bounded tap
     /// cannot take is reported as dropped.
@@ -1065,6 +1163,22 @@ impl PreparedLaunch {
     pub fn with_output(mut self, output: OutputTap) -> Self {
         self.output = Some(output);
         self
+    }
+
+    /// Reserves `resources` for the Launch's scope `(launch_id, generation)`
+    /// in the same SQLite transaction as its registration, before spawn.
+    /// Replaces any earlier set; the default is none. Spawn is refused at
+    /// capacity, while a prior scope's occupancy is unknown, and on a
+    /// supervisor without a journal.
+    #[must_use]
+    pub fn with_resources(mut self, resources: impl IntoIterator<Item = Resource>) -> Self {
+        self.resources = resources.into_iter().collect();
+        self
+    }
+
+    /// The resource classes the Launch reserves at registration.
+    pub fn resources(&self) -> &BTreeSet<Resource> {
+        &self.resources
     }
 
     /// Registers the Launch durably when the supervisor is journaled, then
@@ -1081,30 +1195,30 @@ impl PreparedLaunch {
             manifest,
             attach_socket,
             output,
+            resources,
         } = self;
         let journal = lock(&cell.tracked).journal.clone();
-        if let Some(journal) = &journal {
-            cell.register(journal, &manifest)?;
+        match &journal {
+            Some(journal) => cell.register(journal, &manifest, resources)?,
+            // Nothing could record the permit or the publication, so none
+            // may be used.
+            None if !resources.is_empty() || manifest.artifact_role().is_some() => {
+                return Err(LaunchError::Unregistered(
+                    "resource permits and staged artifacts need a journaled supervisor".into(),
+                ));
+            }
+            None => {}
         }
         // From here a stop can reach the Launch: before any launcher runs.
         lock(&registry).insert(manifest.launch().clone(), Arc::clone(&cell));
-        let pty = pty::open()?;
-        let bridge = Bridge::start(pty.master, attach_socket.clone(), output)?;
-        let (ready_read, ready_write) = pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)?;
-        let ready_fd = u32::try_from(ready_write.as_raw_fd())
-            .map_err(|_| io::Error::other("negative descriptor"))?;
-        let argv = manifest.command_line(Some(ready_fd));
-        let mut args = argv.into_iter();
-        let program = args.next().unwrap_or_default();
-        let child = {
-            let mut cmd = Command::new(program);
-            cmd.args(args)
-                .stdin(pty.slave.try_clone()?)
-                .stdout(pty.slave.try_clone()?)
-                .stderr(pty.slave);
-            cell.spawn_launcher(&mut cmd, ready_write, broker)?
-            // `cmd` drops here, closing the daemon's copies of the slave.
-        };
+        let (child, bridge, ready_read) =
+            match launch_scope(&cell, &manifest, &attach_socket, output, broker) {
+                Ok(launched) => launched,
+                Err(err) => {
+                    cell.abandon();
+                    return Err(err);
+                }
+            };
         let mut running = RunningLaunch {
             cell,
             child,
@@ -1134,6 +1248,35 @@ impl PreparedLaunch {
             }
         }
     }
+}
+
+/// Opens the PTY and attach bridge and starts the launcher for a registered
+/// Launch. On error no launcher was started by this call, or the one
+/// started was killed and waited for.
+fn launch_scope(
+    cell: &Cell,
+    manifest: &IsolationManifest,
+    attach_socket: &Path,
+    output: Option<OutputTap>,
+    broker: Broker,
+) -> Result<(Child, Bridge, OwnedFd), LaunchError> {
+    let pty = pty::open()?;
+    let bridge = Bridge::start(pty.master, attach_socket.to_path_buf(), output)?;
+    let (ready_read, ready_write) = pipe_with(PipeFlags::CLOEXEC).map_err(io::Error::from)?;
+    let ready_fd = u32::try_from(ready_write.as_raw_fd())
+        .map_err(|_| io::Error::other("negative descriptor"))?;
+    let argv = manifest.command_line(Some(ready_fd));
+    let mut args = argv.into_iter();
+    let program = args.next().unwrap_or_default();
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(pty.slave.try_clone()?)
+        .stdout(pty.slave.try_clone()?)
+        .stderr(pty.slave);
+    let child = cell.spawn_launcher(&mut cmd, ready_write, broker)?;
+    // Closes the daemon's copies of the slave.
+    drop(cmd);
+    Ok((child, bridge, ready_read))
 }
 
 /// What the readiness pipe said.
@@ -1274,9 +1417,9 @@ impl RunningLaunch {
         })
     }
 
-    /// Cleanup outside the state machine (setup failures and drop): fence,
-    /// stop the scope, reap the leader, confirm the scope gone, drain the
-    /// PTY. Every step is bounded: at most `systemctl stop`'s budget, then
+    /// Cleanup outside the state machine (setup failures): fence, stop the
+    /// scope, reap the leader, confirm the scope gone, drain the PTY. Every
+    /// step is bounded: at most `systemctl stop`'s budget, then
     /// [`REAP_KILL_ESCALATION`] for the leader (SIGKILL after), then
     /// [`REAP_KILL_ESCALATION`] for the unit, then [`PTY_DRAIN`].
     fn teardown(&mut self) -> Teardown {
@@ -1301,19 +1444,28 @@ impl RunningLaunch {
     /// Records a setup failure on the `Preparing` Launch. `Preparing` accepts
     /// both events, so a refusal is not expected; if one happens the Launch
     /// is returned as it stands rather than losing the cleanup result.
+    /// Once the failure is recorded the Launch is terminal, and its permit
+    /// is released if the scope is authoritatively absent.
     fn fail_setup(&mut self, event: LaunchEvent) -> Launch {
         let _ = self.cell.step(event);
+        self.cell.release_if_gone();
         self.cell.launch()
     }
 }
 
 impl Drop for RunningLaunch {
-    /// Last-resort cleanup with the same bounds as [`RunningLaunch::teardown`].
-    /// A drop cannot report an unconfirmed scope; `wait`, `stop` and the
-    /// setup errors do.
+    /// Last-resort cleanup through the same lifecycle as
+    /// [`RunningLaunch::stop`]: fence, stop and reap the scope, then record
+    /// `ScopeReaped` (`Failed(Stopped)`, which releases the permit) or
+    /// `ReapDeadlineExpired` (`Failed(ReapUnconfirmed)`, which keeps it), so
+    /// the durable Launch never stays `Running` after its scope is gone. A
+    /// drop cannot report an unconfirmed scope; `wait`, `stop` and the setup
+    /// errors do.
     fn drop(&mut self) {
         if !self.settled {
-            let _ = self.teardown();
+            self.cell.stop();
+            let code = self.reap_leader();
+            let _ = self.settle(code);
         }
     }
 }

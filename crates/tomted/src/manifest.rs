@@ -57,6 +57,17 @@ pub const HELPER: &str = "/run/tomte-helper/tomted";
 const HELPER_DIR: &str = "/run/tomte-helper";
 /// Where runtime binaries (the agent CLI) are mounted read-only.
 pub const RUNTIME_DIR: &str = "/run/tomte-runtime";
+/// The agent's private directory (credentials, runtime config, a clean
+/// `HOME`), mounted read-write only when [`LaunchExtras::agent_dir`] is set.
+/// No workspace shell root contains it ([`workspace_shell_roots`]).
+pub const AGENT_DIR: &str = "/run/tomte-agent";
+/// `HOME` for the agent process when [`LaunchExtras::agent_dir`] is set.
+pub const AGENT_HOME: &str = "/run/tomte-agent/home";
+/// The host shell every agent-dir Launch's `bash` resolves to.
+pub const HOST_SHELL: &str = "/usr/bin/bash";
+/// Where the real shell is mounted when [`HOST_SHELL`] is replaced by the
+/// workspace shell (`tomted` run as `bash`, `crate::sandbox::workspace_shell`).
+pub const REAL_SHELL: &str = "/run/tomte-helper/bash";
 /// Environment the manifest always sets; a Launch spec cannot override it.
 const BASE_ENV: [(&str, &str); 4] = [
     ("PATH", "/usr/bin:/run/tomte-runtime"),
@@ -178,6 +189,10 @@ pub struct LaunchDirs {
     pub work: PathBuf,
     /// The private socket directory, mounted at [`SOCK_DIR`].
     pub sock: PathBuf,
+    /// The agent's private directory, mounted at [`AGENT_DIR`] when
+    /// [`LaunchExtras::agent_dir`] is set. Created by the runtime adapter
+    /// (`crate::pi::PiPlan::stage`), not by the workspace.
+    pub agent: PathBuf,
 }
 
 impl LaunchDirs {
@@ -187,6 +202,7 @@ impl LaunchDirs {
         Self {
             work: root.join("work"),
             sock: root.join("sock"),
+            agent: root.join("agent"),
             root,
         }
     }
@@ -206,6 +222,9 @@ pub enum ManifestError {
     InvalidRuntimeName(String),
     /// An environment variable name is malformed or one the manifest owns.
     InvalidEnv(String),
+    /// An agent-dir Launch needs [`HOST_SHELL`] to replace with the
+    /// workspace shell; without it a shell could run outside that domain.
+    MissingShell(PathBuf),
 }
 
 impl fmt::Display for ManifestError {
@@ -216,6 +235,13 @@ impl fmt::Display for ManifestError {
             Self::RelativePath(p) => write!(f, "launch path {} is not absolute", p.display()),
             Self::InvalidRuntimeName(name) => write!(f, "invalid runtime file name {name:?}"),
             Self::InvalidEnv(key) => write!(f, "launch environment variable {key:?} refused"),
+            Self::MissingShell(path) => {
+                write!(
+                    f,
+                    "agent launch requires {} to resolve to {HOST_SHELL}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -247,6 +273,9 @@ pub struct IsolationManifest {
     env: Vec<(String, String)>,
     runtime: Vec<RuntimeFile>,
     token_env: bool,
+    agent_dir: bool,
+    staged_report: Option<PathBuf>,
+    runtime_version: Option<String>,
     command: Vec<OsString>,
 }
 
@@ -260,6 +289,15 @@ pub struct LaunchExtras {
     pub token_env: bool,
     /// Files mounted under [`RUNTIME_DIR`].
     pub runtime: Vec<RuntimeFile>,
+    /// Mount [`LaunchDirs::agent`] read-write at [`AGENT_DIR`], set `HOME`
+    /// to [`AGENT_HOME`], and replace [`HOST_SHELL`] with the workspace
+    /// shell, so every shell the agent starts drops access to [`AGENT_DIR`]
+    /// before it runs a command (`crate::sandbox::workspace_shell`).
+    pub agent_dir: bool,
+    /// The exact `--version` output the command's binary must print,
+    /// checked inside the sandbox before readiness
+    /// (`crate::sandbox::check_runtime_version`).
+    pub runtime_version: Option<String>,
 }
 
 impl IsolationManifest {
@@ -280,7 +318,7 @@ impl IsolationManifest {
         if command.is_empty() {
             return Err(ManifestError::EmptyCommand);
         }
-        for path in [&dirs.root, &dirs.work, &dirs.sock] {
+        for path in [&dirs.root, &dirs.work, &dirs.sock, &dirs.agent] {
             if !path.is_absolute() {
                 return Err(ManifestError::RelativePath(path.clone()));
             }
@@ -310,9 +348,25 @@ impl IsolationManifest {
                 return Err(ManifestError::InvalidEnv(key.clone()));
             }
         }
+        if extras.agent_dir {
+            for alias in [HOST_SHELL, "/bin/bash", "/bin/sh", "/usr/bin/sh"] {
+                if !Path::new(alias).is_file()
+                    || !std::fs::canonicalize(alias).is_ok_and(|p| p == Path::new(HOST_SHELL))
+                {
+                    return Err(ManifestError::MissingShell(alias.into()));
+                }
+            }
+        }
         let mut env: Vec<(String, String)> = BASE_ENV
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .map(|(k, v)| {
+                let v = if *k == "HOME" && extras.agent_dir {
+                    AGENT_HOME
+                } else {
+                    v
+                };
+                ((*k).to_owned(), v.to_owned())
+            })
             .collect();
         env.extend(extras.env);
         Ok(Self {
@@ -332,6 +386,9 @@ impl IsolationManifest {
             env,
             runtime: extras.runtime,
             token_env: extras.token_env,
+            agent_dir: extras.agent_dir,
+            staged_report: None,
+            runtime_version: extras.runtime_version,
             command,
         })
     }
@@ -354,6 +411,23 @@ impl IsolationManifest {
     /// The Launch's host directories.
     pub fn dirs(&self) -> &LaunchDirs {
         &self.dirs
+    }
+
+    pub(crate) fn stage_artifacts(&mut self, brief: &[u8]) -> std::io::Result<()> {
+        let names = crate::artifacts::ArtifactNames::new(&self.launch, self.generation);
+        names.stage(&self.dirs.sock, brief)?;
+        self.staged_report = Some(names.report.into());
+        Ok(())
+    }
+
+    pub(crate) fn artifact_role(&self) -> Option<tomte_core::evidence::ReviewRole> {
+        self.staged_report.as_ref().map(|_| {
+            if self.agent_dir && !self.token_env {
+                tomte_core::evidence::ReviewRole::Reviewer
+            } else {
+                tomte_core::evidence::ReviewRole::Builder
+            }
+        })
     }
 
     /// The full host command line, `setsid` first. `ready_fd` is the
@@ -404,13 +478,41 @@ impl IsolationManifest {
             "--bind".into(),
             self.dirs.work.clone().into(),
             WORK_DIR.into(),
-            "--ro-bind".into(),
-            self.dirs.sock.clone().into(),
-            SOCK_DIR.into(),
+        ]);
+        if self.agent_dir && !self.token_env {
+            // A reviewer gets no mutation credential, including via the token file.
+            argv.extend(["--dir".into(), SOCK_DIR.into()]);
+            if self.artifact_role().is_some() {
+                let brief =
+                    crate::artifacts::ArtifactNames::new(&self.launch, self.generation).brief;
+                argv.extend([
+                    "--ro-bind".into(),
+                    self.dirs.sock.join(&brief).into(),
+                    Path::new(SOCK_DIR).join(brief).into(),
+                ]);
+            }
+        } else {
+            argv.extend([
+                "--ro-bind".into(),
+                self.dirs.sock.clone().into(),
+                SOCK_DIR.into(),
+            ]);
+        }
+        argv.extend([
             "--ro-bind".into(),
             t.sandbox_helper.clone().into(),
             HELPER.into(),
         ]);
+        let mut read_write = LANDLOCK_READ_WRITE.map(PathBuf::from).to_vec();
+        if let Some(name) = &self.staged_report {
+            let report = Path::new(SOCK_DIR).join(name);
+            argv.extend([
+                "--bind".into(),
+                self.dirs.sock.join(name).into(),
+                report.clone().into(),
+            ]);
+            read_write.push(report);
+        }
         for file in &self.runtime {
             argv.extend([
                 "--ro-bind".into(),
@@ -418,14 +520,30 @@ impl IsolationManifest {
                 Path::new(RUNTIME_DIR).join(&file.name).into(),
             ]);
         }
-        argv.extend(["--chdir".into(), WORK_DIR.into()]);
+        if self.agent_dir {
+            argv.extend([
+                "--bind".into(),
+                self.dirs.agent.clone().into(),
+                AGENT_DIR.into(),
+                "--ro-bind".into(),
+                HOST_SHELL.into(),
+                REAL_SHELL.into(),
+                "--ro-bind".into(),
+                t.sandbox_helper.clone().into(),
+                HOST_SHELL.into(),
+            ]);
+            read_write.push(AGENT_DIR.into());
+        }
+        let cwd = if self.agent_dir { AGENT_HOME } else { WORK_DIR };
+        argv.extend(["--chdir".into(), cwd.into()]);
         // P3 finding 3: last mount op, so the sandbox root tmpfs is read-only.
         argv.extend(["--remount-ro", "/", "--", HELPER, SANDBOX_EXEC].map(OsString::from));
         let landlock = SandboxArgs {
             read_only: self.landlock_read_only(),
-            read_write: LANDLOCK_READ_WRITE.map(PathBuf::from).to_vec(),
+            read_write,
             ready_fd,
             token_env: self.token_env,
+            runtime_version: self.runtime_version.clone(),
             command: self.command.clone(),
         };
         argv.extend(landlock.to_args());
@@ -449,6 +567,24 @@ impl IsolationManifest {
         }
         roots
     }
+}
+
+/// The Landlock roots of the workspace shell, computed inside the sandbox:
+/// `(read_only, read_write)`. The Launch's own roots minus [`AGENT_DIR`],
+/// which no root here contains. Landlock nests, so a root the Launch itself
+/// lacks grants nothing.
+pub fn workspace_shell_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut read_only: Vec<PathBuf> = LANDLOCK_READ_ONLY.map(PathBuf::from).to_vec();
+    if Path::new(RUNTIME_DIR).is_dir() {
+        read_only.push(RUNTIME_DIR.into());
+    }
+    for alias in USR_ALIASES {
+        let real_dir = std::fs::symlink_metadata(alias).is_ok_and(|m| m.is_dir());
+        if real_dir {
+            read_only.push(alias.into());
+        }
+    }
+    (read_only, LANDLOCK_READ_WRITE.map(PathBuf::from).to_vec())
 }
 
 #[cfg(test)]
@@ -534,6 +670,58 @@ mod tests {
         assert!(!bwrap_args.iter().any(|a| a == "--new-session"));
         assert!(bwrap_args.iter().any(|a| a == "--clearenv"));
         assert_eq!(argv.last().map(String::as_str), Some("/bin/sh"));
+    }
+
+    /// Catches an agent-dir Launch that starts in the workspace (where
+    /// project config and hostile Git config live), keeps the real shell
+    /// reachable at its usual path, mounts after `--remount-ro`, or a
+    /// workspace shell root that would expose the agent directory.
+    #[test]
+    fn agent_dir_launch_starts_in_clean_home_with_the_shell_replaced() {
+        let host =
+            VerifiedHost::assumed(HostTools::system("/opt/tomted".into()), Tiocsti::Disabled);
+        let dirs = LaunchDirs::new(Path::new("/state/launches"), &LaunchId::new("L1").unwrap());
+        let manifest = IsolationManifest::tier1(
+            &host,
+            LaunchId::new("L1").unwrap(),
+            "tomte-launch-L1-0123456789abcdef.scope".into(),
+            Generation(3),
+            dirs.clone(),
+            vec!["/run/tomte-runtime/pi".into()],
+            ResourceLimits::default(),
+            LaunchExtras {
+                agent_dir: true,
+                ..LaunchExtras::default()
+            },
+        )
+        .unwrap();
+        let argv: Vec<String> = manifest
+            .command_line(None)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let remount = argv.iter().position(|a| a == "--remount-ro").unwrap();
+        let bind = |flag: &str, src: &str, dst: &str| {
+            argv.windows(3)
+                .position(|w| w[0] == flag && w[1] == src && w[2] == dst)
+                .unwrap_or_else(|| panic!("missing {flag} {src} {dst}"))
+        };
+        assert!(bind("--bind", dirs.agent.to_str().unwrap(), AGENT_DIR) < remount);
+        assert!(bind("--ro-bind", HOST_SHELL, REAL_SHELL) < remount);
+        assert!(bind("--ro-bind", "/opt/tomted", HOST_SHELL) < remount);
+        assert!(bind("--setenv", "HOME", AGENT_HOME) < remount);
+        let chdir = argv.iter().position(|a| a == "--chdir").unwrap();
+        assert_eq!(argv[chdir + 1], AGENT_HOME);
+        assert!(argv.windows(2).any(|w| w[0] == "--rw" && w[1] == AGENT_DIR));
+
+        let (ro, rw) = workspace_shell_roots();
+        for root in ro.iter().chain(&rw) {
+            assert!(
+                !Path::new(AGENT_DIR).starts_with(root) && !root.starts_with(AGENT_DIR),
+                "workspace shell root {} overlaps {AGENT_DIR}",
+                root.display()
+            );
+        }
     }
 
     /// Catches the TIOCSTI fallback being lost: without host-wide protection

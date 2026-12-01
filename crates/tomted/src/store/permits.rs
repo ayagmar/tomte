@@ -30,6 +30,20 @@ pub struct PermitCapacity {
     pub browser: usize,
 }
 
+impl PermitCapacity {
+    /// One `heavy` and one `browser` scope at a time.
+    pub const DEFAULT: Self = Self {
+        heavy: 1,
+        browser: 1,
+    };
+}
+
+impl Default for PermitCapacity {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// One permit transition, applied by the core and then persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermitOp {
@@ -75,8 +89,8 @@ impl Store {
         after: &str,
     ) -> Result<Option<(tomte_core::launch::Launch, String)>> {
         let row: Option<(String,String)> = self.conn.query_row(
-            "SELECT l.launch_id,l.scope_unit FROM resource_permits p JOIN launches l USING(launch_id,generation)
-             WHERE l.terminal=1 AND p.state!='gone' ORDER BY (l.launch_id <= ?1), l.launch_id LIMIT 1", [after], |row| Ok((row.get(0)?,row.get(1)?))
+            "SELECT l.launch_id,l.scope_unit FROM launches l
+             WHERE l.terminal=1 AND NOT EXISTS(SELECT 1 FROM confirmed_launch_absence a WHERE a.launch_id=l.launch_id) AND l.launch_id > ?1 ORDER BY l.launch_id LIMIT 1", [after], |row| Ok((row.get(0)?,row.get(1)?))
         ).optional()?;
         let Some((id, unit)) = row else {
             return Ok(None);
@@ -88,11 +102,42 @@ impl Store {
         Ok(Some((launch, unit)))
     }
 
+    /// Applies an independent scope confirmation to the permit of a Launch
+    /// whose terminal state is already recorded. Refused (`Admission`) for a
+    /// non-terminal Launch, which must settle through its own Launch events
+    /// so the permit and the Launch never disagree; `NotFound` for a scope
+    /// no Launch registered.
     pub(crate) fn confirm_terminal_permit(&mut self, confirmation: &PermitOp) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = confirmation.scope();
+        let terminal: Option<bool> = tx
+            .query_row(
+                "SELECT terminal FROM launches WHERE launch_id = ?1 AND generation = ?2",
+                params![scope.launch.as_str(), generation(scope)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match terminal {
+            None => {
+                return Err(Error::NotFound(format!(
+                    "launch {} {}",
+                    scope.launch, scope.generation
+                )));
+            }
+            Some(false) => {
+                return Err(Error::Admission(format!(
+                    "launch {} is not terminal; its own events settle its permit",
+                    scope.launch
+                )));
+            }
+            Some(true) => {}
+        }
         confirm_scope(&tx, confirmation)?;
+        if matches!(confirmation, PermitOp::ConfirmGone(_)) {
+            tx.execute("INSERT OR IGNORE INTO terminal_scope_absences(launch_id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM confirmed_launch_absence a WHERE a.launch_id=?1)", [scope.launch.as_str()])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -155,16 +200,18 @@ pub(super) const NO_NEW_RESERVATIONS: PermitCapacity = PermitCapacity {
     browser: 0,
 };
 
-/// Applies an accepted Launch scope confirmation (`ConfirmLive` or
-/// `ConfirmGone`) to that scope's permit row inside the caller's
-/// transaction. A scope without a row, or one the core refuses (already
-/// confirmed, or not awaiting a probe), is left as it is.
-pub(super) fn confirm_scope(conn: &Connection, op: &PermitOp) -> Result<()> {
+/// Applies the permit transition an accepted Launch event proves
+/// (`Spawn`, `ConfirmLive` or `ConfirmGone`) to that scope's row
+/// inside the caller's transaction. A scope without a row (a Launch that
+/// reserved nothing), or one the core refuses (already gone, already
+/// confirmed, not awaiting a probe), is left as it is: the Launch event is
+/// the authority, the permit only follows it.
+pub(super) fn follow_scope(conn: &Connection, op: &PermitOp) -> Result<()> {
     match op {
-        PermitOp::ConfirmLive(_) | PermitOp::ConfirmGone(_) => {}
-        PermitOp::Reserve(..) | PermitOp::Spawn(_) | PermitOp::Stop(_) => {
+        PermitOp::Spawn(_) | PermitOp::ConfirmLive(_) | PermitOp::ConfirmGone(_) => {}
+        PermitOp::Reserve(..) | PermitOp::Stop(_) => {
             return Err(Error::Invalid(format!(
-                "{op:?} is not a scope confirmation"
+                "{op:?} does not follow a Launch event"
             )));
         }
     }
@@ -174,6 +221,34 @@ pub(super) fn confirm_scope(conn: &Connection, op: &PermitOp) -> Result<()> {
         Ok(()) => write(conn, &before, &after, op.scope()),
         Err(_) => Ok(()),
     }
+}
+
+/// [`follow_scope`] for a confirmation only (`ConfirmLive`/`ConfirmGone`).
+pub(super) fn confirm_scope(conn: &Connection, op: &PermitOp) -> Result<()> {
+    match op {
+        PermitOp::ConfirmLive(_) | PermitOp::ConfirmGone(_) => follow_scope(conn, op),
+        PermitOp::Reserve(..) | PermitOp::Spawn(_) | PermitOp::Stop(_) => Err(Error::Invalid(
+            format!("{op:?} is not a scope confirmation"),
+        )),
+    }
+}
+
+/// Reserves `resources` for `scope` under `capacity` inside the caller's
+/// transaction, which must already hold the scope's Launch row. A refusal
+/// writes nothing and is returned for the caller to roll back.
+pub(super) fn reserve(
+    conn: &Connection,
+    capacity: PermitCapacity,
+    scope: &ScopeId,
+    resources: &BTreeSet<Resource>,
+) -> Result<std::result::Result<(), PermitRefusal>> {
+    let before = load(conn, capacity)?;
+    let mut after = before.clone();
+    if let Err(refusal) = after.reserve(scope.clone(), resources.clone()) {
+        return Ok(Err(refusal));
+    }
+    write(conn, &before, &after, scope)?;
+    Ok(Ok(()))
 }
 
 const KNOWN_SQL: &str =

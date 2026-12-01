@@ -16,6 +16,7 @@
 //! `DaemonRestarted` and is reconciled from the ref once its child is
 //! quiescent. A divergent ref is recorded and never overwritten.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use tomte_core::intent::{
 };
 use tomte_core::launch::{Launch, LaunchEvent};
 use tomte_core::record::{GapClass, GapReason, RawRecording, StorageLimits, WriteKind};
+use tomte_core::schedule::{Resource, ScopeId};
 
 use crate::supervisor::may_have_scope;
 
@@ -40,7 +42,7 @@ use crate::error::{Error, Result, io_at};
 use crate::git::Git;
 use crate::ids::{self, now_ms};
 use crate::quiescence::{OpLocks, probe_file};
-use crate::store::{self, DivergenceRecord, Store, StoreOptions};
+use crate::store::{self, DivergenceRecord, PermitCapacity, Store, StoreOptions};
 use crate::task::{self, TASK_PREFIX, TaskOp, TaskSpec, task_ref};
 
 /// Retention refs pinning an unsettled intent's new commit.
@@ -74,11 +76,14 @@ pub struct Config {
     pub raw_recording: RawRecording,
     /// The WAL target and free-space floor.
     pub storage: StorageLimits,
+    /// Concurrent `heavy`/`browser` Launch scopes allowed.
+    pub permits: PermitCapacity,
 }
 
 impl Config {
     /// Defaults: wait 10 s for quiescence, time a CAS out after 30 s, no
-    /// raw recording, ADR-0001 storage limits.
+    /// raw recording, ADR-0001 storage limits, one `heavy` and one
+    /// `browser` scope at a time.
     pub fn new(home: PathBuf, repo: PathBuf) -> Self {
         Self {
             home,
@@ -87,6 +92,7 @@ impl Config {
             cas_timeout: Duration::from_secs(30),
             raw_recording: RawRecording::Disabled,
             storage: StorageLimits::default(),
+            permits: PermitCapacity::DEFAULT,
         }
     }
 }
@@ -829,17 +835,36 @@ impl Engine {
         &self.config.home
     }
 
-    /// Registers a Launch in `Preparing` before its scope is spawned.
+    /// Registers a Launch in `Preparing` before its scope is spawned, in
+    /// one transaction with its `resources` permit (judged against
+    /// [`Config::permits`]) and, when `artifacts_staged`, the publication
+    /// of its generation artifacts.
     pub fn register_launch(
         &mut self,
         launch: &Launch,
         scope_unit: &str,
         manifest: &[String],
+        resources: &BTreeSet<Resource>,
+        artifact_role: Option<tomte_core::evidence::ReviewRole>,
     ) -> Result<()> {
         let manifest =
             serde_json::to_string(manifest).map_err(|e| Error::Invalid(e.to_string()))?;
+        let claims = store::LaunchClaims {
+            resources: resources.clone(),
+            capacity: self.config.permits,
+            artifact_role,
+        };
         self.store
-            .register_launch(launch, scope_unit, &manifest, now_ms())
+            .register_launch_with(launch, scope_unit, &manifest, &claims, now_ms())
+    }
+
+    /// Releases the resource permit of a scope the supervisor confirmed gone
+    /// outside a journaled `ScopeReaped`/`ScopeConfirmedGone` (a setup
+    /// failure or a stop that ended a `Preparing` Launch). A scope without a
+    /// permit is left as it is.
+    pub fn confirm_scope_gone(&mut self, scope: ScopeId) -> Result<()> {
+        self.store
+            .confirm_terminal_permit(&store::PermitOp::ConfirmGone(scope))
     }
 
     /// Appends an event the in-memory Launch accepted.

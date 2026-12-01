@@ -3,6 +3,9 @@
 //!
 //! - `sandbox-exec` and `landlock-check` (`crate::sandbox`), run by the
 //!   supervisor and the host probe;
+//! - the workspace shell of an agent-dir Launch, when executed as
+//!   `/usr/bin/bash` (by `/proc/self/exe`, never `argv[0]`;
+//!   `crate::sandbox::workspace_shell`);
 //! - `submit [<rev>]`, the broker client the agent runs inside its sandbox
 //!   as `/run/tomte-helper/tomted submit HEAD`.
 
@@ -20,6 +23,11 @@ pub const SUBMIT: &str = "submit";
 
 /// Runs `args[1]` if it is a helper subcommand; `None` otherwise.
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
+    if sandbox::running_as_shell() {
+        return Some(fail(&sandbox::workspace_shell(
+            args.iter().skip(1).cloned(),
+        )));
+    }
     let rest = || args.iter().skip(2).cloned();
     match args.get(1).and_then(|a| a.to_str()) {
         Some(sandbox::SANDBOX_EXEC) => Some(fail(&sandbox::sandbox_exec(rest()))),

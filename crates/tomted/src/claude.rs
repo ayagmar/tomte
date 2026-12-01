@@ -6,7 +6,7 @@
 //! the command line, because the rendered manifest is journaled in SQLite
 //! and visible in the host process table:
 //!
-//! - the task prompt is written to `/run/tomte/prompt.md` and the command
+//! - the task prompt is staged as a generation-scoped brief and the command
 //!   only names that file;
 //! - the API key (optional) is copied to `/run/tomte/anthropic-api-key` and
 //!   read by Claude Code's `apiKeyHelper`, then deleted when the Launch ends;
@@ -20,7 +20,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tomte_core::ids::LaunchId;
+use crate::artifacts::ArtifactNames;
+use tomte_core::ids::{Generation, LaunchId};
 
 use crate::error::{Error, Result, io_at};
 use crate::manifest::{HELPER, LaunchExtras, RUNTIME_DIR, RuntimeFile, SOCK_DIR};
@@ -31,8 +32,6 @@ pub const PROVIDER: &str = "Anthropic";
 /// Bumped whenever [`disclosure`] changes what it says; an older acceptance
 /// in `tomte.toml` is then refused.
 pub const DISCLOSURE_VERSION: u32 = 1;
-/// The prompt file in the Launch's socket directory.
-pub const PROMPT_FILE: &str = "prompt.md";
 /// The API key file in the Launch's socket directory.
 pub const API_KEY_FILE: &str = "anthropic-api-key";
 /// The runtime binary's name under [`RUNTIME_DIR`].
@@ -71,8 +70,9 @@ pub struct ClaudeRuntime {
 }
 
 /// One builder Launch as the adapter describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimePlan {
+    /// The private, generation-scoped brief.
+    pub brief: String,
     /// The command inside the sandbox.
     pub command: Vec<OsString>,
     /// Environment and the runtime binary mount.
@@ -84,7 +84,12 @@ pub struct RuntimePlan {
 
 impl ClaudeRuntime {
     /// The Launch for `task` as `launch`.
-    pub fn plan(&self, task: &TaskSpec, launch: &LaunchId) -> Result<RuntimePlan> {
+    pub fn plan(
+        &self,
+        task: &TaskSpec,
+        launch: &LaunchId,
+        generation: Generation,
+    ) -> Result<RuntimePlan> {
         let binary = fs::canonicalize(&self.binary).map_err(io_at(&self.binary))?;
         if !binary.is_file() {
             return Err(Error::Invalid(format!(
@@ -92,13 +97,13 @@ impl ClaudeRuntime {
                 binary.display()
             )));
         }
-        let mut files = vec![(PROMPT_FILE, prompt(task).into_bytes())];
+        let mut files = Vec::new();
+        let brief = ArtifactNames::new(launch, generation).brief;
         let in_runtime = Path::new(RUNTIME_DIR).join(BINARY);
         let mut command: Vec<OsString> = vec![
             in_runtime.into(),
             "--print".into(),
-            format!("Read {SOCK_DIR}/{PROMPT_FILE} and carry out the task it describes in /work.")
-                .into(),
+            format!("Read {SOCK_DIR}/{brief} and carry out the task it describes in /work.").into(),
             "--dangerously-skip-permissions".into(),
         ];
         if let Some(model) = &self.model {
@@ -125,6 +130,7 @@ impl ClaudeRuntime {
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
         Ok(RuntimePlan {
+            brief: prompt(task),
             command,
             extras: LaunchExtras {
                 env,
@@ -133,6 +139,7 @@ impl ClaudeRuntime {
                     host: binary,
                     name: BINARY.to_owned(),
                 }],
+                ..LaunchExtras::default()
             },
             files,
         })
@@ -194,7 +201,7 @@ mod tests {
             op_count: 1,
         };
         let plan = runtime
-            .plan(&task, &LaunchId::new("l-test").unwrap())
+            .plan(&task, &LaunchId::new("l-test").unwrap(), Generation(1))
             .unwrap();
         let visible: Vec<String> = plan
             .command
@@ -208,13 +215,7 @@ mod tests {
                 "{leaked} in {visible:?}"
             );
         }
-        let prompt = &plan
-            .files
-            .iter()
-            .find(|(n, _)| *n == PROMPT_FILE)
-            .unwrap()
-            .1;
-        assert!(String::from_utf8_lossy(prompt).contains("Secret title words"));
+        assert!(plan.brief.contains("Secret title words"));
         let key = &plan
             .files
             .iter()

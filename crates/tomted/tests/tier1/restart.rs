@@ -22,18 +22,18 @@ use crate::common::*;
 
 /// A Launch that survives its daemon: the PTY hangs up when `tomted`
 /// dies, so it ignores SIGHUP and never touches the terminal.
-const LONG_RUNNING: &str = "trap '' HUP; touch /work/up; exec sleep 600";
+pub(crate) const LONG_RUNNING: &str = "trap '' HUP; touch /work/up; exec sleep 600";
 
-const SETTLE: Duration = Duration::from_secs(40);
+pub(crate) const SETTLE: Duration = Duration::from_secs(40);
 
 /// One `tomted serve`; SIGKILLed on drop.
-struct Daemon {
+pub(crate) struct Daemon {
     child: Child,
     home: PathBuf,
 }
 
 impl Daemon {
-    fn start(home: &Path, repo: &Path, extra: &[String]) -> Self {
+    pub(crate) fn start(home: &Path, repo: &Path, extra: &[String]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_tomted"))
             .arg("serve")
             .arg("--home")
@@ -55,7 +55,7 @@ impl Daemon {
         daemon
     }
 
-    fn kill(mut self) {
+    pub(crate) fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
@@ -65,18 +65,18 @@ impl Daemon {
         answer["launches"].as_array().unwrap().clone()
     }
 
-    fn launch(&self, id: &LaunchId) -> Value {
+    pub(crate) fn launch(&self, id: &LaunchId) -> Value {
         self.status()
             .into_iter()
             .find(|l| l["launch"] == id.as_str())
             .unwrap_or_else(|| panic!("{id} not known to tomted"))
     }
 
-    fn state(&self, id: &LaunchId) -> String {
+    pub(crate) fn state(&self, id: &LaunchId) -> String {
         self.launch(id)["state"].as_str().unwrap().to_owned()
     }
 
-    fn wait_state(&self, id: &LaunchId, want: &str) {
+    pub(crate) fn wait_state(&self, id: &LaunchId, want: &str) {
         let deadline = Instant::now() + SETTLE;
         loop {
             let state = self.state(id);
@@ -112,7 +112,7 @@ fn start_request(home: &Path, id: &LaunchId, script: &str) -> Value {
 }
 
 /// Stops the test's scopes however the test ended.
-struct Scopes(Vec<LaunchId>);
+pub(crate) struct Scopes(pub(crate) Vec<LaunchId>);
 
 impl Drop for Scopes {
     fn drop(&mut self) {
@@ -130,7 +130,7 @@ fn unit(home: &Path, id: &LaunchId) -> String {
     format!("tomte-launch-{id}-{}.scope", state_home_tag(home).unwrap())
 }
 
-fn scope_active(id: &LaunchId) -> bool {
+pub(crate) fn scope_active(id: &LaunchId) -> bool {
     Command::new("/usr/bin/systemctl")
         .args(["--user", "is-active", "--quiet"])
         .arg(format!("tomte-launch-{id}-*.scope"))
@@ -169,7 +169,7 @@ fn events(home: &Path, id: &LaunchId) -> Vec<String> {
         .unwrap()
 }
 
-fn db_state(home: &Path, id: &LaunchId) -> String {
+pub(crate) fn db_state(home: &Path, id: &LaunchId) -> String {
     let db = rusqlite::Connection::open(home.join("tomte.db")).unwrap();
     db.query_row(
         "SELECT state FROM launches WHERE launch_id = ?1",
@@ -181,7 +181,7 @@ fn db_state(home: &Path, id: &LaunchId) -> String {
 
 /// A `systemctl` that reports `unit` as `activating` forever, so the
 /// restarted daemon can neither verify it live nor gone.
-fn hiding_systemctl(dir: &Path, home: &Path, hidden: &LaunchId) -> PathBuf {
+pub(crate) fn hiding_systemctl(dir: &Path, home: &Path, hidden: &LaunchId) -> PathBuf {
     let path = dir.join("systemctl-hiding");
     fs::write(
         &path,
@@ -238,7 +238,7 @@ pub(crate) fn paused_pids(ctl: &Path) -> Vec<String> {
         .collect()
 }
 
-fn tool(name: &str, path: &Path) -> String {
+pub(crate) fn tool(name: &str, path: &Path) -> String {
     format!("{name}={}", path.display())
 }
 

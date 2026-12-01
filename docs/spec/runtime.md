@@ -1,4 +1,4 @@
-# S1 Runtime Adapter, `try` and the CLI Surface (S1-10)
+# Runtime adapters and `tomte try`
 
 Code: `crates/tomted/src/` (`claude.rs`, `config.rs`, `session.rs`,
 `observer.rs`, `status.rs`, `helper.rs`, `daemon.rs`) and
@@ -15,7 +15,7 @@ not be able to change the policy that judges it.
 Launch still probes and fails closed), the Confidentiality Disclosure, and
 its acceptance (`--accept-disclosure`, or `yes` typed on a terminal). Without
 acceptance it exits 3 and writes nothing. The disclosure names the provider
-(Anthropic) and what reaches it: source code from the Launch's clone, the
+(Anthropic for Claude; the configured model providers for Pi) and what reaches it: source code from the Launch's clone, the
 task prompt, and the output of the agent's tools. It is transparency, not
 enforcement. `tomte.toml` records the accepted provider and disclosure
 version; `try` and `serve` refuse a missing or older acceptance.
@@ -23,10 +23,12 @@ version; `try` and `serve` refuse a missing or older acceptance.
 | Section | Keys |
 |---|---|
 | top level | `repo` |
-| `[runtime]` | `claude_bin`, `model`, `api_key_file` |
+| `[runtime]` | Claude: `claude_bin`, `model`, `api_key_file`. Pi: `pi_bin`, `model`, `thinking`, `credential_file`, optional `reviewer_model`. |
+| `[resources]` | `heavy`, `browser`: concurrent scopes per class, each defaulting to 1. |
 | `[disclosure]` | `provider`, `version` |
 | `[forge]` | `remote`, `repo`, `base_branch`, `api`, `token_file`, `observe_interval_secs` |
 | `[recording]` | `raw` (class 3, off by default) |
+| `[resources]` | `heavy`, `browser`: concurrent Launch scopes holding each resource permit (1 each by default); see [state-machines.md](state-machines.md#resource-permits-schedulers) |
 
 ## The Claude adapter
 
@@ -38,13 +40,13 @@ secret goes on the command line:
 | What | How it reaches the Launch |
 |---|---|
 | Claude Code binary | read-only bind at `/run/tomte-runtime/claude` (a single-file build; Landlock adds `/run/tomte-runtime` read-only) |
-| Task prompt | `/run/tomte/prompt.md`; the command only names the file |
+| Task prompt | `/run/tomte/launch-<id>-g<generation>-brief.md`; the command only names the file |
 | API key (optional) | `/run/tomte/anthropic-api-key`, read by Claude Code's `apiKeyHelper`; removed when the Launch ends or the session fails, and swept from every Launch at daemon start |
 | Broker token | `TOMTE_BROKER_TOKEN`, set by the in-sandbox helper from `/run/tomte/token` just before exec |
 | `TOMTE_BROKER_SOCKET`, `TOMTE_LAUNCH_ID`, `TOMTE_TASK_ID` | manifest environment |
 | Claude Code state | `CLAUDE_CONFIG_DIR=/tmp/claude`, outside the workspace and any candidate |
 
-The command is `claude --print "Read /run/tomte/prompt.md ..."
+The command is `claude --print "Read <brief-path> ..."
 --dangerously-skip-permissions [--model M] [--settings {apiKeyHelper}]`.
 The prompt tells the agent to commit in `/work` and submit once with
 `/run/tomte-helper/tomted submit HEAD`. That client is the helper binary
@@ -56,6 +58,22 @@ then validates and pushes exactly that object ([broker.md](broker.md)).
 The manifest refuses extra environment that overrides its own variables
 (`PATH`, `HOME`, `TERM`, `LANG`) or names `TOMTE_BROKER_TOKEN`, and runtime
 file names that are not plain file names.
+
+## The Pi adapter
+
+Configure a trusted, standalone Pi 1.7.0 executable, not a shell wrapper around an installation in your home directory. Before signaling readiness, the sandbox helper runs `pi --version` from `/` with an empty environment and checks the exact reply. This is a compatibility check, not binary authentication. Do not configure an untrusted executable. The adapter currently requires `/bin/sh`, `/usr/bin/sh` and `/bin/bash` to resolve to `/usr/bin/bash`; otherwise it cannot interpose on all shell paths and refuses the manifest.
+
+Pi starts in an empty `HOME` outside `/work`. It gets only the selected provider's literal API key or OAuth entry from a private owner-supplied `auth.json`. The adapter rejects symlinks, non-regular files, group/other access and dynamic key commands. A guard removes the private agent directory on exit; daemon startup sweeps copies left by a crash. Use a dedicated credential: OAuth refreshes in a Launch are not written back to your source file.
+
+Print mode uses `--model`, `--thinking`, `--no-session`, `--no-extensions`, `--no-mcp` and `--tools bash`. Pi cannot discover `.pi` in the workspace from its startup directory. The installed bash entry point is the Tomte helper: before a workspace command executes it seals descriptors, moves to `/work`, and applies a nested Landlock domain that excludes the agent directory. The owner-configured Pi process is trusted with the credential. The boundary relies on the supported runtime sending workspace commands through bash; it does not protect against malicious changes to Pi itself.
+
+Reviewers mount only their brief and report under `/run/tomte`, not the mutation token or broker socket. `Daemon::review` reads at most 256 KiB plus one overflow byte after a clean exit and confirmed reap. Only one fenced `tomte-review` JSON block is parsed. A malformed report yields `Unknown`; prose is never a verdict. Recovery marks an interrupted review report invalid, even if its file looks complete. It does not treat the reviewer as a completed builder. The report and its Launch identity are inputs to later assignment and candidate checks, not a readiness decision.
+
+## Generation artifacts and permits
+
+Before registration, the daemon writes the brief and creates an empty report in the Launch's private directory. Each name includes the Launch ID and generation. A no-replace rename publishes each `0600` file. The sandbox can write its own report, but cannot replace the brief, rename the report or access a successor's directory.
+
+Registration, the active artifact reference and any requested resource permits commit in one transaction. Staging failure never moves the reference. The reference means *last committed staged generation*, not proof of spawn: if a registration acknowledgment arrives late or setup fails, inspect the Launch state. A successor needs a higher generation and a terminal, confirmed-gone predecessor. After a restart, outstanding permits block new registrations until their scopes have been probed. Confirmation that a scope is live preserves its reservation; only confirmation that it is gone releases capacity. `try` builders reserve `heavy`.
 
 ## `try`
 

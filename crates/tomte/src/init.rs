@@ -10,7 +10,8 @@ use std::process::ExitCode;
 use clap::Args;
 use tomted::claude;
 use tomted::config::{
-    DisclosureAck, ForgeFile, OBSERVE_INTERVAL_SECS, RecordingSettings, RuntimeSettings, Settings,
+    ForgeFile, OBSERVE_INTERVAL_SECS, RecordingSettings, ResourceSettings, RuntimeSettings,
+    Settings,
 };
 use tomted::host::{self, HostTools};
 use tomted::{Config, Engine};
@@ -30,7 +31,19 @@ pub struct InitArgs {
     /// The Claude Code executable (a single-file build); searched on PATH.
     #[arg(long, default_value = "claude")]
     claude_bin: PathBuf,
-    /// The Claude model to use.
+    /// Use a standalone Pi executable instead of Claude.
+    #[arg(long, requires_all = ["model", "credential_file"], conflicts_with = "api_key_file")]
+    pi_bin: Option<PathBuf>,
+    /// Pi provider credential file, readable only by its owner.
+    #[arg(long, requires = "pi_bin")]
+    credential_file: Option<PathBuf>,
+    /// Pi reasoning effort (default: medium).
+    #[arg(long, requires = "pi_bin")]
+    thinking: Option<tomted::pi::Thinking>,
+    /// Pi model for independent review (defaults to --model).
+    #[arg(long, requires = "pi_bin")]
+    reviewer_model: Option<String>,
+    /// Model to use (provider/model for Pi).
     #[arg(long)]
     model: Option<String>,
     /// A file holding the Anthropic API key.
@@ -78,7 +91,15 @@ pub fn run(home: &Path, repo: &Path, args: InitArgs) -> Result<ExitCode, tomted:
         }
     }
     println!();
-    print!("{}", claude::disclosure());
+    if args.pi_bin.is_some() {
+        let model = args.model.as_deref().unwrap_or_default();
+        let reviewer = args.reviewer_model.as_deref().unwrap_or(model);
+        println!(
+            "Confidentiality Disclosure (pi, version 1)\n\nPi sends repository source, task briefs and sandbox command output to the providers of {model} (builder) and {reviewer} (reviewer). Tomte does not inspect or limit those transfers. Only continue if you may share this data with both providers."
+        );
+    } else {
+        print!("{}", claude::disclosure());
+    }
     println!();
     if !accepted(args.accept_disclosure) {
         eprintln!(
@@ -87,8 +108,25 @@ pub fn run(home: &Path, repo: &Path, args: InitArgs) -> Result<ExitCode, tomted:
         );
         return Ok(ExitCode::from(NOT_ACCEPTED));
     }
-    let claude_bin = resolve_binary(&args.claude_bin)?;
-    let api_key_file = args.api_key_file.as_deref().map(absolute).transpose()?;
+    let runtime = match args.pi_bin {
+        Some(bin) => RuntimeSettings::Pi {
+            pi_bin: resolve_binary(&bin)?,
+            model: args
+                .model
+                .ok_or_else(|| tomted::Error::Invalid("--pi-bin requires --model".into()))?,
+            thinking: args.thinking.unwrap_or(tomted::pi::Thinking::Medium),
+            reviewer_model: args.reviewer_model,
+            credential_file: std::path::absolute(args.credential_file.ok_or_else(|| {
+                tomted::Error::Invalid("--pi-bin requires --credential-file".into())
+            })?)
+            .map_err(|e| tomted::Error::Invalid(e.to_string()))?,
+        },
+        None => RuntimeSettings::Claude {
+            claude_bin: resolve_binary(&args.claude_bin)?,
+            model: args.model,
+            api_key_file: args.api_key_file.as_deref().map(absolute).transpose()?,
+        },
+    };
     let forge_token_file = args.forge_token_file.as_deref().map(absolute).transpose()?;
     let repo = absolute(repo)?;
     if !args.force && Settings::path(home).exists() {
@@ -102,12 +140,8 @@ pub fn run(home: &Path, repo: &Path, args: InitArgs) -> Result<ExitCode, tomted:
     drop(engine);
     let settings = Settings {
         repo,
-        runtime: RuntimeSettings {
-            claude_bin,
-            model: args.model,
-            api_key_file,
-        },
-        disclosure: DisclosureAck::current(),
+        disclosure: runtime.disclosure(),
+        runtime,
         forge: args
             .remote
             .zip(args.forge_repo)
@@ -122,16 +156,19 @@ pub fn run(home: &Path, repo: &Path, args: InitArgs) -> Result<ExitCode, tomted:
         recording: RecordingSettings {
             raw: args.raw_recording,
         },
+        resources: ResourceSettings::default(),
     };
     settings.save(home, args.force)?;
     println!(
         "disclosure accepted: {} (version {})",
-        claude::PROVIDER,
-        claude::DISCLOSURE_VERSION
+        settings.disclosure.provider, settings.disclosure.version
     );
     println!("wrote {}", Settings::path(home).display());
     println!("repository: {}", settings.repo.display());
-    println!("claude: {}", settings.runtime.claude_bin.display());
+    match &settings.runtime {
+        RuntimeSettings::Claude { claude_bin, .. } => println!("claude: {}", claude_bin.display()),
+        RuntimeSettings::Pi { pi_bin, .. } => println!("pi: {}", pi_bin.display()),
+    }
     match &settings.forge {
         Some(f) => println!("forge: {} -> {} (base {})", f.remote, f.repo, f.base_branch),
         None => println!("forge: none (submissions are refused until --remote/--forge-repo)"),
@@ -174,7 +211,7 @@ fn resolve_binary(bin: &Path) -> Result<PathBuf, tomted::Error> {
         .map_or_else(
             || {
                 Err(tomted::Error::Invalid(format!(
-                    "{} not found on PATH; pass --claude-bin",
+                    "{} not found on PATH; specify the executable path",
                     bin.display()
                 )))
             },

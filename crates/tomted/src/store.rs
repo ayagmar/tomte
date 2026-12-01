@@ -34,7 +34,7 @@ mod waits;
 pub use attempt_events::AttemptRecord;
 pub use changes::label as change_label;
 pub use evidence_records::ReviewIngestion;
-pub use launches::state_label;
+pub use launches::{LaunchClaims, state_label};
 pub use permits::{PermitCapacity, PermitOp};
 pub use recording::{
     Excerpt, ExcerptSize, GapRecord, JournalRows, RawRecord, Recorded, gap_class_text,
@@ -419,6 +419,21 @@ CREATE TABLE push_boot_witnesses (
     machine_id TEXT NOT NULL,
     boot_id TEXT NOT NULL
 ) STRICT;
+",
+    r"
+CREATE TABLE active_launch_artifacts (
+    attempt_id TEXT PRIMARY KEY,
+    launch_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('builder','reviewer')),
+    FOREIGN KEY (launch_id,generation) REFERENCES launches(launch_id,generation)
+) STRICT;
+-- Terminal Launches without a permit cannot accept a new Launch event.
+CREATE TABLE terminal_scope_absences (launch_id TEXT PRIMARY KEY REFERENCES launches(launch_id)) STRICT;
+CREATE VIEW confirmed_launch_absence AS
+ SELECT launch_id FROM terminal_scope_absences
+ UNION ALL SELECT launch_id FROM resource_permits WHERE state='gone'
+ UNION ALL SELECT launch_id FROM launch_events WHERE event IN ('ScopeReaped','ScopeConfirmedGone');
 ",
 ];
 
@@ -1295,7 +1310,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
