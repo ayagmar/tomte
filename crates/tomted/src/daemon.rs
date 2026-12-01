@@ -337,9 +337,10 @@ impl Daemon {
     /// owner requests until the process ends.
     pub fn serve(mut self) -> Result<()> {
         let owner = bind(&owner_socket(&self.home))?;
-        if let Some(port) = self.dashboard {
-            crate::dashboard::start(&self.home, port, self.draft_ci.clone())?;
-        }
+        let _dashboard = self
+            .dashboard
+            .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
+            .transpose()?;
         let recovery = self.recovery.take();
         let (ready, recovered) = mpsc::channel();
         let needs_broker = self.broker.is_some();

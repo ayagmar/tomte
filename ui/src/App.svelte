@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
+  import { login, logout, read } from './session';
   import { Button } from 'bits-ui';
   import { consume, sections, snapshot, type Snapshot, type Section } from './projection';
 
   let token = $state('');
-  let connection = $state<'locked' | 'connecting' | 'live' | 'retrying'>('locked');
+  let connection = $state<'locked' | 'connecting' | 'live' | 'retrying' | 'locking'>('locked');
   let error = $state('');
   let rows = $state<Snapshot>();
   let updated = $state('');
@@ -14,22 +15,49 @@
     session?.abort(); session = undefined;
     token = ''; rows = undefined; updated = ''; connection = 'locked';
   }
-  onDestroy(close);
+  onMount(() => {
+    const controller = begin();
+    void observe(controller);
+    return close;
+  });
+  function begin() {
+    session = new AbortController();
+    error = ''; connection = 'connecting';
+    return session;
+  }
+  async function lock() {
+    close();
+    connection = 'locking';
+    try {
+      if (!(await logout()).ok) throw Error();
+    } catch { error = 'Could not clear the browser cookie. Restart the daemon to invalidate it.'; }
+    connection = 'locked';
+  }
   async function signIn(event: SubmitEvent) {
     event.preventDefault();
-    const controller = new AbortController();
-    session = controller;
-    const options: RequestInit = { headers: { Authorization: `Bearer ${token.trim()}` }, signal: controller.signal, redirect:'error', credentials:'omit', cache:'no-store' };
-    token = ''; error = ''; connection = 'connecting';
+    const controller = begin();
+    const exchange = login(token, controller.signal);
+    token = '';
+    try {
+      const response = await exchange;
+      if (!response.ok) throw Error();
+    } catch {
+      if (!controller.signal.aborted) { close(); error = 'Sign-in failed. Check the daemon and its current token.'; }
+      return;
+    }
+    await observe(controller);
+  }
+  async function observe(controller: AbortController) {
     function apply(next: Snapshot) {
       if (controller.signal.aborted) return;
       rows = next; updated = new Date().toLocaleTimeString(); connection = 'live';
     }
     while (!controller.signal.aborted) {
       try {
-        for (const path of ['/api/snapshot', '/api/events']) {
-          const response = await fetch(path, options);
-          if (response.status === 401) { close(); error = 'Token refused. Use the token from this daemon session.'; return; }
+        for (const path of ['/api/snapshot', '/api/events'] as const) {
+          const response = await read(path, controller.signal);
+          if (controller.signal.aborted) return;
+          if (response.status === 401) { close(); return; }
           if (!response.ok || !response.body) throw Error('Projection unavailable');
           if (path === '/api/snapshot') apply(snapshot(await response.json()));
           else await consume(response.body, apply);
@@ -52,8 +80,10 @@
       <Button.Root type="submit">Sign in</Button.Root>
     </form>
     {#if error}<p role="alert">{error}</p>{/if}
+  {:else if connection === 'locking'}
+    <p role="status">Clearing session…</p>
   {:else}
-    <div class="heading"><h1>Activity</h1><Button.Root onclick={close}>Lock dashboard</Button.Root></div>
+    <div class="heading"><h1>Activity</h1><Button.Root onclick={lock}>Lock dashboard</Button.Root></div>
     <p><span role="status">{connection === 'live' ? 'Connected' : connection === 'connecting' ? 'Connecting…' : 'Disconnected. Retrying…'}</span>{updated ? ` · Last snapshot ${updated}` : ''}</p>
     {#if rows}
       {#each sections as key}

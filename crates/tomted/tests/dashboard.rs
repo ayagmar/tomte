@@ -10,7 +10,10 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
-use tomte_core::ids::AttemptId;
+use tomte_core::{
+    ids::{AttemptId, Generation, LaunchId},
+    launch::{Launch, LaunchEvent},
+};
 use tomted::{engine::DB_FILE, store::Store};
 
 struct Process(Child);
@@ -78,6 +81,29 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         .insert_attempt(&id, task.split_whitespace().next().unwrap(), 1)
         .unwrap();
     store.set_attempt_budget(&id, 2, 1, 1).unwrap();
+    let launch = Launch::registered(
+        LaunchId::new("fixture-launch").unwrap(),
+        id.clone(),
+        Generation(1),
+    );
+    store
+        .register_launch(&launch, "fixture.scope", "[]", 2)
+        .unwrap();
+    for event in [
+        LaunchEvent::ScopeSpawned,
+        LaunchEvent::ProcessExited(0),
+        LaunchEvent::ScopeReaped,
+        LaunchEvent::ReportConsumed,
+    ] {
+        store.record_launch_event(launch.id(), event, 3).unwrap();
+    }
+    // A home previously recorded with raw recording enabled. Seed the same
+    // launch the CLI reports, not an orphan that the projection cannot reach.
+    let db = rusqlite::Connection::open(home.join(DB_FILE)).unwrap();
+    db.execute_batch("INSERT INTO excerpts VALUES ('fixture-launch', 1, 'PRIVATE-EXCERPT', length('PRIVATE-EXCERPT'), 0, 3);
+        INSERT INTO raw_records VALUES ('fixture-launch', 1, 'prompt', CAST('PRIVATE-PROMPT' AS BLOB), 3);
+        INSERT INTO raw_records VALUES ('fixture-launch', 2, 'pty', CAST('PRIVATE-PTY' AS BLOB), 3);").unwrap();
+    drop(db);
     drop(store);
     cli(&["attempt", "park", "att-ui", "--reason", "PRIVATE-NOTE"]);
     // A previous daemon died without removing its session credential.
@@ -119,7 +145,62 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
     let local = format!("Host: {host}\r\n");
     let auth = format!("Authorization: Bearer {token}\r\n");
     let valid = format!("{local}{auth}Origin: http://{host}\r\n");
+    let mut login = String::new();
+    request(host, "POST", "/auth/session", &valid)
+        .read_to_string(&mut login)
+        .unwrap();
+    assert!(login.starts_with("HTTP/1.1 204 "));
+    let set = login
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap();
+    let (cookie, attributes) = set.split_once(';').unwrap();
+    assert!(
+        attributes.contains("HttpOnly")
+            && attributes.contains("SameSite=Strict")
+            && attributes.contains("Path=/")
+    );
+    assert!(!set.contains(token));
+    let session = format!("{local}Cookie: unrelated=1; {cookie}\r\n");
     for (method, path, headers, code) in [
+        ("POST", "/auth/session", session.as_str(), 403),
+        ("POST", "/auth/session", &format!("{local}{auth}"), 403),
+        (
+            "POST",
+            "/auth/session",
+            &format!("{session}Origin: http://{host}\r\n"),
+            401,
+        ),
+        (
+            "POST",
+            "/auth/session",
+            &format!("{local}Origin: http://{host}\r\nAuthorization: Bearer wrong\r\n"),
+            401,
+        ),
+        (
+            "POST",
+            "/auth/session",
+            &format!("Host: evil.example\r\n{auth}Origin: http://{host}\r\n"),
+            403,
+        ),
+        (
+            "POST",
+            "/auth/session",
+            &format!("{local}{auth}Origin: http://evil.example\r\n"),
+            403,
+        ),
+        (
+            "GET",
+            "/api/snapshot",
+            &format!("{local}Cookie: {cookie}bad\r\n"),
+            401,
+        ),
+        (
+            "GET",
+            "/api/events",
+            &format!("{session}Origin: http://evil.example\r\n"),
+            403,
+        ),
         ("GET", "/api/snapshot", local.as_str(), 401),
         ("GET", "/api/events", &local, 401),
         (
@@ -164,6 +245,7 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
             .unwrap();
         assert!(reply.starts_with(&format!("HTTP/1.1 {code} ")));
         assert!(!reply.to_lowercase().contains("access-control-allow"));
+        assert!(!reply.contains("Set-Cookie:"));
     }
     let status =
         || serde_json::from_str::<Value>(&cli(&["status", "--offline", "--json"])).unwrap();
@@ -177,8 +259,14 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
     let snapshot: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(snapshot, before["dashboard"]);
     assert!(snapshot["work"].to_string().contains("Parked"));
-    let mut slow = request(host, "GET", "/api/events", &valid);
+    let mut cookie_snapshot = String::new();
+    request(host, "GET", "/api/snapshot", &session)
+        .read_to_string(&mut cookie_snapshot)
+        .unwrap();
+    assert!(cookie_snapshot == reply);
+    let mut slow = request(host, "GET", "/api/events", &session);
     let (first, data) = frame(&mut slow);
+    assert!(!data.to_string().contains("PRIVATE-"));
     assert_eq!(data, snapshot);
     // Leave the stream unread while the owner commits a lifecycle transition.
     cli(&["attempt", "resume", "att-ui", "--ack", "PRIVATE-NOTE"]);
@@ -200,9 +288,20 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         host,
         "GET",
         "/api/events",
-        &format!("{valid}Last-Event-ID: {first}\r\n"),
+        &format!("{session}Last-Event-ID: {first}\r\n"),
     ));
     assert!(id > first);
     assert_eq!(rows, after["dashboard"]);
+    assert!(!rows.to_string().contains("PRIVATE-"));
+    let mut cleared = String::new();
+    request(
+        host,
+        "DELETE",
+        "/auth/session",
+        &format!("{session}Origin: http://{host}\r\n"),
+    )
+    .read_to_string(&mut cleared)
+    .unwrap();
+    assert!(cleared.contains("Max-Age=0"));
     assert!(!fs::read_to_string(log).unwrap().contains(token));
 }
