@@ -42,6 +42,7 @@ fn select(
     lanes_enabled: bool,
     broker: bool,
     running: &BTreeSet<AttemptId>,
+    readable: &BTreeSet<OpId>,
     now: ObservedAt,
 ) -> Result<Option<(WorkId, Action)>> {
     let mut work = BTreeMap::new();
@@ -115,6 +116,12 @@ fn select(
                 work.insert(put(WorkClass::Ready), Action::Ready(task.task.clone()));
                 continue;
             }
+            if !r.submissions.iter().any(|s| {
+                s.change.as_ref() == Some(r.view().change)
+                    && readable.contains(&s.submission.push_op)
+            }) {
+                continue;
+            }
             let Some(binding) = EvidenceBinding::current(r.view().change) else {
                 continue;
             };
@@ -183,13 +190,25 @@ pub(crate) struct Scheduler {
     builders: BTreeMap<AttemptId, thread::JoinHandle<()>>,
 }
 impl Scheduler {
-    pub(crate) fn tick(&mut self, d: &Arc<Daemon>) -> Result<Option<WorkId>> {
+    pub(crate) fn tick(
+        &mut self,
+        d: &Arc<Daemon>,
+        readable: BTreeSet<OpId>,
+    ) -> Result<Option<WorkId>> {
         self.builders.retain(|_, j| !j.is_finished());
         let running = self.builders.keys().cloned().collect();
         let enabled = d.draft_ci.is_some() && d.runtime.as_ref().and_then(|r| r.pi()).is_some();
         let broker = d.broker.is_some();
-        let Some((work, action)) =
-            d.ask(move |e| select(e, enabled, broker, &running, ObservedAt(now_ms())))?
+        let Some((work, action)) = d.ask(move |e| {
+            select(
+                e,
+                enabled,
+                broker,
+                &running,
+                &readable,
+                ObservedAt(now_ms()),
+            )
+        })?
         else {
             return Ok(None);
         };
@@ -310,10 +329,17 @@ mod tests {
             .apply_attempt_event(&a, AttemptEvent::OwnerParked, 3)
             .unwrap();
         let tick = |e: &mut Engine, now| {
-            select(e, true, true, &BTreeSet::new(), ObservedAt(now))
-                .unwrap()
-                .unwrap()
-                .0
+            select(
+                e,
+                true,
+                true,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                ObservedAt(now),
+            )
+            .unwrap()
+            .unwrap()
+            .0
         };
         let first = tick(&mut e, 100);
         assert_eq!(

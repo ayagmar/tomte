@@ -15,11 +15,51 @@ use crate::store::change_label;
 /// One pass for a running daemon; returns log lines.
 pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
     let mut lines = Vec::new();
+    let mut readable = std::collections::BTreeSet::new();
+    let mut observations = Vec::new();
+    if let Some(broker) = &daemon.broker {
+        let open = match daemon.ask(|e| e.open_changes()) {
+            Ok(open) => open,
+            Err(err) => return vec![format!("observer: {err}")],
+        };
+        for (op, change) in open {
+            if daemon.draft_ci.is_some()
+                && let Err(err) = broker.lane_source(&op)
+            {
+                lines.push(format!("change of {op}: {err}"));
+                continue;
+            }
+            let Some(candidate) = change.state().candidate() else {
+                continue;
+            };
+            let now = now_ms();
+            let poll = broker.forge().pull(candidate.pr_number).and_then(|pr| {
+                let event = forge::observed_pull(change.state(), pr.clone(), ObservedAt(now))?;
+                Ok((pr, event))
+            });
+            match poll {
+                Ok((_, Some(event))) => {
+                    match crate::lanes::record_observed(daemon, op.clone(), change, event) {
+                        Ok(Some(c)) => {
+                            lines.push(format!("change of {op}: {}", change_label(c.state())))
+                        }
+                        Ok(None) => {}
+                        Err(err) => lines.push(format!("change of {op}: {err}")),
+                    }
+                }
+                Ok((pr, None)) => {
+                    readable.insert(op.clone());
+                    observations.push((op, change, pr, now));
+                }
+                Err(err) => lines.push(format!("change of {op}: forge poll failed: {err}")),
+            }
+        }
+    }
     let selected = match daemon
         .scheduler
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tick(daemon)
+        .tick(daemon, readable)
     {
         Ok(work) => work,
         Err(err) => {
@@ -30,77 +70,40 @@ pub fn observe(daemon: &std::sync::Arc<Daemon>) -> Vec<String> {
     let Some(broker) = &daemon.broker else {
         return lines;
     };
-    let open = match daemon.ask(|e| e.open_changes()) {
-        Ok(open) => open,
-        Err(err) => return vec![format!("observer: {err}")],
-    };
-    for (op, change) in open {
-        if daemon.draft_ci.is_some()
-            && let Err(err) = broker.lane_source(&op)
-        {
-            lines.push(format!("change of {op}: {err}"));
-            continue;
-        }
-        let forge = broker.forge();
-        let now = now_ms();
+    let forge = broker.forge();
+    for (op, change, pr, now) in observations {
         let Some(candidate) = change.state().candidate() else {
             continue;
         };
-        let pr = match forge.pull(candidate.pr_number) {
-            Ok(pr) => pr,
-            Err(err) => {
-                lines.push(format!("change of {op}: forge poll failed: {err}"));
-                continue;
-            }
-        };
-        let result = match forge::observed_pull(change.state(), pr.clone(), ObservedAt(now)) {
-            Ok(Some(event)) => crate::lanes::record_observed(daemon, op.clone(), change, event)
-                .map(|c| c.map(|c| change_label(c.state()))),
-            Ok(None) => {
-                if let Err(err) =
-                    crate::lanes::advance(daemon, &op, &change, None, selected.as_ref())
-                {
-                    lines.push(format!("lanes of {op}: {err}"));
+
+        if let Err(err) = crate::lanes::advance(daemon, &op, &change, None, selected.as_ref()) {
+            lines.push(format!("lanes of {op}: {err}"));
+        }
+        let result = if let (Some(policy), Some(binding)) = (
+            &daemon.draft_ci,
+            tomte_core::evidence::EvidenceBinding::current(&change),
+        ) {
+            match forge.draft_ci_for_pull(pr, &binding, candidate.target_ref.as_str(), policy) {
+                Ok(obs) => {
+                    let key = op.clone();
+                    let ci_policy = policy.clone();
+                    daemon
+                        .ask(move |e| e.store.record_lane_ci(&key, &obs, &ci_policy, now))
+                        .and_then(|()| {
+                            crate::lanes::advance(daemon, &op, &change, Some(policy), None)
+                        })
                 }
-                if let (Some(policy), Some(binding)) = (
-                    &daemon.draft_ci,
-                    tomte_core::evidence::EvidenceBinding::current(&change),
-                ) {
-                    match forge.draft_ci_for_pull(
-                        pr,
-                        &binding,
-                        candidate.target_ref.as_str(),
-                        policy,
-                    ) {
-                        Ok(obs) => {
-                            let key = op.clone();
-                            let ci_policy = policy.clone();
-                            daemon
-                                .ask(move |e| e.store.record_lane_ci(&key, &obs, &ci_policy, now))
-                                .and_then(|()| {
-                                    crate::lanes::advance(daemon, &op, &change, Some(policy), None)
-                                })
-                                .map(|()| None)
-                        }
-                        Err(err) => {
-                            lines.push(format!("draft CI of {op}: {err}"));
-                            // The reviewer may have exited during the CI read.
-                            crate::lanes::advance(daemon, &op, &change, None, None).map(|()| None)
-                        }
-                    }
-                } else {
-                    Ok(None)
+                Err(err) => {
+                    lines.push(format!("draft CI of {op}: {err}"));
+                    // The reviewer may have exited during the CI read.
+                    crate::lanes::advance(daemon, &op, &change, None, None)
                 }
             }
-            Err(err) => {
-                lines.push(format!("change of {op}: forge poll failed: {err}"));
-                continue;
-            }
+        } else {
+            Ok(())
         };
-        match result {
-            Ok(Some(label)) => lines.push(format!("change of {op}: {label}")),
-            Ok(None) => {}
-            Err(err) => lines.push(format!("change of {op}: {err}")),
+        if let Err(err) = result {
+            lines.push(format!("change of {op}: {err}"));
         }
     }
     lines

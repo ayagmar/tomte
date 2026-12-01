@@ -438,6 +438,66 @@ fn retarget_at_identical_oid_invalidates_authenticated_pass() {
     assert!(!passed(&r.report()));
 }
 #[test]
+fn unreadable_review_pr_does_not_starve_an_unrelated_builder() {
+    let r = Run::new(false);
+    let pr = r
+        .report()
+        .view()
+        .change
+        .state()
+        .candidate()
+        .unwrap()
+        .pr_number;
+    r.forge.unavailable(&format!("pulls/{}", pr.0)).release();
+    let task =
+        r.d.ask(|e| {
+            e.add_task(NewTask {
+                title: "unrelated".into(),
+                body: String::new(),
+                acceptance: vec![],
+                deps: vec![],
+            })
+        })
+        .unwrap()
+        .task_id;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let lines = observer::observe(&r.d);
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.contains("forge poll failed") && s.contains("503")),
+            "{lines:?}"
+        );
+        let task = task.clone();
+        if r.d
+            .ask(move |e| {
+                Ok(tomted::status::task_report(e.store(), &task)?
+                    .attempt
+                    .is_some_and(|r| {
+                        r.launches
+                            .iter()
+                            .any(|l| l.state() == LaunchState::Completed)
+                    }))
+            })
+            .unwrap()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unrelated builder never completed"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        r.report().launches.len(),
+        1,
+        "unreadable review was dispatched"
+    );
+}
+
+#[test]
 fn reviewer_reaped_during_unavailable_jobs_poll_parks_without_another_poll() {
     use tomte_core::review::RoundParkReason;
     let r = Run::with_script(false, &SCRIPT.replace("verdict='FIRST_VERDICT'", "exit 0"));
