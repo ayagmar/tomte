@@ -166,7 +166,7 @@ impl Engine {
     }
 }
 
-fn free_bytes(dir: &Path) -> Result<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(dir).map_err(|e| Error::Io {
         path: dir.to_path_buf(),
         source: e.into(),

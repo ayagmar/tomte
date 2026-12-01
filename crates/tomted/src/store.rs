@@ -22,6 +22,8 @@ use crate::task::TaskSpec;
 
 mod attempt_events;
 mod changes;
+mod cordons;
+pub use cordons::ActiveCordon;
 mod evidence_records;
 mod launches;
 mod permits;

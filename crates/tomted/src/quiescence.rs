@@ -68,17 +68,20 @@ impl BootWitness {
     }
 
     fn valid(&self) -> bool {
-        let hex = |s: &str| {
-            s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
         self.machine.len() == 32
-            && hex(&self.machine)
+            && lower_hex(&self.machine)
             && self.machine.bytes().any(|b| b != b'0')
-            && self.boot.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-            && self.boot.split('-').all(hex)
-            && self.boot.bytes().any(|b| b != b'0' && b != b'-')
+            && valid_boot_id(&self.boot)
     }
+}
+fn lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub(crate) fn valid_boot_id(id: &str) -> bool {
+    id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.split('-').all(lower_hex)
+        && id.bytes().any(|b| b != b'0' && b != b'-')
 }
 
 #[derive(Debug, Default)]

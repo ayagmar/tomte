@@ -434,6 +434,11 @@ fn run(cli: Cli) -> Result<ExitCode, tomted::Error> {
 /// its divergences, and for a task its latest Attempt with its Launches,
 /// submission intents and Change.
 fn why(config: Config, target: &str) -> Result<ExitCode, tomted::Error> {
+    if target == "host" {
+        let s = tomted::store::Store::open_read_only(&config.home.join(tomted::engine::DB_FILE))?;
+        println!("{}", run::host_report(&config.home, &s)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     let policy = run::reporting_policy(&config.home)?;
     let access = run::Access::open(config)?;
     if let run::Access::Engine(engine) = &access {

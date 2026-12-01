@@ -341,6 +341,17 @@ impl Daemon {
             .dashboard
             .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
             .transpose()?;
+        let telemetry = self.journal.clone();
+        thread::spawn(move || {
+            loop {
+                if let Err(err) = telemetry
+                    .ask(|engine| engine.sample_host(&crate::telemetry::LinuxReader::default()))
+                {
+                    log(&format!("host telemetry: {err}"));
+                }
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
         let recovery = self.recovery.take();
         let (ready, recovered) = mpsc::channel();
         let needs_broker = self.broker.is_some();
@@ -646,6 +657,15 @@ fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
             .map_err(|err| Error::Invalid(format!("invalid recovery request: {err}")))
             .and_then(|request| recover(daemon, request))
             .unwrap_or_else(error_json)
+    } else if line == "host-sample" {
+        daemon
+            .ask(|e| {
+                use crate::telemetry::{LinuxReader, Reader};
+                Ok(json!(
+                    e.host_sample(LinuxReader::default().now().ok().as_ref())
+                ))
+            })
+            .unwrap_or_else(error_json)
     } else {
         owner_request(line, &daemon.sup, &daemon.repo)
     };
@@ -656,6 +676,24 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
     use crate::control::RecoveryRequest;
     use tomte_core::ids::OpId;
     match request {
+        RecoveryRequest::Rehearse { bounds } => {
+            let tier1 = crate::host::probe(daemon.sup.tools.clone())
+                .map(drop)
+                .map_err(|e| Error::Admission(e.to_string()));
+            let forge = daemon
+                .broker
+                .as_ref()
+                .ok_or_else(|| Error::Admission("no forge configured".into()))
+                .and_then(|b| b.forge().auth_ready());
+            daemon.ask(move |engine| {
+                Ok(engine.rehearse(
+                    bounds,
+                    tier1,
+                    forge,
+                    &crate::telemetry::LinuxReader::default(),
+                ))
+            })
+        }
         RecoveryRequest::Shift { command } => daemon.ask(move |e| e.shift_command(command)),
         RecoveryRequest::Attempt { attempt, command } => {
             let id = tomte_core::ids::AttemptId::new(attempt)?;

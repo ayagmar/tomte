@@ -4,6 +4,9 @@ use tomted::control::ShiftCommand;
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Check whether this host can run a bounded unattended shift.
+    #[command(subcommand)]
+    Shift(Shift),
     /// Answer a pending shift question before its boot-scoped deadline.
     #[command(subcommand)]
     Decision(Decision),
@@ -16,6 +19,17 @@ pub enum Commands {
     /// Read immutable shift outcome receipts.
     #[command(subcommand)]
     Receipt(Receipt),
+}
+#[derive(Subcommand)]
+pub enum Shift {
+    Rehearse {
+        #[arg(long)]
+        max_duration_secs: Option<u64>,
+        #[arg(long)]
+        max_launches: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 #[derive(Subcommand)]
 pub enum Decision {
@@ -79,17 +93,14 @@ pub enum Receipt {
 impl Commands {
     pub fn run(self, config: tomted::Config) -> Result<std::process::ExitCode, tomted::Error> {
         let json = match &self {
-            Self::Decision(Decision::Answer { json, .. })
+            Self::Shift(Shift::Rehearse { json, .. })
+            | Self::Decision(Decision::Answer { json, .. })
             | Self::Incident(Incident::Ack { json, .. } | Incident::Resolve { json, .. })
             | Self::Cordon(Cordon::Set(Cause { json, .. }) | Cordon::Clear(Cause { json, .. }))
             | Self::Receipt(Receipt::List { json, .. } | Receipt::Show { json, .. }) => *json,
         };
-        let reply = crate::run::recovery_reply(
-            config,
-            tomted::control::RecoveryRequest::Shift {
-                command: self.into(),
-            },
-        )?;
+        let rehearsal = matches!(self, Self::Shift(Shift::Rehearse { .. }));
+        let reply = crate::run::recovery_reply(config, self.into())?;
         let mut out = io::stdout().lock();
         let result = if json {
             writeln!(out, "{reply}")
@@ -105,11 +116,37 @@ impl Commands {
                 source,
             });
         }
-        Ok(std::process::ExitCode::SUCCESS)
+        Ok(
+            if rehearsal && reply.get("pass").and_then(serde_json::Value::as_bool) != Some(true) {
+                std::process::ExitCode::FAILURE
+            } else {
+                std::process::ExitCode::SUCCESS
+            },
+        )
     }
 }
 
 fn render(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    if let Some(checks) = value.get("checks").and_then(serde_json::Value::as_array) {
+        for c in checks {
+            writeln!(
+                out,
+                "{} {}: {}",
+                if c.get("pass").and_then(serde_json::Value::as_bool) == Some(true) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                c.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("check"),
+                c.get("detail")
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                    .unwrap_or_default()
+            )?;
+        }
+        return Ok(());
+    }
     match value {
         serde_json::Value::Array(rows) if rows.is_empty() => writeln!(out, "No receipts."),
         serde_json::Value::Array(rows) => rows.iter().try_for_each(|v| render(out, v)),
@@ -127,22 +164,34 @@ fn render(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
     }
 }
 
-impl From<Commands> for ShiftCommand {
+impl From<Commands> for tomted::control::RecoveryRequest {
     fn from(command: Commands) -> Self {
-        match command {
+        let command = match command {
+            Commands::Shift(Shift::Rehearse {
+                max_duration_secs,
+                max_launches,
+                ..
+            }) => {
+                return Self::Rehearse {
+                    bounds: tomted::control::ShiftBounds {
+                        max_duration_secs,
+                        max_launches,
+                    },
+                };
+            }
             Commands::Decision(Decision::Answer {
                 decision_id,
                 choice,
                 rationale,
                 ..
-            }) => Self::Answer {
+            }) => ShiftCommand::Answer {
                 decision: decision_id,
                 choice,
                 rationale,
             },
             Commands::Incident(Incident::Ack {
                 incident_id, note, ..
-            }) => Self::Acknowledge {
+            }) => ShiftCommand::Acknowledge {
                 incident: incident_id,
                 note,
             },
@@ -150,7 +199,7 @@ impl From<Commands> for ShiftCommand {
                 incident_id,
                 resolution,
                 ..
-            }) => Self::ResolveIncident {
+            }) => ShiftCommand::ResolveIncident {
                 incident: incident_id,
                 resolution,
             },
@@ -159,7 +208,7 @@ impl From<Commands> for ShiftCommand {
                 capability,
                 cause,
                 ..
-            })) => Self::SetCordon {
+            })) => ShiftCommand::SetCordon {
                 host,
                 capability,
                 cause,
@@ -169,15 +218,16 @@ impl From<Commands> for ShiftCommand {
                 capability,
                 cause,
                 ..
-            })) => Self::ClearCordon {
+            })) => ShiftCommand::ClearCordon {
                 host,
                 capability,
                 cause,
             },
-            Commands::Receipt(Receipt::List { task, .. }) => Self::ListReceipts { task },
-            Commands::Receipt(Receipt::Show { receipt_id, .. }) => Self::ShowReceipt {
+            Commands::Receipt(Receipt::List { task, .. }) => ShiftCommand::ListReceipts { task },
+            Commands::Receipt(Receipt::Show { receipt_id, .. }) => ShiftCommand::ShowReceipt {
                 receipt: receipt_id,
             },
-        }
+        };
+        Self::Shift { command }
     }
 }

@@ -68,6 +68,13 @@ pub fn request_on(mut conn: UnixStream, line: &str) -> io::Result<Value> {
     serde_json::from_str(&answer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShiftBounds {
+    pub max_duration_secs: Option<u64>,
+    pub max_launches: Option<u64>,
+}
+
 /// Manual decisions accepted on the owner socket.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -117,6 +124,9 @@ pub fn resolution_reply(intent: &tomte_core::intent::Intent) -> Value {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryRequest {
+    Rehearse {
+        bounds: ShiftBounds,
+    },
     Shift {
         command: ShiftCommand,
     },

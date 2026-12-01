@@ -195,6 +195,27 @@ impl GitHub {
         }
     }
 
+    /// A public repository may answer anonymous reads. Require the configured credential
+    /// and verify push access on this specific repository without mutating it.
+    pub fn auth_ready(&self) -> Result<()> {
+        if self.config.token.is_none() {
+            return Err(Error::Admission("no forge credential configured".into()));
+        }
+        let url = format!(
+            "{}/repos/{}",
+            self.config.api_base.trim_end_matches('/'),
+            self.config.repo
+        );
+        let repo = answer(self.with_headers(self.agent.get(url)).call(), 200)
+            .map_err(|_| Error::Admission("authenticated repository lookup failed".into()))?;
+        if repo.pointer("/permissions/push").and_then(Value::as_bool) != Some(true) {
+            return Err(Error::Admission(
+                "repository push access not confirmed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Opens a PR from `head` into `base`.
     pub fn create_pr(
         &self,

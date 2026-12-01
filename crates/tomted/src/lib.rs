@@ -57,6 +57,7 @@ pub mod pi;
 pub mod quiescence;
 pub mod reconcile;
 pub mod recorder;
+mod rehearsal;
 pub mod sandbox;
 mod scheduler;
 pub mod session;
@@ -64,6 +65,7 @@ pub mod status;
 pub mod store;
 pub mod supervisor;
 pub mod task;
+pub mod telemetry;
 pub mod trusted;
 pub mod workspace;
 
