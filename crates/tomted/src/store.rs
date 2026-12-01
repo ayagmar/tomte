@@ -533,7 +533,7 @@ impl Store {
         })
     }
 
-    /// Pin one WAL snapshot across the projection's multiple SELECTs. Drop the
+    /// Pin one WAL snapshot across the projection's multiple queries. Drop the
     /// connection (and thus the read transaction) before touching any socket.
     pub(crate) fn open_projection(path: &Path) -> Result<Self> {
         let store = Self::open_read_only(path)?;
