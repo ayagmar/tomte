@@ -10,6 +10,37 @@ const V11: &str = include_str!("fixtures/schema-v11.sql");
 const V6: &str = include_str!("fixtures/schema-v6.sql");
 
 #[test]
+fn spec_oid_checks_examine_bytes_after_an_embedded_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch(V11).unwrap();
+    Store::open(&path).unwrap();
+    let sha1 = "a".repeat(40);
+    for (oid, valid) in [
+        (sha1.clone(), true),
+        ("b".repeat(64), true),
+        (format!("{sha1}\0junk"), false),
+        // The byte count alone would mistake this for a SHA-256 OID.
+        (format!("{sha1}\0{}", "b".repeat(23)), false),
+    ] {
+        let tx = db.transaction().unwrap();
+        for insert in [
+            "INSERT INTO task_deps VALUES('task-a',?1,'[]','product','[]',0,1)",
+            "INSERT INTO outcome_receipts(receipt_id,record) VALUES('r',json_set(
+                '{\"task_id\":\"task-a\",\"final_state\":\"Parked\",\"evidence\":[],\"open_decisions\":[],\"open_incidents\":[],\"why_summary\":\"parked\",\"launches_spent\":0,\"reworks_spent\":0}',
+                '$.spec_oid',?1))",
+        ] {
+            let result = tx.execute(insert, [&oid]);
+            if valid { assert_eq!(result.unwrap(), 1); } else {
+                assert_eq!(result.unwrap_err().sqlite_error().unwrap().extended_code, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK);
+            }
+        }
+        tx.rollback().unwrap();
+    }
+}
+
+#[test]
 fn incident_resolution_requires_gone_for_the_named_generation() {
     use tomte_core::{
         ids::{Generation, LaunchId},
