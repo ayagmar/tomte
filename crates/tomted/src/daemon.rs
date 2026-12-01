@@ -341,6 +341,12 @@ impl Daemon {
             .dashboard
             .map(|port| crate::dashboard::start(&self.home, port, self.draft_ci.clone()))
             .transpose()?;
+        // Own the worker in the serving scope, not the scheduler's long-lived Arc.
+        let home = self.home.clone();
+        let reader = crate::telemetry::LinuxReader::default();
+        let _sampler = crate::telemetry::Sampler::start(self.journal.clone(), move || {
+            crate::telemetry::Reading::collect(&reader, &home)
+        });
         let recovery = self.recovery.take();
         let (ready, recovered) = mpsc::channel();
         let needs_broker = self.broker.is_some();
@@ -646,6 +652,15 @@ fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
             .map_err(|err| Error::Invalid(format!("invalid recovery request: {err}")))
             .and_then(|request| recover(daemon, request))
             .unwrap_or_else(error_json)
+    } else if line == "host-sample" {
+        daemon
+            .ask(|e| {
+                use crate::telemetry::{LinuxReader, Reader};
+                Ok(json!(
+                    e.host_sample(LinuxReader::default().now().ok().as_ref())
+                ))
+            })
+            .unwrap_or_else(error_json)
     } else {
         owner_request(line, &daemon.sup, &daemon.repo)
     };
@@ -656,6 +671,24 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
     use crate::control::RecoveryRequest;
     use tomte_core::ids::OpId;
     match request {
+        RecoveryRequest::Rehearse { bounds } => {
+            let tier1 = crate::host::probe(daemon.sup.tools.clone())
+                .map(drop)
+                .map_err(|e| Error::Admission(e.to_string()));
+            let forge = daemon
+                .broker
+                .as_ref()
+                .ok_or_else(|| Error::Admission("no forge configured".into()))
+                .and_then(|b| b.forge().auth_ready());
+            daemon.ask(move |engine| {
+                Ok(engine.rehearse(
+                    bounds,
+                    tier1,
+                    forge,
+                    &crate::telemetry::LinuxReader::default(),
+                ))
+            })
+        }
         RecoveryRequest::Shift { command } => daemon.ask(move |e| e.shift_command(command)),
         RecoveryRequest::Attempt { attempt, command } => {
             let id = tomte_core::ids::AttemptId::new(attempt)?;
@@ -1014,6 +1047,62 @@ mod tests {
             .unwrap();
         assert!(init.success());
         Engine::open(Config::new(home, repo)).unwrap()
+    }
+
+    #[test]
+    fn stalled_sensor_does_not_occupy_writer_and_sampler_drop_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let journal = WriterLog::new(tx);
+        let writer_thread = thread::spawn(move || writer(engine, &rx));
+        let (started, entered) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let sampler = crate::telemetry::Sampler::start(journal.clone(), move || {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(Error::Invalid("test sensor unavailable".into()))
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            journal
+                .ask(|e| Ok(e.store().active_cordons()?.is_empty()))
+                .unwrap()
+        );
+        release.send(()).unwrap();
+        drop(sampler);
+        assert_eq!(entered.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(journal);
+        writer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn sampler_drop_does_not_wait_for_a_stalled_read_or_pin_the_writer() {
+        let (tx, jobs) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (started, entered) = mpsc::channel();
+        let sampler = crate::telemetry::Sampler::start(WriterLog::new(tx), move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+            Err(Error::Invalid("read returned after shutdown".into()))
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (done, dropped) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(sampler);
+            let _ = done.send(());
+        });
+        let prompt = dropped.recv_timeout(Duration::from_secs(1));
+        let writer_released = matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(release);
+        drop(jobs);
+        shutdown.join().unwrap();
+        assert!(prompt.is_ok(), "shutdown waited for kernel I/O");
+        assert!(writer_released, "stalled sensor kept the journal alive");
+        assert_eq!(
+            entered.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     /// Exercise the owner socket and journal writer with only the OS scope

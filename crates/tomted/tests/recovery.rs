@@ -158,6 +158,26 @@ fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
             "acknowledged"
         );
     }
+    let rehearsal = f.run(&[
+        "shift",
+        "rehearse",
+        "--max-duration-secs",
+        "60",
+        "--max-launches",
+        "2",
+        "--json",
+    ]);
+    assert!(!rehearsal.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&rehearsal.stdout).unwrap();
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "hazards"
+                && c["pass"] == false
+                && c["detail"].as_str().unwrap().contains("ReapUnconfirmed: 1"))
+    );
     let refusal = f.run(&["incident", "resolve", "hazard", "--resolution", "seen"]);
     assert!(!refusal.status.success());
     assert!(String::from_utf8_lossy(&refusal.stderr).contains("MissingProof"));
@@ -173,7 +193,7 @@ fn shift_commands_rebuild_git_policy_and_mutate_only_the_named_entity() {
     ]);
     assert_eq!(
         db.query_row(
-            "SELECT group_concat(cause_key) FROM host_cordons",
+            "SELECT group_concat(cause_key) FROM host_cordons WHERE host_id='test'",
             [],
             |r| r.get::<_, String>(0)
         )

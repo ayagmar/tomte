@@ -86,6 +86,11 @@ pub fn recovery_reply(config: Config, request: control::RecoveryRequest) -> Resu
             ) =>
         {
             match request {
+                control::RecoveryRequest::Rehearse { .. } => {
+                    return Err(Error::Admission(
+                        "shift rehearsal requires a running daemon".into(),
+                    ));
+                }
                 control::RecoveryRequest::Shift { command } => {
                     Engine::open(config)?.shift_command(command)?
                 }
@@ -263,6 +268,14 @@ pub fn reporting_policy(home: &Path) -> Result<Option<tomte_core::evidence::Draf
         .map(|p| p.policy()))
 }
 
+pub fn host_report(home: &std::path::Path, store: &Store) -> Result<Value, Error> {
+    let sample = control::request(&control::owner_socket(home), "host-sample")
+        .ok()
+        .filter(|s| s.get("state").is_some())
+        .unwrap_or_else(|| serde_json::json!({"state":"Unknown"}));
+    Ok(serde_json::json!({"telemetry":sample,"cordons":store.active_cordons()?}))
+}
+
 /// `tomte status`.
 pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Error> {
     let home = config.home.clone();
@@ -287,6 +300,7 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
             engine.record_change(op, event)
         });
     }
+    let host = host_report(&home, access.store())?;
     let mut report = status::report(access.store())?;
     let policy = reporting_policy(&home)?;
     report.enrich(access.store(), policy.as_ref())?;
@@ -295,6 +309,7 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
             "{}",
             serde_json::json!({
                 "daemon": daemon,
+                "host":host,
                 "observed": observed,
                 "report": report.to_json(),
                 "dashboard": report.dashboard(),
@@ -327,6 +342,7 @@ pub fn status(config: Config, json: bool, offline: bool) -> Result<ExitCode, Err
         }
         None => println!("tomted: not running for {}", home.display()),
     }
+    println!("host: {host}");
     for line in &observed {
         println!("observed: {line}");
     }

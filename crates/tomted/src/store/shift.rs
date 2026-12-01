@@ -58,16 +58,8 @@ pub(super) fn install_cursor_triggers(tx: &Connection) -> Result<()> {
 }
 
 fn instant() -> Option<BootInstant> {
-    let boot_id = BootId::new(crate::quiescence::BootWitness::current().ok()?.boot).ok()?;
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-    let elapsed_ms = u64::try_from(t.tv_sec)
-        .ok()?
-        .checked_mul(1000)?
-        .checked_add(u64::try_from(t.tv_nsec).ok()? / 1_000_000)?;
-    Some(BootInstant {
-        boot_id,
-        elapsed_ms,
-    })
+    use crate::telemetry::{LinuxReader, Reader};
+    LinuxReader::default().now().ok()
 }
 fn text(value: String) -> Result<Rationale> {
     Rationale::new(value).map_err(|e| Error::Invalid(format!("invalid operator text: {e:?}")))
@@ -348,6 +340,9 @@ impl Store {
                 capability,
                 cause,
             } => {
+                if cause.starts_with("auto:") {
+                    return Err(refused("reserved automatic cause"));
+                }
                 HostId::new(&host)?;
                 CauseKey::new(&cause)?;
                 let now = instant().ok_or_else(|| refused("boot time unavailable"))?;
@@ -369,6 +364,9 @@ impl Store {
                 capability,
                 cause,
             } => {
+                if cause.starts_with("auto:") {
+                    return Err(refused("reserved automatic cause"));
+                }
                 let n=self.conn.execute("DELETE FROM host_cordons WHERE host_id=?1 AND capability=?2 AND cause_key=?3 AND state='manual'",params![host,capability,cause])?;
                 if n == 0 {
                     return Err(refused("no matching manual cause"));

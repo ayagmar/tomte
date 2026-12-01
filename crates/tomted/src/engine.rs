@@ -155,6 +155,7 @@ pub struct Engine {
     pub(crate) store: Store,
     pub(crate) git: Git,
     pub(crate) locks: OpLocks,
+    pub(crate) monitor: crate::telemetry::Monitor,
     recovery: Vec<RecoveryNote>,
     // Held for the engine's lifetime: the single-writer locks on the state
     // home and on the repository.
@@ -213,11 +214,13 @@ impl Engine {
             store.set_meta(META_REPO, &git_dir)?;
         }
         let locks = OpLocks::open(&config.home.join(OPS_DIR))?;
+        let monitor = crate::telemetry::Monitor::restore(&store)?;
         let mut engine = Self {
             config,
             store,
             git,
             locks,
+            monitor,
             recovery: Vec::new(),
             _writer: writer,
             _repo_lock: repo,
