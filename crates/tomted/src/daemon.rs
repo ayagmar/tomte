@@ -1076,6 +1076,35 @@ mod tests {
         writer_thread.join().unwrap();
     }
 
+    #[test]
+    fn sampler_drop_does_not_wait_for_a_stalled_read_or_pin_the_writer() {
+        let (tx, jobs) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (started, entered) = mpsc::channel();
+        let sampler = crate::telemetry::Sampler::start(WriterLog::new(tx), move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+            Err(Error::Invalid("read returned after shutdown".into()))
+        });
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (done, dropped) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(sampler);
+            let _ = done.send(());
+        });
+        let prompt = dropped.recv_timeout(Duration::from_secs(1));
+        let writer_released = matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(release);
+        drop(jobs);
+        shutdown.join().unwrap();
+        assert!(prompt.is_ok(), "shutdown waited for kernel I/O");
+        assert!(writer_released, "stalled sensor kept the journal alive");
+        assert_eq!(
+            entered.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
     /// Exercise the owner socket and journal writer with only the OS scope
     /// probe faked. A clean reply requires both fence revocation and reap.
     #[test]

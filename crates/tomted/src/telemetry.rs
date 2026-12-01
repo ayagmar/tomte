@@ -5,14 +5,37 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
 };
 use tomte_core::{ids::BootId, shift::BootInstant};
 
 pub const MAX_AGE_MS: u64 = 15_000;
 pub(crate) const COOLDOWN_MS: u64 = 60_000;
-#[derive(Debug, Clone, serde::Serialize)]
+/// Stable within the available sysfs evidence: both the zone index and the exact kernel type.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct ThermalSensor(String);
+impl ThermalSensor {
+    pub fn new(index: u32, kind: &str) -> Result<Self> {
+        // Reject rather than strip or normalize: distinct types must never share a cooldown.
+        if kind.trim().is_empty()
+            || kind.len() > 64
+            || !kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+        {
+            return Err(invalid("thermal sensor type"));
+        }
+        let id = format!("{index}:{}", kind.replace(' ', "%20"));
+        tomte_core::record::check_identifier(&id).map_err(|_| invalid("thermal sensor type"))?;
+        Ok(Self(id))
+    }
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct Metrics {
-    pub zone_millicelsius: BTreeMap<u32, i64>,
+    pub zone_millicelsius: BTreeMap<ThermalSensor, i64>,
     pub load_one: f64,
     pub available_ram_bytes: u64,
     pub available_disk_bytes: u64,
@@ -21,7 +44,7 @@ impl Metrics {
     pub(crate) fn hazards(&self, disk_floor: u64) -> impl Iterator<Item = (String, bool)> {
         self.zone_millicelsius
             .iter()
-            .map(|(id, t)| (format!("thermal:{id}"), *t >= 85_000))
+            .map(|(sensor, t)| (format!("thermal:{}", sensor.0), *t >= 85_000))
             .chain([
                 ("ram".into(), self.available_ram_bytes < 512 * 1024 * 1024),
                 ("disk".into(), self.available_disk_bytes < disk_floor),
@@ -63,6 +86,29 @@ fn boot_now(boot_id: BootId) -> Result<BootInstant> {
         elapsed_ms,
     })
 }
+/// Read both attributes through one directory fd so hotplug cannot mix two zones.
+fn read_zone(path: &Path, index: u32) -> Result<(ThermalSensor, i64)> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let dir = fs::File::open(path).map_err(io_at(path))?;
+    let attribute = |name: &str| -> Result<String> {
+        let attr = path.join(name);
+        let fd = openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| io_at(&attr)(e.into()))?;
+        io::read_to_string(fs::File::from(fd)).map_err(io_at(&attr))
+    };
+    let kind = attribute("type")?;
+    let sensor = ThermalSensor::new(index, kind.strip_suffix('\n').unwrap_or(&kind))?;
+    let temp = attribute("temp")?
+        .trim()
+        .parse()
+        .map_err(|_| invalid("temperature"))?;
+    Ok((sensor, temp))
+}
 impl Reader for LinuxReader {
     fn now(&self) -> Result<BootInstant> {
         let id = read(&self.proc_root.join("sys/kernel/random/boot_id"))?;
@@ -83,17 +129,14 @@ impl Reader for LinuxReader {
                         .as_encoded_bytes()
                         .starts_with(b"thermal_zone")
                     {
-                        let temp = read(&entry.path().join("temp"))?
-                            .trim()
-                            .parse::<i64>()
-                            .map_err(|_| invalid("temperature"))?;
                         let id = entry
                             .file_name()
                             .to_str()
                             .and_then(|s| s.strip_prefix("thermal_zone"))
                             .and_then(|s| s.parse::<u32>().ok())
                             .ok_or_else(|| invalid("thermal zone ID"))?;
-                        zone_millicelsius.insert(id, temp);
+                        let (sensor, temp) = read_zone(&entry.path(), id)?;
+                        zone_millicelsius.insert(sensor, temp);
                     }
                 }
             }
@@ -238,34 +281,51 @@ impl Engine {
         }
     }
 }
-/// Dropping the serving scope interrupts the interval and waits for any in-flight read.
+/// Kernel reads are not cancellable. A stuck collector must not own a journal sender.
 pub(crate) struct Sampler {
-    stop: std::sync::mpsc::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    _writer: Arc<crate::gitbroker::WriterLog>,
+    stop: mpsc::Sender<()>,
+    finished: mpsc::Receiver<()>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 impl Sampler {
     pub(crate) fn start(
         writer: crate::gitbroker::WriterLog,
         mut collect: impl FnMut() -> Result<Reading> + Send + 'static,
     ) -> Self {
-        let (stop, shutdown) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let writer = Arc::new(writer);
+        let journal = Arc::downgrade(&writer);
+        let (stop, shutdown) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
             loop {
                 let observation = collect();
+                // A detached collector discards a late observation instead of publishing it.
+                if shutdown.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                    break;
+                }
+                let Some(writer) = journal.upgrade() else {
+                    break;
+                };
                 match writer.ask(move |engine| Ok(engine.accept_reading(observation, boot_now))) {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => crate::daemon::log(&format!("host telemetry: {e}")),
                     Err(_) => break,
                 }
-                if shutdown.recv_timeout(std::time::Duration::from_secs(5))
-                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                drop(writer);
+                if shutdown.recv_timeout(Duration::from_secs(5))
+                    != Err(mpsc::RecvTimeoutError::Timeout)
                 {
                     break;
                 }
             }
+            drop(collect);
+            let _ = done.send(());
         });
         Self {
+            _writer: writer,
             stop,
+            finished,
             worker: Some(worker),
         }
     }
@@ -273,7 +333,10 @@ impl Sampler {
 impl Drop for Sampler {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
+        if self.finished.recv_timeout(Duration::from_millis(200))
+            != Err(mpsc::RecvTimeoutError::Timeout)
+            && let Some(worker) = self.worker.take()
+        {
             let _ = worker.join();
         }
     }

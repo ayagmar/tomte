@@ -12,7 +12,7 @@ use tomted::{
     control::{ShiftBounds, ShiftCommand},
     git::Git,
     task::{self, TaskOp},
-    telemetry::{LinuxReader, Metrics, Reader},
+    telemetry::{LinuxReader, Metrics, Reader, ThermalSensor},
 };
 
 struct Host {
@@ -27,7 +27,7 @@ impl Default for Host {
             time: 100,
             metrics: Some(Metrics {
                 load_one: 1.,
-                zone_millicelsius: [(0, 42_000), (1, 38_000)].into(),
+                zone_millicelsius: Default::default(),
                 available_disk_bytes: 1 << 30,
                 available_ram_bytes: 1 << 30,
             }),
@@ -104,12 +104,64 @@ fn linux_vm_without_zones_can_report_but_unreadable_advertised_sensors_fail_clos
     fs::create_dir_all(thermal_root.join("thermal_zone0")).unwrap();
     assert!(reader.metrics(root).is_err());
     fs::write(thermal_root.join("thermal_zone0/temp"), "92000\n").unwrap();
+    let type_file = thermal_root.join("thermal_zone0/type");
+    assert!(reader.metrics(root).is_err(), "missing zone type");
+    fs::write(&type_file, "cpu\npackage\n").unwrap();
+    assert!(reader.metrics(root).is_err(), "multiline zone type");
+    fs::write(&type_file, "CPU package\n").unwrap();
     assert_eq!(
-        reader.metrics(root)?.zone_millicelsius.get(&0),
+        reader
+            .metrics(root)?
+            .zone_millicelsius
+            .get(&ThermalSensor::new(0, "CPU package")?),
         Some(&92000)
     );
     fs::write(proc_root.join("meminfo"), "MemAvailable: 123 MB").unwrap();
     assert!(reader.metrics(root).is_err());
+    Ok(())
+}
+#[test]
+fn reused_zone_index_requires_the_original_sensor_type_to_recover() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = common::fixture_repo(root);
+    let mut engine = Engine::open(Config::new(root.join("home"), repo))?;
+    let reader = LinuxReader {
+        proc_root: root.to_owned(),
+        thermal_root: root.join("thermal"),
+    };
+    fs::create_dir(root.join(tomted::supervisor::LAUNCHES_DIR)).unwrap();
+    fs::write(root.join("loadavg"), "0.10").unwrap();
+    fs::write(root.join("meminfo"), "MemAvailable: 1048576 kB").unwrap();
+    let zone = reader.thermal_root.join("thermal_zone3");
+    fs::create_dir_all(&zone).unwrap();
+    fs::write(zone.join("type"), "cpu-package\n").unwrap();
+    fs::write(zone.join("temp"), "92000").unwrap();
+    let mut h = Host {
+        metrics: Some(reader.metrics(root)?),
+        ..Host::default()
+    };
+    engine.sample_host(&h)?;
+    let hot = engine.store().active_cordons()?;
+    assert_eq!(hot.len(), 1);
+    fs::rename(&zone, root.join("removed-zone")).unwrap();
+    fs::create_dir(&zone).unwrap();
+    fs::write(zone.join("type"), "gpu-package\n").unwrap();
+    fs::write(zone.join("temp"), "42000").unwrap();
+    h.time += 70_000;
+    h.metrics = Some(reader.metrics(root)?);
+    engine.sample_host(&h)?;
+    let still_hot = engine.store().active_cordons()?;
+    assert_eq!(
+        still_hot.len(),
+        1,
+        "replacement sensor cleared the hot CPU cordon"
+    );
+    assert_eq!(still_hot[0].cause, hot[0].cause);
+    fs::write(zone.join("type"), "cpu-package\n").unwrap();
+    h.metrics = Some(reader.metrics(root)?);
+    engine.sample_host(&h)?;
+    assert!(engine.store().active_cordons()?.is_empty());
     Ok(())
 }
 #[test]
@@ -119,9 +171,15 @@ fn recovery_of_one_sensor_cannot_clear_another_or_spend_an_attempt() -> Result<(
     let home = dir.path().join("home");
     let mut e = Engine::open(Config::new(home.clone(), repo.clone()))?;
     let mut h = Host::default();
+    let cpu = ThermalSensor::new(0, "cpu")?;
+    h.metrics.as_mut().unwrap().zone_millicelsius = [
+        (cpu.clone(), 42_000),
+        (ThermalSensor::new(1, "gpu")?, 38_000),
+    ]
+    .into();
     let clean = h.metrics.clone();
     let m = h.metrics.as_mut().unwrap();
-    m.zone_millicelsius.insert(0, 97000);
+    m.zone_millicelsius.insert(cpu.clone(), 97000);
     m.available_disk_bytes = 0;
     m.available_ram_bytes = 0;
     e.sample_host(&h)?;
@@ -135,7 +193,7 @@ fn recovery_of_one_sensor_cannot_clear_another_or_spend_an_attempt() -> Result<(
     assert!(e.sample_host(&h).is_err());
     assert_eq!(e.store().active_cordons()?.len(), 3);
     h.metrics = clean.clone();
-    h.metrics.as_mut().unwrap().zone_millicelsius.remove(&0); // The other sensor is still cool.
+    h.metrics.as_mut().unwrap().zone_millicelsius.remove(&cpu); // The other sensor is still cool.
     h.metrics.as_mut().unwrap().available_disk_bytes = 0;
     e.sample_host(&h)?;
     assert_eq!(
