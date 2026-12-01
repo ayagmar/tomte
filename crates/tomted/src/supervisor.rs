@@ -538,6 +538,23 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Probe a terminal reservation without reviving the Launch or issuing
+    /// a token. Keep the live cell's pidfd check when this daemon spawned it.
+    pub(crate) fn probe_terminal(
+        &self,
+        launch: Launch,
+        unit: String,
+    ) -> Result<ScopeProbe, LaunchError> {
+        let expected = self.scope_unit(launch.id());
+        if expected != unit {
+            return Err(LaunchError::ForeignUnit { unit, expected });
+        }
+        let cell = self
+            .cell(launch.id())
+            .unwrap_or_else(|_| self.new_cell(launch, unit));
+        Ok(cell.probe())
+    }
+
     /// The independent stop path. Fences `launch` at the ordering point,
     /// then stops its scope by its deterministic unit name and waits until
     /// both the scope and the launcher process are gone. It needs only

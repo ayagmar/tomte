@@ -17,15 +17,19 @@ use common::github::*;
 use common::*;
 use tomte_core::attempt::{Attempt, AttemptEvent, AttemptState, AttemptView, ParkReason};
 use tomte_core::change::{Change, ChangeEvent, ChangeState};
-use tomte_core::ids::{AttemptId, LaunchId, ObservedAt, Oid, PrNumber, RefValue};
+use tomte_core::ids::{AttemptId, LaunchId, ObservedAt, Oid, OpId, PrNumber, RefValue};
 use tomte_core::intent::{
-    AppliedBasis, IntentEvent, IntentState, PrLookup, Unknown, UnknownCause, UnknownPhase,
+    AppliedBasis, Intent, IntentEvent, IntentState, OwnerDecision, PrLookup, SerialKey, Unknown,
+    UnknownCause, UnknownPhase,
 };
 use tomted::broker::{self, BROKER_SOCKET, Broker};
+use tomted::control::{Decision, Resolution};
 use tomted::fence::{DispatchPhase, FenceTable};
 use tomted::forge::{self, GitHub};
-use tomted::gitbroker::{GitBroker, IntentLog as _};
+use tomted::gitbroker::{GitBroker, IntentLog};
 use tomted::manifest::LaunchDirs;
+use tomted::quiescence::OpLocks;
+use tomted::store::Submission;
 use tomted::supervisor::LAUNCHES_DIR;
 use tomted::trusted::CandidatePolicy;
 use tomted::{Config, Engine, workspace};
@@ -732,6 +736,393 @@ fn startup_sweep_removes_orphaned_pins() {
     let removed = fx.broker.sweep_pins().unwrap();
     assert_eq!(removed.len(), 3, "{removed:?}");
     assert_eq!(pins(&fx), vec![live]);
+}
+
+/// The refusal code of a `finish_submission` that sent nothing.
+fn refused(result: tomted::Result<tomte_core::intent::Intent>, code: &str) {
+    match result {
+        Err(err) => assert!(err.to_string().contains(code), "{code}: {err}"),
+        Ok(pr) => panic!("{code}: finished {pr:?}"),
+    }
+}
+
+fn resolution(decision: Decision, rationale: &str, pr: Option<u64>) -> Resolution {
+    Resolution {
+        decision,
+        rationale: rationale.into(),
+        pr,
+    }
+}
+
+fn parked(state: &IntentState) -> bool {
+    matches!(
+        state,
+        IntentState::OutcomeUnknown(Unknown {
+            phase: UnknownPhase::ParkedProbeBudget(_),
+            ..
+        })
+    )
+}
+
+/// `tomte intent resolve` on a push: refused while the reconciler still
+/// probes it, for a blank rationale, for a PR number on a push, and while a
+/// process holds its op lock, each writing nothing; accepted once parked,
+/// journaling `OwnerResolved` only and releasing the fence entry and the
+/// candidate pin. The owner claiming "applied" for a push the remote never
+/// received makes no request and gives `finish` no proof: it reads the
+/// branch, finds it absent, and neither pushes nor creates a PR. Catches a
+/// manual settlement that races the reconciler, settles a live push, or
+/// stands in for remote evidence.
+#[test]
+fn owner_resolves_a_parked_push_without_adding_evidence() {
+    let fx = Fixture::new("rsp", QUICK, SLOW);
+    remote_hook(&fx.remote, "pre-receive", "sleep 30");
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let reply = fx.submit(&candidate);
+    assert!(reply.starts_with("unknown push="), "{reply}");
+    let push = reply_op(&reply, "push");
+    let applied = |text: &str, pr| resolution(Decision::Applied, text, pr);
+
+    refused(fx.broker.finish_submission(&push), "push-outcome-unknown");
+    let probing = journal_events(&fx, &push).len();
+    assert!(fx.broker.resolve(&push, &applied("checked", None)).is_err());
+    assert_eq!(journal_events(&fx, &push).len(), probing, "still probing");
+
+    std::fs::remove_file(fx.remote.join("hooks/pre-receive")).unwrap();
+    fx.broker.reconcile(&push).unwrap();
+    fx.broker.reconcile(&push).unwrap();
+    assert!(parked(&fx.state(&push)), "{:?}", fx.state(&push));
+    let before = journal_events(&fx, &push).len();
+    for refused in [applied("  \n", None), applied("checked", Some(3))] {
+        assert!(fx.broker.resolve(&push, &refused).is_err(), "{refused:?}");
+    }
+    let mut config = broker_config(&fx.home, &fx.remote, &fx.github, SLOW, SLOW);
+    config.quiescence_wait = Duration::from_millis(100);
+    let impatient = GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).unwrap();
+    let lock = OpLocks::open(&fx.home.join("ops"))
+        .unwrap()
+        .acquire(&push)
+        .unwrap();
+    assert!(impatient.resolve(&push, &applied("checked", None)).is_err());
+    drop(lock);
+    assert_eq!(journal_events(&fx, &push).len(), before, "nothing written");
+    assert_eq!(fx.fences.in_flight(&fx.launch).len(), 1);
+
+    let resolved = fx
+        .broker
+        .resolve(&push, &applied("pushed by hand", None))
+        .unwrap();
+    assert!(
+        matches!(resolved.state(), IntentState::ResolvedByOwner(r) if r.rationale.as_str() == "pushed by hand"),
+        "{:?}",
+        resolved.state()
+    );
+    let events = journal_events(&fx, &push);
+    assert_eq!(events.len(), before + 1);
+    assert!(matches!(
+        events.last(),
+        Some(IntentEvent::OwnerResolved { .. })
+    ));
+    assert!(fx.fences.in_flight(&fx.launch).is_empty());
+    assert!(pins(&fx).is_empty(), "{:?}", pins(&fx));
+    assert!(fx.broker.resolve(&push, &applied("again", None)).is_err());
+
+    assert_eq!(fx.submit(&candidate), "error submission-resolved-by-owner");
+    refused(
+        fx.broker.finish_submission(&push),
+        "branch-not-at-candidate",
+    );
+    assert_eq!(journal_events(&fx, &push).len(), before + 1, "never pushed");
+    assert_eq!(remote_ref(&fx.remote, &fx.launch), RefValue::Absent);
+    assert_eq!(fx.github.requests(), 0);
+    assert_eq!(only_submission(&fx).pr_op, None);
+}
+
+/// `tomte intent resolve` on a PR whose creation answer was lost and whose
+/// lookups found nothing: `finish` refuses while it is unresolved; "applied"
+/// must name the PR and "not applied" must not. Applied with a number is
+/// recorded as that PR without any forge request and starts no Change. Not
+/// applied lets `finish` create the PR again, superseding it, without a
+/// push; a lost answer to that request is reconciled by marker lookup.
+/// Catches a resolution without its PR, a resolution that queries or
+/// fabricates forge evidence, and an owner finish that pushes or is never
+/// reconciled.
+#[test]
+fn owner_resolves_a_parked_pr_and_finishes_after_not_applied() {
+    for decision in [Decision::Applied, Decision::NotApplied] {
+        let fx = Fixture::new("rpr", SLOW, QUICK);
+        fx.github.set_mode(CreateMode::StallWithoutCreate);
+        let candidate = commit(&fx.work, "feature.txt", "feature\n");
+        let reply = fx.submit(&candidate);
+        assert!(reply.starts_with("unknown "), "{reply}");
+        let (push, pr) = (reply_op(&reply, "push"), reply_op(&reply, "pr"));
+        fx.broker.reconcile(&pr).unwrap();
+        fx.broker.reconcile(&pr).unwrap();
+        assert!(parked(&fx.state(&pr)), "{:?}", fx.state(&pr));
+        refused(fx.broker.finish_submission(&push), "pr-outcome-unknown");
+        let pushed = journal_events(&fx, &push).len();
+        let requests = fx.github.requests();
+        for refused in [
+            resolution(Decision::Applied, "found it", None),
+            resolution(Decision::NotApplied, "none", Some(1)),
+        ] {
+            assert!(fx.broker.resolve(&pr, &refused).is_err(), "{refused:?}");
+        }
+
+        if matches!(decision, Decision::Applied) {
+            let resolved = fx
+                .broker
+                .resolve(&pr, &resolution(decision, "opened by hand", Some(42)))
+                .unwrap();
+            assert_eq!(resolved.applied_pr(), Some(PrNumber(42)));
+            assert_eq!(fx.github.requests(), requests, "no forge request");
+            // The owner's word is not forge proof of the PR: neither a
+            // restart's tracking nor a finish starts a Change from it.
+            let config = broker_config(&fx.home, &fx.remote, &fx.github, SLOW, SLOW);
+            let restarted = GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).unwrap();
+            assert_eq!(restarted.track_changes(None).unwrap(), Vec::new());
+            assert!(restarted.candidate_evaluated(&push).is_err());
+            assert_eq!(restarted.finish_submission(&push).unwrap(), resolved);
+            assert_eq!(fx.log.change(&push).unwrap(), None, "no Change");
+            assert_eq!(fx.github.requests(), requests, "no forge request");
+            continue;
+        }
+        let resolved = fx
+            .broker
+            .resolve(&pr, &resolution(decision, "no PR on GitHub", None))
+            .unwrap();
+        assert_eq!(resolved.state().outcome(), Some(OwnerDecision::NotApplied));
+        assert!(fx.fences.in_flight(&fx.launch).is_empty());
+
+        fx.github.set_mode(CreateMode::CreateThenStall);
+        assert_eq!(fx.submit(&candidate), "error submission-resolved-by-owner");
+        let again = fx.broker.finish_submission(&push).unwrap();
+        assert_eq!(again.supersedes(), Some(&pr));
+        assert_eq!(
+            again.state(),
+            &IntentState::ObservedApplied(AppliedBasis::PrDiscovered(PrNumber(1)))
+        );
+        assert!(journal_events(&fx, again.op_id()).contains(&IntentEvent::TimedOut));
+        assert!(matches!(
+            fx.log.change(&push).unwrap().as_ref().map(Change::state),
+            Some(ChangeState::OpenPrepared(_))
+        ));
+        assert_eq!(fx.github.posts(), 2);
+        assert_eq!(journal_events(&fx, &push).len(), pushed, "never pushed");
+        assert_eq!(only_submission(&fx).pr_op.as_ref(), Some(again.op_id()));
+    }
+}
+
+/// Submits a candidate whose push applies while a stop lands during the PR
+/// step's crossing write: pushed, PR intent fenced, Launch fenced.
+fn stopped_before_pr(tag: &str) -> Arc<Fixture> {
+    let fx = Arc::new(Fixture::with(
+        tag,
+        SLOW,
+        SLOW,
+        Some(2),
+        CandidatePolicy::default(),
+    ));
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    let submit = {
+        let fx = Arc::clone(&fx);
+        std::thread::spawn(move || fx.submit(&candidate))
+    };
+    fx.log.hold.wait_entered(SLOW);
+    fx.fences.fence(&fx.launch, GEN);
+    fx.log.hold.release();
+    assert_eq!(submit.join().unwrap(), "refused fenced");
+    fx
+}
+
+/// `tomte submission finish` for a pushed submission whose PR step a stop
+/// refused (its Launch is fenced and cannot resubmit): refused before any
+/// request by a broker pointed at another forge; then creates the PR once,
+/// superseding the fenced PR intent, without pushing, and starts the
+/// Change when the forge confirms it. A second finish is answered from the
+/// journal. Catches a stranded pushed submission, a re-push, a PR sent to a
+/// reconfigured forge, and a duplicate PR.
+#[test]
+fn owner_finishes_a_submission_whose_pr_step_was_stopped() {
+    let fx = stopped_before_pr("fin");
+    let submission = only_submission(&fx);
+    let push = submission.push_op.clone();
+    let fenced = submission.pr_op.clone().unwrap();
+    let pushed = journal_events(&fx, &push).len();
+    assert_eq!(fx.github.posts(), 0);
+
+    let other = MockGitHub::start(&fx.remote);
+    let config = broker_config(&fx.home, &fx.remote, &other, SLOW, SLOW);
+    let moved = GitBroker::new(config, fx.log.clone(), Arc::clone(&fx.fences)).unwrap();
+    refused(moved.finish_submission(&push), "submission-target-changed");
+    assert_eq!(other.requests(), 0);
+
+    let pr = fx.broker.finish_submission(&push).unwrap();
+    assert_eq!(pr.supersedes(), Some(&fenced));
+    assert_eq!(
+        pr.state(),
+        &IntentState::ObservedApplied(AppliedBasis::PrCreatedResponse(PrNumber(1)))
+    );
+    let marker = forge::intent_marker(pr.op_id(), pr.target()).unwrap();
+    assert_eq!(
+        fx.github.prs()[0].body,
+        format!("{marker}\n\n{}", submission.pr_body),
+        "the stored body after this intent's marker"
+    );
+    let change = fx.log.change(&push).unwrap().unwrap();
+    let ChangeState::OpenPrepared(evaluated) = change.state() else {
+        panic!("{:?}", change.state());
+    };
+    assert_eq!(evaluated.pr_head_oid, submission.candidate);
+    assert_eq!(fx.github.posts(), 1);
+    assert_eq!(journal_events(&fx, &push).len(), pushed, "never pushed");
+    assert!(fx.fences.in_flight(&fx.launch).is_empty());
+
+    assert_eq!(fx.broker.finish_submission(&push).unwrap(), pr);
+    assert_eq!(fx.log.change(&push).unwrap(), Some(change));
+    assert_eq!(fx.github.posts(), 1);
+}
+
+/// Two owner finishes of one submission at once send one PR request: the
+/// PR link is compare-and-set and the PR key admits one unresolved intent,
+/// so the loser is answered from the winner's intent. Catches two PRs for
+/// one submission.
+#[test]
+fn a_tick_during_owner_dispatch_does_not_take_a_second_probe() {
+    let fx = Fixture::new("owner-probe", SLOW, SLOW);
+    fx.github.set_mode(CreateMode::Reject);
+    let candidate = commit(&fx.work, "one", "one");
+    let push = reply_op(&fx.submit(&candidate), "push");
+    fx.github.set_mode(CreateMode::WrongBase);
+    let hold = Arc::new(Hold::armed());
+    *fx.log.after_ambiguous.lock().unwrap() = Some(hold.clone());
+    let broker = fx.broker.clone();
+    let thread = std::thread::spawn(move || broker.finish_submission(&push));
+    hold.wait_entered(QUICK);
+    let op = only_submission(&fx).pr_op.unwrap();
+    let before = fx.github.requests();
+    let polled = fx.broker.poll_unknown(&op);
+    let after = fx.github.requests();
+    hold.release();
+    let finished = thread.join().unwrap().unwrap();
+    polled.unwrap();
+    assert_eq!(before, after, "the active dispatcher owns the observation");
+    assert_eq!(finished.last_probe().0, 1);
+}
+
+#[test]
+fn concurrent_finishes_create_one_pr() {
+    let fx = stopped_before_pr("finx");
+    let push = only_submission(&fx).push_op;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let (broker, push, barrier) =
+                (Arc::clone(&fx.broker), push.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                broker.finish_submission(&push)
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = racers.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(fx.github.posts(), 1, "{outcomes:?}");
+    let winner = only_submission(&fx).pr_op.unwrap();
+    for outcome in &outcomes {
+        match outcome {
+            Ok(pr) => assert_eq!(pr.op_id(), &winner),
+            // It read the winner's link while that PR was still in flight.
+            Err(err) => assert!(err.to_string().contains("pr-outcome-unknown"), "{err}"),
+        }
+    }
+    assert!(outcomes.iter().any(Result::is_ok), "{outcomes:?}");
+    assert!(fx.log.change(&push).unwrap().is_some());
+}
+
+/// The fixture's journal, except that its first `stale` Change reads miss,
+/// as they do for a caller that checked before a concurrent one recorded.
+#[derive(Debug)]
+struct StaleChanges {
+    log: Arc<HeldLog>,
+    stale: std::sync::Mutex<usize>,
+}
+
+impl IntentLog for StaleChanges {
+    fn journal_push(&self, i: Intent, s: Submission) -> tomted::Result<Intent> {
+        self.log.journal_push(i, s)
+    }
+    fn journal_pr(&self, i: Intent, push: &OpId) -> tomted::Result<Intent> {
+        self.log.journal_pr(i, push)
+    }
+    fn record(&self, op: &OpId, e: &IntentEvent) -> tomted::Result<Intent> {
+        IntentLog::record(&*self.log, op, e)
+    }
+    fn intent(&self, op: &OpId) -> tomted::Result<Option<Intent>> {
+        self.log.intent(op)
+    }
+    fn unresolved(&self) -> tomted::Result<Vec<Intent>> {
+        self.log.unresolved()
+    }
+    fn latest(&self, key: &SerialKey) -> tomted::Result<Option<Intent>> {
+        IntentLog::latest(&*self.log, key)
+    }
+    fn submission(&self, push: &OpId) -> tomted::Result<Option<Submission>> {
+        self.log.submission(push)
+    }
+    fn submission_for_pr(&self, pr: &OpId) -> tomted::Result<Option<Submission>> {
+        self.log.submission_for_pr(pr)
+    }
+    fn submissions(&self, launch: &LaunchId) -> tomted::Result<Vec<Submission>> {
+        self.log.submissions(launch)
+    }
+    fn all_submissions(&self) -> tomted::Result<Vec<Submission>> {
+        self.log.all_submissions()
+    }
+    fn change(&self, push: &OpId) -> tomted::Result<Option<Change>> {
+        let mut stale = self.stale.lock().unwrap();
+        if *stale > 0 {
+            *stale -= 1;
+            return Ok(None);
+        }
+        self.log.change(push)
+    }
+    fn record_change(&self, push: &OpId, e: &ChangeEvent) -> tomted::Result<Change> {
+        self.log.record_change(push, e)
+    }
+}
+
+/// Two trackers both find a submission's Change missing (a session end and
+/// a startup or poll pass), and the first one's Change has landed before the
+/// second writes: the landed Change refuses the second `PrCreated`, and that
+/// tracker answers with it instead of failing. Catches a tracking pass that
+/// errors, and stops tracking every later submission, because another one
+/// won the race.
+#[test]
+fn concurrent_change_tracking_answers_with_the_winner() {
+    let fx = Fixture::new("trk", SLOW, SLOW);
+    let candidate = commit(&fx.work, "feature.txt", "feature\n");
+    assert!(fx.submit(&candidate).starts_with("ok "));
+    let push = only_submission(&fx).push_op;
+    assert_eq!(fx.broker.track_changes(None).unwrap(), vec![push.clone()]);
+    let open = fx.log.change(&push).unwrap().unwrap();
+    fx.github.merge(1);
+    let landing = forge::observe_change(fx.broker.forge(), open.state(), ObservedAt(1))
+        .unwrap()
+        .unwrap();
+    let winner = fx.log.record_change(&push, &landing).unwrap();
+    assert!(matches!(
+        winner.state(),
+        ChangeState::LandedMatchingCandidate { .. }
+    ));
+
+    let stale = Arc::new(StaleChanges {
+        log: fx.log.clone(),
+        stale: std::sync::Mutex::new(2),
+    });
+    let config = broker_config(&fx.home, &fx.remote, &fx.github, SLOW, SLOW);
+    let loser = GitBroker::new(config, stale, Arc::clone(&fx.fences)).unwrap();
+    assert_eq!(loser.track_changes(None).unwrap(), vec![push.clone()]);
+    assert_eq!(fx.log.change(&push).unwrap(), Some(winner));
 }
 
 /// The one submission journaled in the fixture.

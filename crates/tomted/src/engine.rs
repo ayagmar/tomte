@@ -765,6 +765,45 @@ impl Engine {
         self.record(op, event)
     }
 
+    /// Settle a parked intent on the single writer without asserting a Git or forge observation.
+    pub fn owner_resolve(
+        &mut self,
+        op: &OpId,
+        resolution: &crate::control::Resolution,
+    ) -> Result<Intent> {
+        let intent = self
+            .intent(op)?
+            .ok_or_else(|| Error::NotFound(op.to_string()))?;
+        let child = if intent.target().has_local_child() {
+            self.locks.probe(op, self.config.quiescence_wait)?
+        } else {
+            Quiescence::Confirmed
+        };
+        let after = self
+            .store
+            .record(op, &resolution.event(child)?, now_ms(), |_, _, _| Ok(()))?;
+        if let IntentTarget::RemotePush { remote, .. } = after.target() {
+            let dir = self
+                .home()
+                .join(crate::gitbroker::BROKER_DIR)
+                .join("trusted.git");
+            if dir.exists() {
+                let cleanup = crate::trusted::TrustedRepo::open(
+                    Path::new("/usr/bin/git"),
+                    &dir,
+                    remote,
+                    None,
+                )
+                .and_then(|repo| repo.unpin(&crate::gitbroker::pins(op)?.0));
+                if let Err(err) = cleanup {
+                    crate::daemon::log(&format!("keeping candidate pin for {op}: {err}"));
+                }
+            }
+        }
+        self.cleanup_if_settled(&after)?;
+        Ok(after)
+    }
+
     /// One intent, replayed from the journal.
     pub fn intent(&self, op: &OpId) -> Result<Option<Intent>> {
         self.store.intent(op)
@@ -814,6 +853,7 @@ impl Engine {
     /// during `Reaping` just produced) is returned with its recorded scope
     /// unit for the supervisor to adopt.
     pub fn restart_launches(&mut self) -> Result<Vec<(Launch, String)>> {
+        self.store.restart_permits()?;
         let stoppable = self.store.stoppable_launches()?;
         let mut restarted = Vec::with_capacity(stoppable.len());
         for (launch, unit) in stoppable {

@@ -77,6 +77,13 @@ version-1 build therefore refuses a database written by S1-08 (version 2).
 | `submissions` | SQLite | One row per broker submission, written with its push intent in one transaction: Launch, candidate, tree, target ref and target base, forge API origin, and the PR intent once journaled (linked compare-and-set) (schema version 4, [broker.md](broker.md)) |
 | `attempts` | SQLite | The task each Attempt works on, and why it ended before its Launch registered, if it did; the Attempt's state is derived on read (schema version 5, [runtime.md](runtime.md)) |
 | `changes`, `change_events` | SQLite | The Change of each submission, event-sourced, with derived `state`/`terminal` labels (schema version 5) |
+| `attempt_events` | SQLite | Append-only Attempt transitions and budget acceptances. Each rework charge commits with the compare-and-set that closes its open review round. |
+| `evidence_records`, `review_rounds` | SQLite | Historical evidence observations by binding and lane, and the review round for an Attempt and candidate epoch. CI replays observations in ingestion order rather than picking a historical pass. |
+| `resource_permits` | SQLite | Heavy and browser reservations by Launch and generation. A restart does not free occupied slots. |
+| `wait_ledger`, `wait_clock` | SQLite | Wait starts, reconciliation history and the scheduler clock survive duplicate reports, clock rollback and restart. |
+| `broker_poll_queue` | SQLite (derived) | Broker intents with a probe or observation commit due. Updated in the same transaction as the journal. |
+
+Schema 6 also stores the repository, head branch, PR title and unmarked body for each submission. Migration fills these from v5 push records without dispatching a push or a PR. Before upgrading, take a backup if you need to return to v5: a v5 binary refuses a v6 database.
 
 The journal is event-sourced. Loading an intent replays its events through
 `tomte_core::intent::Intent::apply`; an event the core refuses on replay is a
@@ -229,7 +236,7 @@ with no database, or an unreadable marker, is refused.
 - The CAS exit status is trusted as `LocalCasExitedOk` without checking the
   op lock; the engine spawns `git` directly and expects no descendant to
   outlive it.
-- Owner resolution of a parked intent (`OwnerResolved`) has no CLI yet.
+- `tomte intent resolve` records `OwnerResolved` without changing the ref. Use `tomte tasks reindex` to refresh the task projection after a manual ref edit.
 - The engine dispatches and reconciles `GitRef` intents; `RemotePush` and
   `PrCreate` intents are dispatched and reconciled by the broker
   ([broker.md](broker.md)). Engine recovery still settles a `Pending`

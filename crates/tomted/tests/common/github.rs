@@ -408,6 +408,7 @@ pub fn remote_ref(remote: &Path, launch: &LaunchId) -> RefValue {
 pub struct HeldLog {
     pub engine: Mutex<Engine>,
     pub hold: Hold,
+    pub after_ambiguous: Mutex<Option<Arc<Hold>>>,
     /// Which crossing write to hold: 1 is the push's, 2 the PR's.
     hold_at: Option<usize>,
     crossings: AtomicUsize,
@@ -423,6 +424,7 @@ impl HeldLog {
                 Hold::default()
             },
             hold_at,
+            after_ambiguous: Mutex::default(),
             crossings: AtomicUsize::new(0),
         }
     }
@@ -453,7 +455,13 @@ impl IntentLog for HeldLog {
                 self.hold.pass();
             }
         }
-        self.engine.record(op, event)
+        let result = self.engine.record(op, event)?;
+        if event == &IntentEvent::AmbiguousError
+            && let Some(hold) = self.after_ambiguous.lock().unwrap().take()
+        {
+            hold.pass();
+        }
+        Ok(result)
     }
 
     fn intent(&self, op: &OpId) -> tomted::Result<Option<Intent>> {

@@ -48,6 +48,29 @@ pub struct ReplacementAdmission {
 }
 
 impl ReplacementAdmission {
+    /// Rebuilds an admission the store persisted. Only
+    /// [`ReviewRound::restore`] accepts it, after checking it against the
+    /// round; every live admission comes from [`ReviewRound::admit_rework`].
+    pub fn restore(
+        op_id: OpId,
+        expected_remote_old: Oid,
+        branch: BranchName,
+        binding: EvidenceBinding,
+        obsolete: Vec<ScopeId>,
+    ) -> Self {
+        Self {
+            op_id,
+            expected_remote_old,
+            branch,
+            binding,
+            obsolete,
+        }
+    }
+    /// Every owned Launch scope fenced at admission, which must be confirmed
+    /// gone before a successor dispatches.
+    pub fn obsolete(&self) -> &[ScopeId] {
+        &self.obsolete
+    }
     /// A successor cannot spawn until every obsolete scope is confirmed gone
     /// and all prior mutation intents are terminal.
     pub fn can_dispatch(
@@ -136,8 +159,41 @@ impl ReviewRound {
             state: ReviewRoundState::Open,
         })
     }
+    /// Rebuilds a round the store persisted from its durable parts. The
+    /// caller replays the stored round instead of constructing another
+    /// `First`. Refuses (`None`) parts no transition produces: a
+    /// `ScopedRecheck` under the low-risk policy, or an admission that is not
+    /// on this round's binding and head, or that was admitted without a
+    /// remaining round.
+    pub fn restore(
+        binding: EvidenceBinding,
+        policy: RiskPolicy,
+        kind: RoundKind,
+        state: ReviewRoundState,
+    ) -> Option<Self> {
+        let round = Self {
+            binding,
+            policy,
+            kind,
+            state,
+        };
+        let reachable = match &round.state {
+            ReviewRoundState::ReplacementAdmitted(a) => {
+                round.remaining_round()
+                    && a.binding == round.binding
+                    && a.expected_remote_old == round.binding.head_oid
+            }
+            ReviewRoundState::Open | ReviewRoundState::Passed | ReviewRoundState::Parked(_) => {
+                round.kind == RoundKind::First || round.policy == RiskPolicy::Standard
+            }
+        };
+        reachable.then_some(round)
+    }
     pub fn binding(&self) -> &EvidenceBinding {
         &self.binding
+    }
+    pub fn policy(&self) -> RiskPolicy {
+        self.policy
     }
     pub fn kind(&self) -> RoundKind {
         self.kind

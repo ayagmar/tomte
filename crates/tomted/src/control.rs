@@ -50,12 +50,75 @@ pub fn owner_socket(home: &Path) -> PathBuf {
 
 /// Sends one request line and parses the JSON answer.
 pub fn request(socket: &Path, line: &str) -> io::Result<Value> {
-    let mut conn = UnixStream::connect(socket)?;
+    request_on(UnixStream::connect(socket)?, line)
+}
+
+/// Use an established connection so a lost answer cannot trigger an offline retry.
+pub fn request_on(mut conn: UnixStream, line: &str) -> io::Result<Value> {
+    if line.len() as u64 >= MAX_REQUEST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "request too long",
+        ));
+    }
     conn.set_read_timeout(Some(ANSWER_TIMEOUT))?;
     conn.write_all(format!("{line}\n").as_bytes())?;
     let mut answer = String::new();
     BufReader::new(conn.take(MAX_REQUEST)).read_line(&mut answer)?;
     serde_json::from_str(&answer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Manual decisions accepted on the owner socket.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decision {
+    Applied,
+    NotApplied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub decision: Decision,
+    pub rationale: String,
+    pub pr: Option<u64>,
+}
+
+impl Resolution {
+    pub fn event(
+        &self,
+        local_child: tomte_core::ids::Quiescence,
+    ) -> crate::Result<tomte_core::intent::IntentEvent> {
+        use tomte_core::ids::{PrNumber, Rationale};
+        use tomte_core::intent::{IntentEvent, OwnerDecision, OwnerEvidence};
+        let rationale = Rationale::new(self.rationale.clone())
+            .map_err(|err| crate::Error::Invalid(format!("invalid rationale: {err:?}")))?;
+        let evidence = match self.pr {
+            Some(0) => return Err(crate::Error::Invalid("PR number must be positive".into())),
+            Some(number) => OwnerEvidence::Pr(PrNumber(number)),
+            None => OwnerEvidence::None,
+        };
+        Ok(IntentEvent::OwnerResolved {
+            decision: match self.decision {
+                Decision::Applied => OwnerDecision::Applied,
+                Decision::NotApplied => OwnerDecision::NotApplied,
+            },
+            rationale,
+            local_child,
+            evidence,
+        })
+    }
+}
+
+pub fn resolution_reply(intent: &tomte_core::intent::Intent) -> Value {
+    json!({"op": intent.op_id().as_str(), "state": intent.why().state})
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecoveryRequest {
+    Resolve { op: String, resolution: Resolution },
+    Finish { submission: String },
 }
 
 /// One stop report on the wire, as the daemon sends it and `tomte stop`

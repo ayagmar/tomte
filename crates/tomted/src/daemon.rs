@@ -133,6 +133,7 @@ pub struct Daemon {
     pub(crate) broker: Option<Arc<GitBroker>>,
     pub(crate) runtime: Option<ClaudeRuntime>,
     observe_interval: Duration,
+    recovery: Option<thread::JoinHandle<()>>,
 }
 
 /// Runs the daemon. Returns only when startup fails.
@@ -234,15 +235,16 @@ impl Daemon {
                 launch.id().clone()
             }));
         }
-        {
+        let recovery = {
             let (sup, broker, writer) = (Arc::clone(&sup), broker.clone(), writer_log.clone());
-            thread::spawn(move || recover_sessions(&sup, broker.as_deref(), &writer, settling));
-        }
+            thread::spawn(move || recover_sessions(&sup, broker.as_deref(), &writer, settling))
+        };
         Ok(Self {
             home,
             repo,
             sup,
             journal: writer_log,
+            recovery: Some(recovery),
             broker,
             runtime,
             observe_interval,
@@ -263,16 +265,85 @@ impl Daemon {
         self.journal.ask(job)
     }
 
+    fn reconcile_terminal_permit(&self, cursor: &mut String) -> Result<()> {
+        use crate::reconcile::ScopeProbe;
+        use crate::store::PermitOp;
+        let after = cursor.clone();
+        let Some((launch, unit)) =
+            self.ask(move |engine| engine.store().terminal_permit(&after))?
+        else {
+            return Ok(());
+        };
+        *cursor = launch.id().to_string();
+        let scope = tomte_core::schedule::ScopeId {
+            launch: launch.id().clone(),
+            generation: launch.generation(),
+        };
+        let confirmation = match self
+            .sup
+            .probe_terminal(launch, unit)
+            .map_err(|err| Error::Invalid(err.to_string()))?
+        {
+            ScopeProbe::Gone => PermitOp::ConfirmGone(scope),
+            ScopeProbe::Live => PermitOp::ConfirmLive(scope),
+            ScopeProbe::Unidentifiable(_) => return Ok(()),
+        };
+        self.ask(move |engine| engine.store.confirm_terminal_permit(&confirmation))
+    }
+
     /// Binds the owner socket, starts the landing observer, and serves
     /// owner requests until the process ends.
-    pub fn serve(self) -> Result<()> {
+    pub fn serve(mut self) -> Result<()> {
         let owner = bind(&owner_socket(&self.home))?;
+        if let Some(broker) = self.broker.clone() {
+            let journal = self.journal.clone();
+            let interval = self.observe_interval.max(Duration::from_secs(1));
+            let (mut cursor, mut change_cursor) = (String::new(), String::new());
+            // Startup may still be probing. Wait off the owner/stop paths,
+            // then poll at most one record per interval, even after errors.
+            let recovery = self.recovery.take();
+            thread::spawn(move || {
+                if recovery.is_some_and(|job| job.join().is_err()) {
+                    log("broker polling stopped: startup recovery panicked");
+                    return;
+                }
+                loop {
+                    thread::sleep(interval);
+                    let after = cursor.clone();
+                    match journal.ask(move |engine| engine.store().next_broker_unknown(&after)) {
+                        Ok(Some(op)) => {
+                            cursor = op.to_string();
+                            if let Err(err) = broker.poll_unknown(&op) {
+                                log(&format!("poll {op}: {err}"));
+                            }
+                        }
+                        Ok(None) => cursor.clear(),
+                        Err(err) => log(&format!("broker poll: {err}")),
+                    }
+                    let after = change_cursor.clone();
+                    match journal.ask(move |engine| engine.store().next_untracked(&after)) {
+                        Ok(Some(push)) => {
+                            change_cursor = push.to_string();
+                            if let Err(err) = broker.track_submission(&push) {
+                                log(&format!("track {push}: {err}"));
+                            }
+                        }
+                        Ok(None) => change_cursor.clear(),
+                        Err(err) => log(&format!("change recovery: {err}")),
+                    }
+                }
+            });
+        }
         let daemon = Arc::new(self);
-        if daemon.broker.is_some() {
+        {
             let daemon = Arc::clone(&daemon);
             thread::spawn(move || {
+                let mut cursor = String::new();
                 loop {
-                    thread::sleep(daemon.observe_interval);
+                    if let Err(err) = daemon.reconcile_terminal_permit(&mut cursor) {
+                        log(&format!("terminal scope: {err}"));
+                    }
+                    thread::sleep(daemon.observe_interval.max(Duration::from_secs(1)));
                     for line in crate::observer::observe(&daemon) {
                         log(&line);
                     }
@@ -488,14 +559,81 @@ fn owner_connection(conn: UnixStream, daemon: &Daemon) -> io::Result<()> {
         let _ = forward.join();
         return Ok(());
     }
-    let reply = owner_request(line, &daemon.sup, &daemon.repo);
+    let reply = if let Some(body) = line.strip_prefix("recover ") {
+        serde_json::from_str(body)
+            .map_err(|err| Error::Invalid(format!("invalid recovery request: {err}")))
+            .and_then(|request| recover(daemon, request))
+            .unwrap_or_else(error_json)
+    } else {
+        owner_request(line, &daemon.sup, &daemon.repo)
+    };
     writer.write_all(format!("{reply}\n").as_bytes())
+}
+
+fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<Value> {
+    use crate::control::RecoveryRequest;
+    use tomte_core::ids::OpId;
+    match request {
+        RecoveryRequest::Finish { submission } => {
+            finish_submission(daemon.broker.as_deref().ok_or_else(no_forge)?, &submission)
+        }
+        RecoveryRequest::Resolve { op, resolution } => {
+            let op = OpId::new(op)?;
+            let id = op.clone();
+            let intent = if let Some(broker) = &daemon.broker
+                && daemon.ask(move |engine| {
+                    Ok(engine.intent(&id)?.is_some_and(|i| {
+                        !matches!(i.target(), tomte_core::intent::IntentTarget::GitRef { .. })
+                    }))
+                })? {
+                broker.resolve(&op, &resolution)?
+            } else {
+                daemon.ask(move |engine| engine.owner_resolve(&op, &resolution))?
+            };
+            Ok(crate::control::resolution_reply(&intent))
+        }
+    }
+}
+
+fn no_forge() -> Error {
+    Error::Invalid("submission finish requires a configured forge".into())
+}
+
+fn finish_submission(broker: &GitBroker, submission: &str) -> Result<Value> {
+    let pr = broker.finish_submission(&tomte_core::ids::OpId::new(submission)?)?;
+    if !matches!(
+        pr.state(),
+        tomte_core::intent::IntentState::ObservedApplied(_)
+    ) {
+        return Err(Error::Admission(format!(
+            "PR intent {}: {}; see `tomte why {}`",
+            pr.op_id(),
+            pr.why().state,
+            pr.op_id()
+        )));
+    }
+    Ok(
+        json!({ "submission": submission, "op": pr.op_id().as_str(), "pr": pr.applied_pr().map(|n| n.0) }),
+    )
+}
+
+/// Run only the PR broker under the single-writer lock. No Launch is started.
+pub fn finish_offline(config: Config, settings: DaemonConfig, submission: &str) -> Result<Value> {
+    let forge = settings.forge.ok_or_else(no_forge)?;
+    let broker_config = broker_config(&config.home, &settings.tools.git, forge)?;
+    let engine = Engine::open(config)?;
+    let broker = GitBroker::new(
+        broker_config,
+        Arc::new(std::sync::Mutex::new(engine)),
+        crate::fence::FenceTable::at_startup(),
+    )?;
+    finish_submission(&broker, submission)
 }
 
 /// The owner socket: `start <json>` registers, spawns and watches a Launch.
 fn owner_request(line: &str, sup: &Supervisor, repo: &Path) -> Value {
     let Some(body) = line.strip_prefix("start ") else {
-        return error_json("expected `start <json>` or `try <json>`");
+        return error_json("expected `start <json>`, `try <json>` or `recover <json>`");
     };
     let start: StartRequest = match serde_json::from_str(body) {
         Ok(start) => start,

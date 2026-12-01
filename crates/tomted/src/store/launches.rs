@@ -6,12 +6,17 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use tomte_core::ids::{AttemptId, Generation, LaunchId};
 use tomte_core::launch::{FailureReason, Launch, LaunchEvent, LaunchState};
 
+use tomte_core::schedule::ScopeId;
+
+use super::permits::{self, PermitOp};
 use super::{Store, int, uint};
 use crate::error::{Error, Result};
 
 impl Store {
     /// Registers `launch` in `Preparing`, with its scope unit and rendered
-    /// manifest, before anything is spawned.
+    /// manifest, before anything is spawned. Refused while any stored
+    /// resource permit still awaits its post-restart probe: a scope that
+    /// may still run must be confirmed live or gone before new work starts.
     pub fn register_launch(
         &mut self,
         launch: &Launch,
@@ -38,6 +43,13 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !permits::occupancy_known(&tx)? {
+            return Err(Error::Admission(format!(
+                "launch {} refused: a prior scope's resource occupancy is unknown \
+                 until it is confirmed live or gone",
+                launch.id()
+            )));
+        }
         tx.execute(
             "INSERT INTO launches (launch_id, attempt_id, generation, scope_unit, manifest,
                                    state, terminal, created_at)
@@ -57,7 +69,11 @@ impl Store {
     }
 
     /// Applies `event` to the registered Launch `id` and appends it. A
-    /// refused event writes nothing and is returned as `Admission`.
+    /// refused event writes nothing and is returned as `Admission`. An
+    /// accepted scope confirmation updates the scope's resource permit in
+    /// the same transaction: `ScopeConfirmedLive` confirms it live,
+    /// `ScopeReaped` and `ScopeConfirmedGone` release it. No other event,
+    /// deadline or timeout releases a permit.
     pub fn record_launch_event(
         &mut self,
         id: &LaunchId,
@@ -91,6 +107,9 @@ impl Store {
                 next.state().is_terminal()
             ],
         )?;
+        if let Some(op) = permit_confirmation(&next, event) {
+            permits::confirm_scope(&tx, &op)?;
+        }
         tx.commit()?;
         Ok(next)
     }
@@ -126,6 +145,36 @@ impl Store {
                 Ok((launch, unit))
             })
             .collect()
+    }
+}
+
+/// The permit transition an accepted Launch event proves, if any.
+fn permit_confirmation(launch: &Launch, event: LaunchEvent) -> Option<PermitOp> {
+    let scope = ScopeId {
+        launch: launch.id().clone(),
+        generation: launch.generation(),
+    };
+    match event {
+        LaunchEvent::ScopeConfirmedLive => Some(PermitOp::ConfirmLive(scope)),
+        LaunchEvent::ScopeReaped | LaunchEvent::ScopeConfirmedGone => {
+            Some(PermitOp::ConfirmGone(scope))
+        }
+        LaunchEvent::CapabilityProbeFailed
+        | LaunchEvent::SetupTimeout
+        | LaunchEvent::StopRequested
+        | LaunchEvent::DaemonRestarted
+        | LaunchEvent::ScopeSpawned
+        | LaunchEvent::ProcessExited(_)
+        | LaunchEvent::ProgressTimeout
+        | LaunchEvent::HeartbeatTimedOut
+        | LaunchEvent::OwnerReauthorized
+        | LaunchEvent::ReauthorizationDeadlineExpired
+        | LaunchEvent::ProbeDeadlineExpired
+        | LaunchEvent::ReapDeadlineExpired
+        | LaunchEvent::ReportConsumed
+        | LaunchEvent::ReportMissing
+        | LaunchEvent::ReportInvalid
+        | LaunchEvent::AckDeadlineExpired => None,
     }
 }
 
