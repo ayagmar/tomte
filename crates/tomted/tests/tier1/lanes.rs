@@ -486,7 +486,8 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
         let mut store =
             tomted::store::Store::open(&r.cfg.home.join(tomted::engine::DB_FILE)).unwrap();
         store.set_attempt_budget(&draining, 1, 0, 1).unwrap();
-        let mut launch = spec(&launch_id("Drain"), &r.cfg.repo, &["/bin/sleep", "60"]);
+        let drain_launch = launch_id("Drain");
+        let mut launch = spec(&drain_launch, &r.cfg.repo, &["/bin/sleep", "60"]);
         launch.attempt = draining.clone();
         launch.generation = tomte_core::ids::Generation(1);
         let running =
@@ -505,6 +506,11 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
             attempt_report(&store, draining).unwrap().attempt.state(),
             tomte_core::attempt::AttemptState::Parked(_)
         ));
+        assert_eq!(units_left(&drain_launch), "");
+        assert_eq!(
+            store.launch(&drain_launch).unwrap().unwrap().state(),
+            LaunchState::Failed(tomte_core::launch::FailureReason::Stopped)
+        );
         assert_eq!(r.report().launches.len(), count);
         drop(running);
         r.observe();
@@ -545,36 +551,41 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
     }
 }
 
+const REVIEWED_ATTEMPT_FACTS: &str = "TOMTE_TEST_REVIEWED_ATTEMPT";
+
+#[test]
+#[ignore = "subprocess fixture invoked by the owner CLI acceptance test"]
+fn prepare_reviewed_attempt_for_restart() {
+    let path = std::env::var_os(REVIEWED_ATTEMPT_FACTS).expect("parent supplies the handoff path");
+    let r = Run::new(false);
+    r.pass_ci();
+    r.observe();
+    r.release();
+    r.until(passed);
+    let budget = r.report().attempt.budget().clone();
+    assert_eq!(
+        (budget.remaining_launches(), budget.remaining_reworks()),
+        (2, 1)
+    );
+    fs::write(
+        path,
+        serde_json::to_vec(&(r.cfg.home, r.cfg.repo, r.id.as_str())).unwrap(),
+    )
+    .unwrap();
+    std::mem::forget(r._tmp); // The parent owns TMPDIR and removes it.
+}
+
 #[test]
 fn owner_cli_reopens_a_reviewed_attempt_without_refilling_its_budget() {
-    const FACTS: &str = "TOMTE_TEST_REVIEWED_ATTEMPT";
-    if let Some(path) = std::env::var_os(FACTS) {
-        let r = Run::new(false);
-        r.pass_ci();
-        r.observe();
-        r.release();
-        r.until(passed);
-        let budget = r.report().attempt.budget().clone();
-        assert_eq!(
-            (budget.remaining_launches(), budget.remaining_reworks()),
-            (2, 1)
-        );
-        fs::write(
-            path,
-            serde_json::to_vec(&(r.cfg.home, r.cfg.repo, r.id.as_str())).unwrap(),
-        )
-        .unwrap();
-        std::mem::forget(r._tmp); // The parent owns TMPDIR and removes it.
-        return;
-    }
     let tmp = tempfile::Builder::new().prefix("oc").tempdir().unwrap();
     let facts = tmp.path().join("facts");
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "lanes::owner_cli_reopens_a_reviewed_attempt_without_refilling_its_budget",
+            "lanes::prepare_reviewed_attempt_for_restart",
+            "--ignored",
         ])
-        .env(FACTS, &facts)
+        .env(REVIEWED_ATTEMPT_FACTS, &facts)
         .env("TMPDIR", tmp.path())
         .output()
         .unwrap();

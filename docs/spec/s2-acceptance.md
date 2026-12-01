@@ -34,6 +34,6 @@ NEXTEST_TEST_THREADS=4 cargo nextest run --workspace --locked
 systemctl --user list-units --all --no-legend 'tomte-*'
 ```
 
-Observed on x86_64 Arch Linux, kernel `7.3.4-arch1-2`: formatting, Clippy and both dependency checks passed. The workspace ran **273 tests: 273 passed, 0 skipped**, including all 47 tests in `tier1`. The final user-manager query returned **0 `tomte-*` units**.
+Observed on x86_64 Arch Linux, kernel `7.3.4-arch1-2`: formatting, Clippy and both dependency checks passed. The workspace ran **273 tests: 273 passed**, including all 47 Tier-1 tests. Nextest lists one skipped entry: `lanes::prepare_reviewed_attempt_for_restart` runs as a subprocess of the owner CLI test rather than as a standalone test. The final user-manager query returned **0 `tomte-*` units**.
 
 `LaunchFencing.tla` with the committed `LaunchFencing.cfg`: 367,570 states generated, 50,473 distinct, none left on the queue, no invariant violation. All 15 guard mutations failed with their expected invariant. The four isolation checks also passed.
