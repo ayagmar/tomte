@@ -509,16 +509,28 @@ pub fn rank_finish_first(
     now: ObservedAt,
     cadence: NonZeroU64,
 ) -> Vec<WorkId> {
+    rank_available(ledger, now, cadence, |_| true)
+}
+
+/// Rank waits that can take this turn. A builder preparing to register still
+/// owns its wait, but cannot take another turn or force reconciliation to yield.
+pub fn rank_available(
+    ledger: &mut WaitLedger,
+    now: ObservedAt,
+    cadence: NonZeroU64,
+    available: impl Fn(&WorkId) -> bool,
+) -> Vec<WorkId> {
     ledger.observe_tick(now);
     let now = ledger.logical_tick;
     let yield_to_work = ledger.turn == ReconcileTurn::YieldToWork
         && ledger
             .entries
             .keys()
-            .any(|id| id.class != WorkClass::Reconcile);
+            .any(|id| id.class != WorkClass::Reconcile && available(id));
     let mut work: Vec<_> = ledger
         .entries
         .iter()
+        .filter(|(id, _)| available(id))
         .filter(|(id, _)| {
             id.class != WorkClass::Reconcile
                 || (!yield_to_work

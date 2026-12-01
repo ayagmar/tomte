@@ -174,7 +174,7 @@ pub struct DraftCiSettings {
 }
 
 impl DraftCiSettings {
-    fn policy(&self) -> tomte_core::evidence::DraftCiPolicy {
+    pub fn policy(&self) -> tomte_core::evidence::DraftCiPolicy {
         tomte_core::evidence::DraftCiPolicy {
             producer: self.app_id.to_string(),
             workflow: self.workflow_id.to_string(),

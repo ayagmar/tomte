@@ -436,6 +436,7 @@ CREATE VIEW confirmed_launch_absence AS
  UNION ALL SELECT launch_id FROM launch_events WHERE event IN ('ScopeReaped','ScopeConfirmedGone');
 ",
     "ALTER TABLE review_rounds ADD COLUMN rework_cause TEXT CHECK(rework_cause IN ('required_leaf','workflow_gate','review_findings'));",
+    "ALTER TABLE attempts ADD COLUMN admission TEXT NOT NULL DEFAULT 'owner' CHECK(admission IN ('owner','scheduler'));",
 ];
 
 /// The newest schema version this build knows.
@@ -653,7 +654,10 @@ impl Store {
     /// Parked history does not consume poll slots.
     pub(crate) fn next_broker_unknown(&self, after: &str) -> Result<Option<OpId>> {
         self.cursor_op(
-            "SELECT op_id FROM broker_poll_queue WHERE op_id > ?1 ORDER BY op_id LIMIT 1",
+            "SELECT q.op_id FROM broker_poll_queue q WHERE q.op_id > ?1 AND NOT EXISTS (
+                SELECT 1 FROM submissions s JOIN launches l ON l.launch_id=s.launch_id
+                JOIN attempts a ON a.attempt_id=l.attempt_id JOIN task_specs t ON t.task_id=a.task_id
+                WHERE q.op_id IN (s.push_op,s.pr_op)) ORDER BY q.op_id LIMIT 1",
             after,
         )
     }
@@ -1311,7 +1315,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(SCHEMA_VERSION, 11);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

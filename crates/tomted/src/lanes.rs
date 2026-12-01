@@ -91,7 +91,8 @@ pub(crate) fn check_registration(
     }
     let report = crate::status::attempt_report(store, launch.attempt().clone())?;
     let Some(round) = &report.review_round else {
-        return if report.launches.is_empty()
+        return if report.attempt.state() == &AttemptState::Active
+            && report.launches.is_empty()
             && role == Some(ReviewRole::Builder)
             && launch.generation() == Generation(1)
         {
@@ -126,6 +127,7 @@ pub(crate) fn advance(
     original: &OpId,
     change: &Change,
     observed: Option<&DraftCiPolicy>,
+    selected: Option<&tomte_core::schedule::WorkId>,
 ) -> Result<()> {
     let Some(policy) = &d.draft_ci else {
         return Ok(());
@@ -159,13 +161,6 @@ pub(crate) fn advance(
         if journal.state() == &AttemptState::Active {
             e.store
                 .apply_attempt_event(&id, AttemptEvent::CandidateSubmitted, now_ms())?;
-        } else if matches!(journal.state(), AttemptState::DrainingLaunch(_)) {
-            let r = crate::status::attempt_report(&e.store, id.clone())?;
-            if r.launches.iter().all(reaped) {
-                e.store
-                    .apply_attempt_event(&id, AttemptEvent::AllLaunchesTerminal, now_ms())?;
-            }
-            return Ok(None);
         } else if !matches!(journal.state(), AttemptState::PreparedForHuman(_)) {
             return Ok(None);
         }
@@ -208,7 +203,10 @@ pub(crate) fn advance(
         }
     }
     let attempt_report = d.ask(move |e| crate::status::attempt_report(e.store(), id))?;
-    let can_stage = || {
+    let can_stage = |class| {
+        if !selected.is_some_and(|w| w.attempt == attempt && w.class == class) {
+            return Ok(false);
+        }
         if attempt_report.attempt.budget().remaining_launches() == 0
             || !attempt_report.launches.iter().all(reaped)
         {
@@ -326,7 +324,7 @@ pub(crate) fn advance(
                 })?;
                 return Ok(());
             }
-            if !can_stage()? {
+            if !can_stage(tomte_core::schedule::WorkClass::Rework)? {
                 return Ok(());
             }
             let launch = lane_id(REWORK_PREFIX)?;
@@ -443,7 +441,14 @@ pub(crate) fn advance(
                         .find(|l| l.id() == &s.submission.launch)
                 })
                 .unwrap_or(&builder);
-            if !can_stage()? {
+            if !can_stage(match round.kind() {
+                tomte_core::review::RoundKind::First => {
+                    tomte_core::schedule::WorkClass::RoundOneReview
+                }
+                tomte_core::review::RoundKind::ScopedRecheck => {
+                    tomte_core::schedule::WorkClass::ScopedRecheck
+                }
+            })? {
                 return Ok(());
             }
             start_review(

@@ -67,7 +67,10 @@ repository than `tomte.toml` is refused.
 | `tomte init` | Host probe (`--skip-probe` to defer it to each Launch), Confidentiality Disclosure, then `tomte.toml`. Flags: `--accept-disclosure`, `--claude-bin` (default `claude` on `PATH`; a single-file build), `--model`, `--api-key-file`, `--remote`, `--forge-repo`, `--base-branch`, `--forge-api`, `--forge-token-file`, `--observe-interval-secs`, `--raw-recording`, `--force`. Exits 3 when the disclosure is not accepted. |
 | `tomte serve` | The daemon in the foreground, from `tomte.toml`: Launch supervisor, broker, owner sockets, restart reconciliation, PR observer. |
 | `tomte try <task>` | One builder Launch for the task, as a new Attempt. Refused while an earlier Attempt on the task is still running, has a Launch whose reap was never confirmed, an unresolved intent, or an open PR. Uses the serving daemon, or runs one in-process. Streams redacted terminal output, then prints this Attempt's Launch, push and PR intents and Change. Exits 0 when its PR is prepared for a human. `--json` for JSON lines. |
-| `tomte status` | Daemon reachability and live Launches, every task with its latest Attempt (derived state), Launches, submissions, PRs and Changes, unresolved intents, divergences. Polls open PRs when no daemon serves (`--offline` skips). `--json`. |
+| `tomte attempt park ID [--reason TEXT]` | Stop and fence an active journaled Attempt's Launches, then park it. Offline park refuses a live scope. |
+| `tomte attempt resume ID --ack TEXT` | Acknowledge the exact reason shown by `tomte status`. Unresolved outcomes prevent resume. The budget does not reset. |
+| `tomte attempt rework ID` | Park a prepared Attempt for owner-requested rework once its Launches are terminal. |
+| `tomte status` | Daemon reachability, each task's latest Attempt, Launches, submissions, PRs, unresolved intents and divergences. Journaled Attempts report remaining budget, review round, lane evidence, active permits and queue position. Polls open PRs when no daemon serves (`--offline` skips). `--json`. |
 | `tomte intent resolve <op> --decision <applied\|not-applied> --rationale <text> [--pr <number>]` | Record what you found for a parked intent. Supply a PR number only for a PR creation resolved as applied. The decision is not a forge observation. For a push, both online and offline resolution require proof that its local process group is gone or was never started. If the group record is missing, reboot the original host after migration to schema 8 or later; restarting the daemon alone is not enough. |
 | `tomte submission finish <push-op>` | Open the PR for an already-pushed submission, or report its existing PR. Never pushes the branch again. |
 | `tomte why <task\|op>` | The `why` tree of an intent, or of a task's latest ref intent plus its Attempt, Launches, push and PR intents and Change. |
@@ -91,6 +94,8 @@ To collect draft CI evidence with the configured daemon, add a
 values and a `required_leaves` list of exact job names. Use a trusted workflow
 that runs on the PR's test merge commit. A green run on the head alone does
 not prove which base it tested. See [the CI observer contract](docs/spec/broker.md#draft-ci-observation).
+
+With Pi and draft CI configured, serving a home also admits fresh tasks automatically once their dependencies have landed. The scheduler gives due reconciliation one turn before yielding to other eligible work. Rework and second reviews come before first reviews, which come before fresh tasks. Within a priority band the longest wait wins. A review whose PR cannot be read does not block a fresh task. A fresh builder keeps its wait age until its Launch registers.
 
 With Pi and draft CI configured, `tomte serve` runs an independent review of
 new Attempts while it polls CI. A standard change gets at most one repair and

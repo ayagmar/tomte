@@ -142,6 +142,11 @@ impl Store {
         }
         if let Some(role) = claims.artifact_role {
             crate::artifacts::publish(&tx, launch, role)?;
+            super::waits::launch_dispatched(
+                &tx,
+                launch.attempt(),
+                tomte_core::ids::ObservedAt(now),
+            )?;
         }
         tx.commit()?;
         Ok(())

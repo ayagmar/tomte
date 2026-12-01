@@ -57,6 +57,99 @@ struct Fixture {
     real_git: PathBuf,
 }
 
+/// The CLI opens a new writer for each command. Parking must persist the
+/// exact acknowledgement, not just the display label, and never refill a budget.
+#[test]
+fn offline_attempt_commands_keep_acknowledgement_and_charges_across_reopens() {
+    use tomte_core::{
+        ids::{AttemptId, LaunchId, ObservedAt},
+        schedule::{WorkClass, WorkId},
+    };
+    use tomted::store::{Store, WaitEvent};
+    let f = Fixture::new();
+    let task = first_word(&f.ok(&["task", "add", "--title", "Park test"]));
+    let id = AttemptId::new("att-check").unwrap();
+    let db = f.home.join(tomted::engine::DB_FILE);
+    let mut store = Store::open(&db).unwrap();
+    store.insert_attempt(&id, &task, 1).unwrap();
+    store.set_attempt_budget(&id, 3, 1, 1).unwrap();
+    store
+        .accept_launch(&id, &LaunchId::new("builder").unwrap(), 2)
+        .unwrap();
+    let work = WorkId {
+        attempt: id.clone(),
+        class: WorkClass::Ready,
+    };
+    store
+        .record_wait(&WaitEvent::Eligible(work.clone(), ObservedAt(20)))
+        .unwrap();
+    drop(store);
+    let why = f.ok(&["why", "#1"]);
+    assert!(
+        why.contains(&tomte_core::why::Why::finish_first(&work).render()),
+        "{why}"
+    );
+    assert!(why.contains("(queue 1)"));
+    let a = id.as_str();
+    f.ok(&["attempt", "park", a, "--reason", "review the rollout"]);
+    assert!(
+        f.fails(&["attempt", "resume", a, "--ack", "OwnerParked"])
+            .contains("not acknowledged")
+    );
+    let status = f.ok(&["status", "--offline"]);
+    assert!(status.contains("resume acknowledgement: review the rollout"));
+    assert!(status.contains("2 launches and 1 rework rounds remaining"));
+    assert!(
+        f.ok(&["attempt", "resume", a, "--ack", "review the rollout"])
+            .contains("Active")
+    );
+    assert!(
+        f.fails(&["attempt", "rework", a])
+            .contains("NotValidInState")
+    );
+    let mut store = Store::open(&db).unwrap();
+    let l = tomte_core::launch::Launch::registered(
+        LaunchId::new("builder").unwrap(),
+        id,
+        tomte_core::ids::Generation(1),
+    );
+    store.register_launch(&l, "test.scope", "[]", 3).unwrap();
+    drop(store);
+    assert!(
+        f.fails(&["attempt", "park", "att-check"])
+            .contains("not confirmed gone")
+    );
+}
+
+#[test]
+fn rollback_cannot_make_an_older_parked_attempt_latest() {
+    use tomte_core::{attempt::AttemptEvent, ids::AttemptId};
+    let f = Fixture::new();
+    let task = first_word(&f.ok(&["task", "add", "--title", "Two parked attempts"]));
+    let mut store = tomted::store::Store::open(&f.home.join(tomted::engine::DB_FILE)).unwrap();
+    for (id, at) in [("older", 200), ("newer", 100)] {
+        let id = AttemptId::new(id).unwrap();
+        store.insert_attempt(&id, &task, at).unwrap();
+        store.set_attempt_budget(&id, 1, 0, at).unwrap();
+        store
+            .apply_attempt_event(&id, AttemptEvent::OwnerParked, at)
+            .unwrap();
+    }
+    drop(store);
+    assert!(
+        f.ok(&["status", "--offline"])
+            .contains("attempt newer: Parked")
+    );
+    assert!(
+        f.fails(&["attempt", "resume", "older", "--ack", "OwnerParked"])
+            .contains("a newer attempt owns this task")
+    );
+    assert!(
+        f.ok(&["attempt", "resume", "newer", "--ack", "OwnerParked"])
+            .contains("Active")
+    );
+}
+
 /// The CAS child paused by the wrapper.
 struct Paused {
     pid: String,

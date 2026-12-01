@@ -117,8 +117,25 @@ pub fn resolution_reply(intent: &tomte_core::intent::Intent) -> Value {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryRequest {
-    Resolve { op: String, resolution: Resolution },
-    Finish { submission: String },
+    Resolve {
+        op: String,
+        resolution: Resolution,
+    },
+    Finish {
+        submission: String,
+    },
+    Attempt {
+        attempt: String,
+        command: AttemptCommand,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AttemptCommand {
+    Park { reason: Option<String> },
+    Resume { ack: String },
+    Rework,
 }
 
 /// One stop report on the wire, as the daemon sends it and `tomte stop`
