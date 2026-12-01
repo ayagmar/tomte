@@ -307,13 +307,38 @@ impl Daemon {
 
 pub(crate) fn read_report(path: &std::path::Path) -> Result<crate::pi::ReviewReport> {
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
         .and_then(|f| {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "report is not a regular file",
+                ));
+            }
             f.take(crate::pi::MAX_REPORT_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
         })
         .map_err(io_at(path))?;
     Ok(crate::pi::parse_report(&bytes))
+}
+
+#[cfg(test)]
+mod report_tests {
+    #[test]
+    fn report_rejects_links_and_fifos_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("regular");
+        std::fs::write(&target, "agent data").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(super::read_report(&link).is_err());
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        assert!(super::read_report(&fifo).is_err());
+    }
 }
 
 /// A runtime credential file, removed when dropped: when the Launch ends,
