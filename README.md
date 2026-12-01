@@ -17,7 +17,7 @@ release tarball against the release's `SHA256SUMS` before unpacking it.
 curl -fsSL https://raw.githubusercontent.com/ayagmar/tomte/main/install.sh | sh
 
 # npm wrapper that downloads the same release binaries
-npm install -g tomte
+npm install -g @ayagmar/tomte
 
 # Build from source
 cargo install --locked tomte tomted
