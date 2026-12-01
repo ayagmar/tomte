@@ -14,9 +14,15 @@ Launches).
 `[forge.draft_ci]` selects one GitHub Actions workflow ID, its check suite's
 app ID, and the required job names. The observer verifies the PR's test merge
 commit has exactly the candidate base and head as parents, in that order.
-It reads jobs for the latest `(run_number, run_attempt)` on that commit.
-A head-only run, a missing required job, or an ambiguous job name cannot pass.
-A partial API page or a transport error aborts that poll.
+Call that commit `M`. The supported setup runs the configured workflow on `M` itself, for example by having a trusted service push `M` to a CI ref. The owner must protect the workflow definition and make its required jobs test the triggering commit. GitHub's API identifies the revision attached to a run; it does not prove what an arbitrary test script checked out.
+
+The observer reads these repository REST resources:
+
+1. `pulls/{number}` must name the expected open PR, head SHA, base ref and base SHA. Its `merge_commit_sha` identifies `M`; `commits/{M}` must return `sha=M` and exactly `[base, head]` as its ordered parents.
+2. `actions/workflows/{workflow_id}/runs?head_sha=M` must return runs for that repository, numeric workflow ID and SHA. The greatest `(run_number, run_attempt)` selects the run. `check-suites/{check_suite_id}` for that run must name the configured `app.id` and `head_sha=M`.
+3. `actions/runs/{id}/attempts/{attempt}/jobs` must return jobs with the same run ID, attempt and `head_sha=M`. Each required name must occur once with `status=completed` and `conclusion=success` for a pass. The overall run must also succeed (draft refusal is a distinct verdict below).
+
+A green check on the PR head alone cannot pass, even if its workflow normally checks out `refs/pull/N/merge`. Tomte does not use a job's log, `check_run_url`, run title or `pull_requests` array to infer the tested pair. It does not accept standalone Checks API attestations. An incomplete page or a transport error aborts the poll.
 
 A trusted workflow can distinguish an intentional draft refusal by running a
 job named `tomte-draft-policy-refused` to success only on that condition. The

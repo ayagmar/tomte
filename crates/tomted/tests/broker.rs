@@ -353,6 +353,46 @@ fn scenario_7b_absent_or_ambiguous_lookup_stays_unknown() {
 /// A green run on the wrong pair, from the wrong workflow, or missing a
 /// required job must never certify the candidate.
 #[test]
+fn merge_ref_workflow_fixture_rejects_green_suite_attached_to_pr_head() {
+    use tomte_core::{
+        change::CandidateEpoch,
+        evidence::{DraftCiPolicy, DraftCiVerdict, EvidenceBinding, EvidenceVerdict},
+    };
+    let fx = Fixture::new("attestation", SLOW, SLOW);
+    let responses: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/merge-workflow.json")).unwrap();
+    for (path, body) in &responses {
+        fx.github.resource(path, body.clone());
+    }
+    let binding = EvidenceBinding {
+        repo: tomte_core::ids::Repo::new(REPO).unwrap(),
+        pr_number: PrNumber(39),
+        epoch: CandidateEpoch(1),
+        head_oid: Oid::parse("6c66900e9efeed4758fa6a3cd7fa33a6339239e7").unwrap(),
+        base_oid: Oid::parse("6b6baa2e31e52af4d2154d8780eb1ea43185ef00").unwrap(),
+    };
+    let policy = DraftCiPolicy {
+        workflow: "51263".into(),
+        producer: "15368".into(),
+        required_leaves: vec!["integration".into()],
+    };
+    let verdict = || {
+        fx.broker
+            .forge()
+            .draft_ci(&binding, "refs/heads/main", &policy)
+            .unwrap()
+            .compile(&policy)
+            .verdict()
+    };
+    assert_eq!(verdict(), EvidenceVerdict::DraftCi(DraftCiVerdict::Pass));
+    let path = "check-suites/30560211";
+    let mut suite = responses[path].clone();
+    suite["head_sha"] = serde_json::json!(binding.head_oid.as_str());
+    fx.github.resource(path, suite);
+    assert_eq!(verdict(), EvidenceVerdict::DraftCi(DraftCiVerdict::Unknown));
+}
+
+#[test]
 fn draft_ci_requires_verified_parents_workflow_and_complete_jobs() {
     use serde_json::json;
     use tomte_core::evidence::{DraftCiPolicy, DraftCiVerdict, EvidenceBinding, EvidenceVerdict};

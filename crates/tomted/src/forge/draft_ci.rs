@@ -1,5 +1,8 @@
 //! Read only the configured Actions workflow. Job names in another check suite,
 //! or an earlier attempt of the same run, say nothing about this candidate.
+//! The merge object must be the run, suite and job `head_sha`. Checking out a
+//! merge ref inside a head-only run is not an observable attestation. See the
+//! endpoint contract and workflow trust assumptions in `docs/spec/broker.md`.
 
 use super::{ForgeError, GitHub, PAGE, answer};
 use serde_json::Value;

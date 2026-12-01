@@ -1,0 +1,32 @@
+{
+  "pulls/39": {
+    "number": 39, "state": "open", "draft": true, "merged": false,
+    "head": {"ref": "topic", "sha": "6c66900e9efeed4758fa6a3cd7fa33a6339239e7"},
+    "base": {"ref": "main", "sha": "6b6baa2e31e52af4d2154d8780eb1ea43185ef00", "repo": {"full_name": "acme/widgets"}},
+    "merge_commit_sha": "71423dfe3b8de8e84138ac67a942127071ec18cf"
+  },
+  "commits/71423dfe3b8de8e84138ac67a942127071ec18cf": {
+    "sha": "71423dfe3b8de8e84138ac67a942127071ec18cf",
+    "parents": [{"sha": "6b6baa2e31e52af4d2154d8780eb1ea43185ef00"}, {"sha": "6c66900e9efeed4758fa6a3cd7fa33a6339239e7"}]
+  },
+  "actions/workflows/51263/runs?head_sha=71423dfe3b8de8e84138ac67a942127071ec18cf&per_page=100": {
+    "total_count": 1, "workflow_runs": [{
+      "id": 9835021, "workflow_id": 51263, "name": "Verify merge", "path": ".github/workflows/verify.yml",
+      "event": "push", "head_branch": "ci/merge-39", "head_sha": "71423dfe3b8de8e84138ac67a942127071ec18cf",
+      "run_number": 76, "run_attempt": 2, "status": "completed", "conclusion": "success",
+      "repository": {"full_name": "acme/widgets"}, "check_suite_id": 30560211, "pull_requests": []
+    }]
+  },
+  "check-suites/30560211": {
+    "id": 30560211, "head_sha": "71423dfe3b8de8e84138ac67a942127071ec18cf", "status": "completed",
+    "app": {"id": 15368, "slug": "github-actions"}, "latest_check_runs_count": 1
+  },
+  "actions/runs/9835021/attempts/2/jobs?per_page=100": {
+    "total_count": 1, "jobs": [{
+      "id": 32509820, "name": "integration", "run_id": 9835021, "run_attempt": 2,
+      "head_sha": "71423dfe3b8de8e84138ac67a942127071ec18cf", "status": "completed", "conclusion": "success",
+      "check_run_url": "https://api.github.com/repos/acme/widgets/check-runs/32509820",
+      "steps": [{"name": "Run integration tests", "status": "completed", "conclusion": "success", "number": 1}]
+    }]
+  }
+}
