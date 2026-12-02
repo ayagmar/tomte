@@ -3,6 +3,22 @@ use http::{exchange, frame, request};
 use serde_json::Value;
 use std::io::Read;
 
+pub(super) fn dashboard_host(log: &std::path::Path) -> String {
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("tomted: dashboard: http://"))
+        .unwrap()
+        .to_owned()
+}
+pub(super) fn snapshot(host: &str, headers: &str) -> Value {
+    let mut text = String::new();
+    request(host, "GET", "/api/snapshot", headers)
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"));
+    serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
 #[test]
 fn acknowledge_a_broker_incident_from_its_snapshot_watermark() {
     let mut n = Night::new(AGENT);
@@ -13,11 +29,8 @@ fn acknowledge_a_broker_incident_from_its_snapshot_watermark() {
         &["--dashboard", "0"],
         fs::File::create(&log).unwrap().into(),
     );
-    let logs = fs::read_to_string(log).unwrap();
-    let host = logs
-        .lines()
-        .find_map(|line| line.strip_prefix("tomted: dashboard: http://"))
-        .unwrap();
+    let address = dashboard_host(&log);
+    let host = address.as_str();
     let token = fs::read_to_string(n.home.join("dashboard.token")).unwrap();
     let origin = format!("Host: {host}\r\nOrigin: http://{host}\r\n");
     let login = || {
@@ -44,18 +57,7 @@ fn acknowledge_a_broker_incident_from_its_snapshot_watermark() {
     };
     let (a, csrf) = login();
     let (b, other) = login();
-    let snapshot = || {
-        let mut text = String::new();
-        request(
-            host,
-            "GET",
-            "/api/snapshot",
-            &format!("{origin}Cookie: {a}\r\n"),
-        )
-        .read_to_string(&mut text)
-        .unwrap();
-        serde_json::from_str::<Value>(text.split_once("\r\n\r\n").unwrap().1).unwrap()
-    };
+    let snapshot = || snapshot(host, &format!("{origin}Cookie: {a}\r\n"));
     wait_for(
         "broker incident in Control Room",
         Duration::from_secs(25),
@@ -97,8 +99,46 @@ fn acknowledge_a_broker_incident_from_its_snapshot_watermark() {
             &format!("{origin}Cookie: {a}\r\nLast-Event-ID: {id}\r\n"),
         ))
     };
-    let delta = replay(&format!("{epoch}:{cursor}"));
-    assert!(delta.contains(&format!("id: {epoch}:{}", cursor + 1)));
-    assert!(delta.contains(&"event: delta".to_owned()));
+    let high = after["cursor"].as_u64().unwrap();
+    let acknowledged = &after["room"]["incidents"][0];
+    assert_eq!(acknowledged["id"], id);
+    assert_eq!(
+        acknowledged["version"],
+        incident["version"].as_i64().unwrap() + 1
+    );
+    // Change the row again before replay: joining to today's row would return resolved.
+    n.cli(&[
+        "incident",
+        "resolve",
+        id,
+        "--resolution",
+        "reviewed rejection",
+    ]);
+    let mut stream = request(
+        host,
+        "GET",
+        "/api/events",
+        &format!("{origin}Cookie: {a}\r\nLast-Event-ID: {epoch}:{cursor}\r\n"),
+    );
+    let mut deltas = Vec::new();
+    for next in cursor + 1..=high {
+        let lines = if next == cursor + 1 {
+            frame(&mut stream)
+        } else {
+            http::next_frame(&mut stream)
+        };
+        assert!(lines.contains(&format!("id: {epoch}:{next}")));
+        assert!(lines.contains(&"event: delta".to_owned()));
+        let data: Value =
+            serde_json::from_str(lines.iter().find_map(|s| s.strip_prefix("data: ")).unwrap())
+                .unwrap();
+        if data["topic"] == "incidents" {
+            deltas.push(data["incident"].clone());
+        }
+    }
+    assert_eq!(
+        deltas,
+        vec![json!({"id":id,"status":acknowledged["status"],"version":acknowledged["version"]})]
+    );
     assert!(replay(&format!("wrong:{cursor}")).contains(&"event: reset".to_owned()));
 }

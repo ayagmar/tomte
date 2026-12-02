@@ -34,6 +34,14 @@ pub(crate) struct Daemon {
 
 impl Daemon {
     pub(crate) fn start(home: &Path, repo: &Path, extra: &[String]) -> Self {
+        Self::start_with_stderr(home, repo, extra, Stdio::inherit())
+    }
+    pub(crate) fn start_with_stderr(
+        home: &Path,
+        repo: &Path,
+        extra: &[String],
+        stderr: Stdio,
+    ) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_tomted"))
             .arg("serve")
             .arg("--home")
@@ -41,6 +49,7 @@ impl Daemon {
             .arg("--repo")
             .arg(repo)
             .args(extra)
+            .stderr(stderr)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

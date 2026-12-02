@@ -171,9 +171,45 @@ impl Night {
 }
 impl Drop for Night {
     fn drop(&mut self) {
-        if self.server.is_some() {
-            let _ = self.cmd().arg("stop").output();
-            self.kill();
+        if self.server.is_none() && !self.home.join(DB_FILE).exists() {
+            return;
+        }
+        // stop --all fences existing scopes, not future shift admissions.
+        let shutdown = self.server.as_ref().map(|_| {
+            let cordon = self
+                .cmd()
+                .args(["cordon", "set", "all", "--cause", "fixture-shutdown"])
+                .output();
+            let stop = self.cmd().args(["stop", "--all"]).output();
+            [cordon, stop]
+        });
+        self.kill();
+        // Registration precedes spawn. Read the complete fixture-owned ledger
+        // after stopping the writer, including launches from previous processes.
+        let db = self.db();
+        let ids = db
+            .prepare("SELECT launch_id FROM launches")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|row| tomte_core::ids::LaunchId::new(row.unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        let leaked = ids
+            .into_iter()
+            .filter(|id| !units_left(id).is_empty())
+            .collect::<Vec<_>>();
+        let clean = leaked.is_empty()
+            && shutdown.as_ref().is_none_or(|commands| {
+                commands
+                    .iter()
+                    .all(|r| r.as_ref().is_ok_and(|o| o.status.success()))
+            });
+        if !clean {
+            let failure = format!("night shift shutdown: commands={shutdown:?}, leaked={leaked:?}");
+            drop(crate::restart::Scopes(leaked));
+            if !std::thread::panicking() {
+                panic!("{failure}");
+            }
         }
     }
 }
@@ -208,7 +244,33 @@ fn bounded_shift_records_landing_and_parks_the_dependent_at_its_launch_cap() {
             .review_round
             .is_some_and(|r| matches!(r.state(), tomte_core::review::ReviewRoundState::Passed))
     });
+    let policy = Settings::load(&n.home)
+        .unwrap()
+        .unwrap()
+        .forge
+        .unwrap()
+        .draft_ci
+        .unwrap()
+        .policy();
+    let lane = store.ci_lane(&id, &binding, &policy).unwrap();
+    assert!(lane.current().is_some_and(|e| e.binding() == &binding
+        && e.verdict() == EvidenceVerdict::DraftCi(DraftCiVerdict::Pass)));
+    let db = n.db();
+    let turn = || {
+        db.query_row("SELECT logical_tick FROM wait_clock WHERE id=1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let green_turn = turn();
+    wait_for(
+        "scheduler ranked work after green CI",
+        Duration::from_secs(15),
+        || turn() > green_turn,
+    );
+    assert!(n.forge.prs().first().unwrap().open);
     assert!(store.attempts(&child).unwrap().is_empty());
+    assert_eq!(n.db().query_row("SELECT count(*) FROM builder_grants JOIN launches USING(launch_id) JOIN attempts USING(attempt_id) WHERE task_id=?1",[&child],|r|r.get::<_,i64>(0)).unwrap(),0);
     let pr = n.forge.prs().remove(0);
     let head = binding.head_oid.as_str();
     git(
@@ -344,12 +406,12 @@ fn stale_projection_blocks_the_queue_and_only_eligible_paths_get_tickets() {
     n.authorize(4);
     let db = n.db();
     let log = n.home.join("observer.log");
-    n.serve_with(&[], fs::File::create(&log).unwrap().into());
     db.execute(
         "UPDATE task_deps SET write_paths='[]' WHERE task_id=?1",
         [child],
     )
     .unwrap();
+    n.serve_with(&[], fs::File::create(&log).unwrap().into());
     wait_for(
         "scheduler rejects stale projection",
         Duration::from_secs(10),
@@ -475,12 +537,8 @@ fn restarted_shift_charges_one_rework_for_disagreeing_seats() {
 #[test]
 #[ignore = "destructive daemon restarts on disposable real systemd scopes; run the S3 fault-injection gate"]
 fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
-    use crate::restart::{Daemon, Scopes, hiding_systemctl, tool};
-    use tomte_core::{
-        ids::LaunchId,
-        schedule::ScopeId,
-        shift::{IncidentKind, Severity},
-    };
+    use crate::restart::{Daemon, hiding_systemctl, tool};
+    use tomte_core::ids::LaunchId;
     let mut n = Night::new(&AGENT.replace(
         "*) echo",
         "*) trap '' HUP; touch parked-here; until test -f release; do sleep 0.05; done; echo",
@@ -505,7 +563,6 @@ fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
         .unwrap(),
     )
     .unwrap();
-    let mut scopes = Scopes(vec![launch.clone()]);
     wait_for("builder waiting", Duration::from_secs(8), || {
         n.home
             .join("launches")
@@ -514,7 +571,8 @@ fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
             .exists()
     });
     n.kill();
-    let hidden = Daemon::start(
+    let log = n.home.join("recovery.log");
+    let hidden = Daemon::start_with_stderr(
         &n.home,
         &n.repo,
         &[
@@ -525,22 +583,39 @@ fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
             ),
             "--scope-probe-deadline-ms".into(),
             "1500".into(),
+            "--dashboard".into(),
+            "0".into(),
         ],
+        fs::File::create(&log).unwrap().into(),
     );
     hidden.wait_state(&launch, "Failed(ReapUnconfirmed)");
-    let mut store = Store::open(&n.home.join(DB_FILE)).unwrap();
-    let generation = store.launch(&launch).unwrap().unwrap().generation();
-    store
-        .open_incident(
-            "missing-reap",
-            Severity::Critical,
-            &IncidentKind::ReapUnconfirmed(ScopeId {
-                launch: launch.clone(),
-                generation,
-            }),
-        )
-        .unwrap();
-    n.cli(&["incident", "ack", "missing-reap", "--note", "checking"]);
+    let address = control_room::dashboard_host(&log);
+    let token = fs::read_to_string(n.home.join("dashboard.token")).unwrap();
+    let headers = format!(
+        "Host: {address}\r\nAuthorization: Bearer {}\r\n",
+        token.trim()
+    );
+    let snapshot = || control_room::snapshot(&address, &headers);
+    wait_for(
+        "durable incident exposed to owner",
+        Duration::from_secs(10),
+        || {
+            snapshot()["room"]["incidents"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        },
+    );
+    let snapshot = snapshot();
+    let incidents = snapshot["room"]["incidents"].as_array().unwrap();
+    let [incident] = incidents.as_slice() else {
+        panic!("expected one reap incident: {incidents:?}")
+    };
+    assert_eq!(incident["status"], "open");
+    assert_eq!(incident["kind"], "reap_unconfirmed");
+    assert_eq!(incident["entity"], launch.as_str());
+    assert_eq!(incident["generation"], hidden.launch(&launch)["generation"]);
+    let incident_id = incident["id"].as_str().unwrap();
+    n.cli(&["incident", "ack", incident_id, "--note", "checking"]);
     n.cli(&["cordon", "set", "heavy", "--cause", "inspection"]);
     n.cli(&["cordon", "clear", "heavy", "--cause", "inspection"]);
     hidden.kill();
@@ -548,7 +623,7 @@ fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
     let resolve = [
         "incident",
         "resolve",
-        "missing-reap",
+        incident_id,
         "--resolution",
         "confirmed gone",
     ];
@@ -578,8 +653,7 @@ fn acknowledged_reap_still_blocks_an_overlapping_shift_builder_after_restart() {
         Duration::from_secs(20),
         || count() == 2,
     );
-    let (task_count,other):(i64,String)=db.query_row("SELECT count(DISTINCT task_id),max(CASE WHEN launch_id!=?1 THEN launch_id END) FROM builder_grants JOIN launches USING(launch_id) JOIN attempts USING(attempt_id)",[launch.as_str()],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-    scopes.0.push(LaunchId::new(other).unwrap());
+    let task_count=db.query_row("SELECT count(DISTINCT task_id) FROM builder_grants JOIN launches USING(launch_id) JOIN attempts USING(attempt_id)",[],|r|r.get::<_,i64>(0)).unwrap();
     assert_eq!(task_count, 2);
 }
 
@@ -608,6 +682,11 @@ fn reboot_defaults_the_question_and_requires_a_new_healthy_sample() {
     let id = AttemptId::new("decision-owner").unwrap();
     let mut store = Store::open(&path).unwrap();
     store.insert_attempt(&id, &task, 1).unwrap();
+    db.execute(
+        "UPDATE attempts SET admission='scheduler' WHERE attempt_id=?1",
+        [id.as_str()],
+    )
+    .unwrap();
     store.set_attempt_budget(&id, 3, 1, 1).unwrap();
     let deadline = BootInstant {
         boot_id: BootId::new("previous-boot").unwrap(),
@@ -617,8 +696,7 @@ fn reboot_defaults_the_question_and_requires_a_new_healthy_sample() {
     db.execute("UPDATE host_sample_key SET boot_id='previous-boot'", [])
         .unwrap();
     drop(store);
-    let mut engine = Engine::open(Config::new(n.home.clone(), n.repo.clone())).unwrap();
-    let mut store = Store::open(&path).unwrap();
+    let store = Store::open_read_only(&path).unwrap();
     let clock = LinuxReader::default();
     let status = || {
         db.query_row(
@@ -629,19 +707,35 @@ fn reboot_defaults_the_question_and_requires_a_new_healthy_sample() {
         .unwrap()
     };
     db.execute_batch("CREATE TRIGGER fail_park BEFORE INSERT ON outcome_receipts BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END").unwrap();
-    assert!(store.sweep_decisions(|| clock.now().ok()).is_err());
+    let log = n.home.join("deadline.log");
+    n.serve_with(&[], fs::File::create(&log).unwrap().into());
+    wait_for(
+        "deadline worker encountered injected failure",
+        Duration::from_secs(10),
+        || {
+            fs::read_to_string(&log).unwrap().lines().any(|line| {
+                line.contains("shift deadline:") && line.contains("injected receipt failure")
+            })
+        },
+    );
     assert_eq!(status(), "open");
     assert_eq!(
         store.journaled_attempt(&id).unwrap().unwrap().state(),
         &AttemptState::Active
     );
     db.execute_batch("DROP TRIGGER fail_park").unwrap();
-    assert_eq!(store.sweep_decisions(|| clock.now().ok()).unwrap(), 1);
-    assert_eq!(status(), "expired_defaulted");
+    wait_for(
+        "restarted deadline worker defaults the question",
+        Duration::from_secs(10),
+        || status() == "expired_defaulted",
+    );
     assert!(matches!(
         store.journaled_attempt(&id).unwrap().unwrap().state(),
         AttemptState::Parked(_)
     ));
+    drop(store);
+    n.kill();
+    let mut engine = Engine::open(Config::new(n.home.clone(), n.repo.clone())).unwrap();
     let bounds = tomted::control::ShiftBounds {
         max_duration_secs: Some(120),
         max_launches: Some(3),

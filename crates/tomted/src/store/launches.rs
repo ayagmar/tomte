@@ -178,15 +178,29 @@ impl Store {
         now: u64,
     ) -> Result<Launch> {
         self.immediate(|store| {
+            let (current, seq) = load_launch(&store.conn, id)?
+                .ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
+            let transition = current.apply(event).map_err(|refusal| {
+                Error::Admission(format!("launch {id}: {event:?}: {refusal:?}"))
+            })?;
+            let next = transition.launch;
+            for effect in transition.effects {
+                if let tomte_core::launch::LaunchEffect::RaiseIncident(incident) = effect {
+                    match incident {
+                        tomte_core::launch::LaunchIncident::ScopeUnconfirmed => {
+                            store.open_incident(
+                                &crate::ids::new_op_id()?.to_string(),
+                                tomte_core::shift::Severity::Critical,
+                                &tomte_core::shift::IncidentKind::ReapUnconfirmed(ScopeId {
+                                    launch: id.clone(),
+                                    generation: next.generation(),
+                                }),
+                            )?;
+                        }
+                    }
+                }
+            }
             let tx = &store.conn;
-            let (current, seq) =
-                load_launch(tx, id)?.ok_or_else(|| Error::NotFound(format!("launch {id}")))?;
-            let next = current
-                .apply(event)
-                .map_err(|refusal| {
-                    Error::Admission(format!("launch {id}: {event:?}: {refusal:?}"))
-                })?
-                .launch;
             tx.execute(
                 "INSERT INTO launch_events (launch_id, seq, event, recorded_at)
              VALUES (?1, ?2, ?3, ?4)",

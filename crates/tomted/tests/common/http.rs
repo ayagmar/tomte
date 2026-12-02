@@ -28,5 +28,11 @@ pub fn frame(r: &mut impl BufRead) -> Vec<String> {
             break;
         }
     }
-    lines.take_while(|s| !s.is_empty()).collect()
+    next_frame(r)
+}
+pub fn next_frame(r: &mut impl BufRead) -> Vec<String> {
+    r.lines()
+        .map(|s| s.unwrap())
+        .take_while(|s| !s.is_empty())
+        .collect()
 }

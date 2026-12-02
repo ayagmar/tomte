@@ -227,12 +227,7 @@ impl Store {
             Ok(())
         })
     }
-    pub fn open_incident(
-        &mut self,
-        id: &str,
-        severity: Severity,
-        kind: &IncidentKind,
-    ) -> Result<()> {
+    pub fn open_incident(&self, id: &str, severity: Severity, kind: &IncidentKind) -> Result<()> {
         tomte_core::record::check_identifier(id)?;
         let (label, entity, generation) = match kind {
             IncidentKind::ReapUnconfirmed(s) => (

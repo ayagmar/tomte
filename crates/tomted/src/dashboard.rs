@@ -526,10 +526,9 @@ impl Server {
                 return s.write_all(reset);
             };
             let full = batch.len() == 256;
-            for (id, topic) in batch {
-                let data = self.scrub(
-                    json!({"topic":tomte_core::record::redact(&topic).text()}).to_string(),
-                )?;
+            for (id, mut delta) in batch {
+                redact_values(&mut delta);
+                let data = self.scrub(delta.to_string())?;
                 write!(s, "id: {epoch}:{id}\nevent: delta\ndata: {data}\n\n")?;
                 cursor = u64::try_from(id).map_err(|_| io::ErrorKind::InvalidData)?;
             }

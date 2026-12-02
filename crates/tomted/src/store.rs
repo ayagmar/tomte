@@ -449,6 +449,7 @@ CREATE VIEW confirmed_launch_absence AS
     include_str!("store/schema-v14.sql"),
     include_str!("store/schema-v15.sql"),
     include_str!("store/schema-v16.sql"),
+    include_str!("store/schema-v17.sql"),
 ];
 
 /// The newest schema version this build knows.
@@ -1369,7 +1370,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {
