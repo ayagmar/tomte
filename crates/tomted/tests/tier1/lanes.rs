@@ -952,10 +952,7 @@ fn finish_first_dispatches_open_change_work_ahead_of_fresh_tasks() {
 
 const REVIEWED_ATTEMPT_FACTS: &str = "TOMTE_TEST_REVIEWED_ATTEMPT";
 
-#[test]
-#[ignore = "subprocess fixture invoked by the owner CLI acceptance test"]
-fn prepare_reviewed_attempt_for_restart() {
-    let path = std::env::var_os(REVIEWED_ATTEMPT_FACTS).expect("parent supplies the handoff path");
+fn prepare_reviewed_attempt_for_restart(path: std::ffi::OsString) {
     let r = Run::new(false);
     r.pass_ci();
     r.observe();
@@ -976,13 +973,15 @@ fn prepare_reviewed_attempt_for_restart() {
 
 #[test]
 fn owner_cli_reopens_a_reviewed_attempt_without_refilling_its_budget() {
+    if let Some(path) = std::env::var_os(REVIEWED_ATTEMPT_FACTS) {
+        return prepare_reviewed_attempt_for_restart(path);
+    }
     let tmp = tempfile::Builder::new().prefix("oc").tempdir().unwrap();
     let facts = tmp.path().join("facts");
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "lanes::prepare_reviewed_attempt_for_restart",
-            "--ignored",
+            "lanes::owner_cli_reopens_a_reviewed_attempt_without_refilling_its_budget",
         ])
         .env(REVIEWED_ATTEMPT_FACTS, &facts)
         .env("TMPDIR", tmp.path())

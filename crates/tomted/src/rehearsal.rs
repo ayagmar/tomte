@@ -71,6 +71,24 @@ impl Engine {
         }
         Ok(graph)
     }
+    /// Commit the bounds only after checking the probe results and current writer state.
+    pub fn start_shift(
+        &mut self,
+        bounds: ShiftBounds,
+        tier1: Result<()>,
+        forge: Result<()>,
+        clock: &impl Reader,
+    ) -> Result<Value> {
+        let report = self.rehearse(bounds, tier1, forge, clock);
+        if report.get("pass").and_then(Value::as_bool) != Some(true) {
+            return Err(Error::Admission(format!(
+                "shift rehearsal failed: {report}"
+            )));
+        }
+        let id = self.store.start_shift(bounds, &clock.now()?)?;
+        Ok(json!({"shift_id":id,"state":"running"}))
+    }
+
     pub fn rehearse(
         &self,
         bounds: ShiftBounds,

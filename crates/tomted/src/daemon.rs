@@ -733,20 +733,12 @@ fn recover(daemon: &Daemon, request: crate::control::RecoveryRequest) -> Result<
                 .ok_or_else(|| Error::Admission("no forge configured".into()))
                 .and_then(|b| b.forge().auth_ready());
             daemon.ask(move |engine| {
-                use crate::telemetry::{LinuxReader, Reader};
-                let report = engine.rehearse(bounds, tier1, forge, &LinuxReader::default());
-                if !start {
-                    return Ok(report);
+                let clock = crate::telemetry::LinuxReader::default();
+                if start {
+                    engine.start_shift(bounds, tier1, forge, &clock)
+                } else {
+                    Ok(engine.rehearse(bounds, tier1, forge, &clock))
                 }
-                if report.get("pass").and_then(Value::as_bool) != Some(true) {
-                    return Err(Error::Admission(format!(
-                        "shift rehearsal failed: {report}"
-                    )));
-                }
-                let id = engine
-                    .store
-                    .start_shift(bounds, &LinuxReader::default().now()?)?;
-                Ok(serde_json::json!({"shift_id":id,"state":"running"}))
             })
         }
         RecoveryRequest::Shift { command } => daemon.ask(move |e| e.shift_command(command)),

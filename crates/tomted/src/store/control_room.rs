@@ -1,4 +1,4 @@
-//! Owner operations run on the daemon writer. The replay log contains topic invalidations, never row payloads.
+//! Owner operations run on the daemon writer. Replay carries topic invalidations and bounded incident revisions, never owner prose.
 #[cfg(test)]
 mod tests;
 use super::{
@@ -182,14 +182,21 @@ impl Store {
             "cordons":self.active_cordons()?,"tasks":tasks,"attempts":attempts,"incidents":incidents,"receipts":receipts,"steering":steering}),
         )
     }
-    pub(crate) fn replay(&self, epoch: &str, cursor: u64) -> Result<Option<Vec<(i64, String)>>> {
+    pub(crate) fn replay(&self, epoch: &str, cursor: u64) -> Result<Option<Vec<(i64, Value)>>> {
         let Ok(cursor) = i64::try_from(cursor) else {
             return Ok(None);
         };
         let ((rows,known),current,high)=self.shift_snapshot(|s| {
       let known=cursor==0 || s.conn.query_row("SELECT EXISTS(SELECT 1 FROM sse_events WHERE cursor=?1 AND epoch=?2)",params![cursor,epoch],|r|r.get::<_,bool>(0))?;
-      let mut stmt=s.conn.prepare("SELECT cursor,topic FROM sse_events WHERE epoch=?1 AND cursor>?2 ORDER BY cursor LIMIT 256")?;
-      Ok((stmt.query_map(params![epoch,cursor],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?,known))
+      let mut stmt=s.conn.prepare("SELECT cursor,topic,json_extract(incident,'$.id'),json_extract(incident,'$.status'),json_extract(incident,'$.version') FROM sse_events WHERE epoch=?1 AND cursor>?2 ORDER BY cursor LIMIT 256")?;
+      Ok((stmt.query_map(params![epoch,cursor],|r| {
+          let topic=r.get::<_,String>(1)?;
+          let delta=match r.get::<_,Option<String>>(2)? {
+              Some(id)=>json!({"topic":topic,"incident":{"id":id,"status":r.get::<_,String>(3)?,"version":r.get::<_,i64>(4)?}}),
+              None=>json!({"topic":topic}),
+          };
+          Ok((r.get::<_,i64>(0)?,delta))
+      })?.collect::<rusqlite::Result<Vec<_>>>()?,known))
     })?;
         let high = i64::try_from(high).map_err(|_| invalid())?;
         let contiguous = rows.iter().try_fold(cursor, |prev, (next, _)| {

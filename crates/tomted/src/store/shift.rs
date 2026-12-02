@@ -179,7 +179,9 @@ impl Store {
         let mut evidence = Vec::<ReceiptEvidence>::new();
         for row in self
             .conn
-            .prepare("SELECT evidence FROM receipt_evidence WHERE attempt_id=?1 ORDER BY rowid")?
+            // Parallel CI and review can arrive in either order. The same set
+            // of attributed observations must serialize to the same receipt.
+            .prepare("SELECT evidence FROM receipt_evidence WHERE attempt_id=?1 ORDER BY evidence")?
             .query_map([id.as_str()], |r| r.get::<_, String>(0))?
         {
             evidence.push(serde_json::from_str(&row?).map_err(|e| Error::Invalid(e.to_string()))?);
@@ -225,12 +227,7 @@ impl Store {
             Ok(())
         })
     }
-    pub fn open_incident(
-        &mut self,
-        id: &str,
-        severity: Severity,
-        kind: &IncidentKind,
-    ) -> Result<()> {
+    pub fn open_incident(&self, id: &str, severity: Severity, kind: &IncidentKind) -> Result<()> {
         tomte_core::record::check_identifier(id)?;
         let (label, entity, generation) = match kind {
             IncidentKind::ReapUnconfirmed(s) => (

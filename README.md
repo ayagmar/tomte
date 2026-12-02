@@ -8,7 +8,7 @@ lands. The [Slice 1 plan](docs/plan/s1.md) covers that flow. The
 rework. See the [S2 engine acceptance results](docs/spec/s2-acceptance.md)
 for the tested failure cases and [release notes](docs/release.md) for packaging.
 The [S3 shift admission rules](docs/spec/state-machines.md#7-shift-admission-s3-02)
-govern `tomte shift run`. Scheduler-owned launches require a running shift, including after restart. Outside a shift, use `tomte try` to start an attended attempt.
+govern `tomte shift run`. The [synthetic night-shift suite](docs/spec/s3-acceptance.md) tests those rules through a human landing, a shift-end park and daemon restarts. If a reap cannot be confirmed, the daemon records an incident for that launch and generation. The Control Room exposes it; acknowledgement does not release the grant. Scheduler-owned launches require a running shift, including after restart. Outside a shift, use `tomte try` to start an attended attempt.
 
 ## Install
 
@@ -106,7 +106,7 @@ values and a `required_leaves` list of exact job names. Use a trusted workflow
 that runs on the PR's test merge commit. A green run on the head alone does
 not prove which base it tested. See [the CI observer contract](docs/spec/broker.md#draft-ci-observation).
 
-With Pi and draft CI configured, serving a home also admits fresh tasks automatically once their dependencies have landed. The scheduler gives due reconciliation one turn before yielding to other eligible work. Rework and second reviews come before first reviews, which come before fresh tasks. Within a priority band the longest wait wins. A review whose PR cannot be read does not block a fresh task. A fresh builder keeps its wait age until its Launch registers.
+During a bounded shift, a daemon with Pi and draft CI configured admits fresh tasks once their dependencies have landed on the target and the builder base contains those commits. The scheduler gives due reconciliation one turn before yielding to other eligible work. Rework and second reviews come before first reviews, which come before fresh tasks. Within a priority band the longest wait wins. A review whose PR cannot be read does not block a fresh task. A fresh builder keeps its wait age until its Launch registers.
 
 With Pi and draft CI configured, `tomte serve` runs an independent review of
 new Attempts while it polls CI. A standard change gets at most one repair and

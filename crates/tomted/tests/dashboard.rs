@@ -1,11 +1,11 @@
 //! Exercise the HTTP boundary over real sockets while the daemon holds the writer lock.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod common;
+use common::http::{exchange, frame, request};
 use serde_json::Value;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpStream,
+    io::Read,
     os::unix::fs::PermissionsExt,
     process::{Child, Command},
     time::Duration,
@@ -22,22 +22,6 @@ impl Drop for Process {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-fn request(host: &str, method: &str, path: &str, headers: &str) -> BufReader<TcpStream> {
-    let mut s = TcpStream::connect(host).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write!(s, "{method} {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
-    BufReader::new(s)
-}
-fn frame(r: &mut impl BufRead) -> Vec<String> {
-    let mut lines = r.lines().map(|s| s.unwrap());
-    assert_eq!(lines.next().as_deref(), Some("HTTP/1.1 200 OK"));
-    for line in lines.by_ref() {
-        if line.is_empty() {
-            break;
-        }
-    }
-    lines.take_while(|s| !s.is_empty()).collect()
 }
 #[test]
 fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_after_lag() {
@@ -311,12 +295,17 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
     let guard = format!("X-Tomte-CSRF: {csrf}\r\n");
     let auth_write = format!("{session}{origin}{guard}");
     let send = |method: &str, action: &str, headers: &str, key: &str, body: Value| {
-        let mut socket = TcpStream::connect(host).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         let body = body.to_string();
-        socket.write_all(format!("{method} /api/{action} HTTP/1.1\r\n{headers}Idempotency-Key: {key}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).unwrap();
+        let mut socket = exchange(
+            host,
+            method,
+            &format!("/api/{action}"),
+            &format!(
+                "{headers}Idempotency-Key: {key}\r\nContent-Length: {}\r\n",
+                body.len()
+            ),
+            &body,
+        );
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
         reply

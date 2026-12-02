@@ -14,15 +14,19 @@ export const release = {
 export const status = [
   {
     stage: "Now",
-    text: `Slice 2 complete on \`main\` (latest release ${release.version}). Parallel independent \`pi\` review + trusted Draft CI join, durable pinned-CAS rework, Finish-First scheduler, \`tomte attempt\` controls, and opt-in local Svelte 5 dashboard.`,
+    text: `Slice 3 complete on \`main\` (latest release: ${release.version}). Run \`tomte shift rehearse\` before a bounded shift. The scheduler reconciles the task DAG and reserves write paths; the broker checks the full tree diff, including both ends of a rename.`,
   },
   {
     stage: "Verified",
-    text: "270+ tests including 47 real Linux Tier-1 sandbox tests, 12 S1 + 11 S2 acceptance scenarios, and TLC-verified IntentJournal + LaunchFencing specs. A human lands every change.",
+    text: "`ShiftSafety.tla` models the admission rules. Decision deadlines and HostCordon telemetry use a boot-scoped clock. Acknowledging an Incident never releases an unconfirmed scope. High-risk tasks require dual-seat review and trusted CI; a human still lands the change.",
   },
   {
-    stage: "Next (S3)",
-    text: "Unattended overnight shifts: multi-task DAG + write-path exclusion, Decision deadlines, Incident & HostCordon thermal/differential cordoning, dual-seat review, and Control Room SSE cursor/Fleet UI.",
+    stage: "Control Room",
+    text: "Inspect immutable OutcomeReceipts in the morning. The loopback dashboard replays SSE from the snapshot watermark and authenticates writes, including typed steering for the next turn.",
+  },
+  {
+    stage: "Next (S4)",
+    text: "Causal Flight Recorder, a local OTLP GenAI receiver and `tomte seance` for replay, followed by remote QR pairing and notifications.",
   },
 ] as const;
 

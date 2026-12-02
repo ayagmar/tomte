@@ -11,6 +11,7 @@
 )]
 
 pub mod github;
+pub mod http;
 
 use std::collections::BTreeSet;
 use std::fs;

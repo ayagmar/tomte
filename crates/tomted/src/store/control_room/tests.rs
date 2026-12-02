@@ -85,6 +85,41 @@ fn v15_claims_are_not_proof_of_dispatch_or_session_ownership() {
     }
 }
 
+#[test]
+fn upgrade_exposes_unconfirmed_reaps_without_reopening_confirmed_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v16");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../../../tests/fixtures/schema-v11.sql"))
+        .unwrap();
+    for schema in &super::super::MIGRATIONS[11..16] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=16;
+        UPDATE launches SET state='Failed(ReapUnconfirmed)',terminal=1 WHERE launch_id='launch-earlier';
+        INSERT INTO launches SELECT 'gone',attempt_id,generation,'gone.scope',manifest,state,terminal,created_at FROM launches WHERE launch_id='launch-earlier';
+        INSERT INTO terminal_scope_absences VALUES('gone');").unwrap();
+    let s = Store::open(&path).unwrap();
+    let incidents: Vec<_> = db
+        .prepare("SELECT entity,generation,status FROM incidents WHERE kind='reap_unconfirmed'")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        incidents,
+        [("launch-earlier".to_owned(), 3, "open".to_owned())]
+    );
+    assert_eq!(s.hazard_counts().unwrap().0, 1);
+}
+
 fn attempt(s: &mut Store) -> AttemptId {
     let a = AttemptId::new("att-a").unwrap();
     s.insert_attempt(&a, "task", 1).unwrap();
