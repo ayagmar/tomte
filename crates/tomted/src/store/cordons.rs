@@ -30,14 +30,15 @@ pub struct ActiveCordon {
     pub capability: String,
     pub cause: String,
     pub state: String,
+    pub version: i64,
 }
 
 impl Store {
     pub fn active_cordons(&self) -> Result<Vec<ActiveCordon>> {
         let mut stmt=self.conn.prepare("SELECT host_id,capability,cause_key,
-            CASE WHEN cause_key GLOB 'auto:reap:*' AND state='cooling' THEN 'awaiting_reap' ELSE state END
+            CASE WHEN cause_key GLOB 'auto:reap:*' AND state='cooling' THEN 'awaiting_reap' ELSE state END, version
             FROM host_cordons
-            UNION ALL SELECT 'local','all','auto:infra','pending' FROM infra_streak WHERE pending=1 AND NOT EXISTS (
+            UNION ALL SELECT 'local','all','auto:infra','pending',0 FROM infra_streak WHERE pending=1 AND NOT EXISTS (
                 SELECT 1 FROM host_cordons WHERE host_id='local' AND capability='all' AND cause_key='auto:infra')
             ORDER BY 1,2,3")?;
         let rows = stmt.query_map([], |r| {
@@ -46,6 +47,7 @@ impl Store {
                 capability: r.get(1)?,
                 cause: r.get(2)?,
                 state: r.get(3)?,
+                version: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -64,6 +66,11 @@ impl Store {
         Ok(stmt
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?)
+    }
+    pub(crate) fn invalidate_sample(&self) -> Result<()> {
+        self.conn
+            .execute("UPDATE host_sample_key SET visible=0 WHERE visible=1", [])?;
+        Ok(())
     }
     pub(crate) fn host_checkpoint(&self) -> Result<Option<Checkpoint>> {
         let row = self
@@ -99,8 +106,8 @@ impl Store {
                 s.cooldown("infra", pending, at, now, seq)?;
                 for (key, bad) in hazards { s.cooldown(&key, bad, at, now, seq)?; }
                 s.conn.execute(
-                    "INSERT OR REPLACE INTO host_sample_key(singleton,boot_id,elapsed_ms,accepted_ms,sample_seq)
-                     VALUES(1,?1,?2,?3,?4)",
+                    "INSERT OR REPLACE INTO host_sample_key(singleton,boot_id,elapsed_ms,accepted_ms,sample_seq,visible)
+                     VALUES(1,?1,?2,?3,?4,1)",
                     params![at.boot_id.as_str(), sql_int("sample time",at.elapsed_ms)?, sql_int("acceptance time",now.elapsed_ms)?, sql_int("sample sequence",seq)?],
                 )?;
             }

@@ -20,6 +20,8 @@ path = "src/main.rs"
 
 [dependencies]
 httparse = "1.10.1"
+# Already linked by rustls. Persist a request fingerprint, never the raw operator input.
+ring = "0.17.14"
 tempfile.workspace = true
 tomte-core.workspace = true
 rusqlite.workspace = true

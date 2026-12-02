@@ -1,5 +1,4 @@
-//! Opt-in owner projection. Clients share a latest-value slot; neither socket
-//! writes nor projection reads run on the daemon writer thread.
+//! Loopback control room. Snapshot reads and socket writes stay off the daemon writer.
 use crate::{
     error::{Result, io_at},
     fence::BrokerToken,
@@ -23,26 +22,43 @@ pub(crate) const DEFAULT_PORT: u16 = 4780;
 const CADENCE: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CLIENTS: usize = 16;
-type Frame = (u64, Arc<str>);
+use crate::{gitbroker::WriterLog, store::control_room::Action};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+type Sessions = VecDeque<(String, String)>;
 struct Server {
     host: String,
     origin: String,
     token: String,
     cookie_name: String,
-    session: String,
+    sessions: Mutex<Sessions>,
+    journal: WriterLog,
+    db: PathBuf,
+    policy: Option<DraftCiPolicy>,
     stopping: Arc<AtomicBool>,
     assets: PathBuf,
-    latest: Mutex<Option<Frame>>,
 }
 fn project(db: &Path, policy: Option<&DraftCiPolicy>) -> Result<String> {
-    let store = Store::open_projection(db)?;
-    let mut report = crate::status::report(&store)?;
-    report.enrich(&store, policy)?;
-    serde_json::to_string(&report.dashboard()).map_err(|err| crate::Error::Invalid(err.to_string()))
+    let store = Store::open_read_only(db)?;
+    let ((activity, room), epoch, cursor) = store.shift_snapshot(|s| {
+        let mut report = crate::status::report(s)?;
+        report.enrich(s, policy)?;
+        Ok((report.dashboard(), s.room(&report)?))
+    })?;
+    let mut payload = json!({"activity":activity,"room":room,"epoch":epoch,"cursor":cursor});
+    redact_values(&mut payload);
+    Ok(payload.to_string())
 }
 
-/// The serve loop owns both threads. Waking accept and the cadence timer also
-/// lets partially started dashboards unwind if the second spawn fails.
+fn redact_values(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = tomte_core::record::redact(text).text().into(),
+        Value::Array(items) => items.iter_mut().for_each(redact_values),
+        Value::Object(fields) => fields.values_mut().for_each(redact_values),
+        _ => (),
+    }
+}
+/// Waking accept and the cadence timer lets shutdown join all socket workers.
 #[must_use]
 pub(crate) struct Dashboard {
     address: SocketAddr,
@@ -61,8 +77,13 @@ impl Drop for Dashboard {
     }
 }
 
-pub(crate) fn start(home: &Path, port: u16, policy: Option<DraftCiPolicy>) -> Result<Dashboard> {
-    start_with(home, port, policy, spawn_client)
+pub(crate) fn start(
+    home: &Path,
+    port: u16,
+    policy: Option<DraftCiPolicy>,
+    journal: WriterLog,
+) -> Result<Dashboard> {
+    start_with(home, port, policy, journal, spawn_client)
 }
 
 fn spawn_client(worker: Arc<Server>, conn: Arc<TcpStream>) -> io::Result<thread::JoinHandle<()>> {
@@ -77,6 +98,7 @@ fn start_with(
     home: &Path,
     port: u16,
     policy: Option<DraftCiPolicy>,
+    journal: WriterLog,
     mut spawn: impl FnMut(Arc<Server>, Arc<TcpStream>) -> io::Result<thread::JoinHandle<()>>
     + Send
     + 'static,
@@ -98,37 +120,20 @@ fn start_with(
     writeln!(file, "{token}").map_err(io_at(&path))?;
     file.persist(&path).map_err(|e| io_at(&path)(e.error))?;
     let db = home.join(crate::engine::DB_FILE);
-    let first = project(&db, policy.as_ref())?;
+
     let server = Arc::new(Server {
         origin: format!("http://{host}"),
         host,
         token,
         // A browser cookie must never double as the on-disk login credential.
-        session: BrokerToken::generate().map_err(io_at(home))?.to_hex(),
+        sessions: Mutex::default(),
+        journal,
+        db,
+        policy,
         cookie_name: format!("tomte_session_{}", address.port()),
         stopping: dashboard.stopping.clone(),
         assets: home.join("dashboard-ui"),
-        latest: Mutex::new(Some((1, first.into()))),
     });
-    let publisher = server.clone();
-    dashboard.jobs.push(
-        thread::Builder::new()
-            .name("dashboard-publisher".into())
-            .spawn(move || {
-                for id in 2..=u64::MAX {
-                    thread::park_timeout(CADENCE);
-                    if publisher.stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let next = project(&db, policy.as_ref()).ok().map(|s| (id, s.into()));
-                    let Ok(mut latest) = publisher.latest.lock() else {
-                        return;
-                    };
-                    *latest = next;
-                }
-            })
-            .map_err(io_at(home))?,
-    );
     dashboard.jobs.push(
         thread::Builder::new()
             .name("dashboard-listener".into())
@@ -185,9 +190,28 @@ fn response(mut s: &TcpStream, status: &str, kind: &str, data: &[u8]) -> io::Res
     )?;
     s.write_all(data)
 }
+fn header<'a>(req: &httparse::Request<'_, 'a>, name: &str) -> Option<&'a str> {
+    let mut matches = req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(name));
+    let value = std::str::from_utf8(matches.next()?.value).ok()?;
+    matches.next().is_none().then_some(value)
+}
 impl Server {
-    fn frame(&self) -> Option<Frame> {
-        self.latest.lock().ok()?.clone()
+    fn scrub(&self, data: String) -> io::Result<String> {
+        let mut clean = data.replace(&self.token, "[REDACTED]");
+        for (cookie, csrf) in self
+            .sessions
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .iter()
+        {
+            clean = clean
+                .replace(cookie, "[REDACTED]")
+                .replace(csrf, "[REDACTED]");
+        }
+        Ok(clean)
     }
     fn handle(&self, mut s: &TcpStream) -> io::Result<()> {
         s.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -215,7 +239,9 @@ impl Server {
             let mut req = httparse::Request::new(&mut headers);
             match req.parse(bytes) {
                 Ok(httparse::Status::Partial) => continue,
-                Ok(httparse::Status::Complete(_)) => return self.route(s, &req),
+                Ok(httparse::Status::Complete(end)) => {
+                    return self.route(s, &req, bytes.get(end..).unwrap_or_default(), deadline);
+                }
                 Err(_) => return response(s, "400 Bad Request", "text/plain", b""),
             }
         }
@@ -230,28 +256,41 @@ impl Server {
             .is_some_and(|v| constant_time_eq::constant_time_eq(v, self.token.as_bytes()))
             && auth.next().is_none()
     }
-    fn cookie(&self, req: &httparse::Request<'_, '_>) -> bool {
+    fn cookie(&self, req: &httparse::Request<'_, '_>) -> Option<String> {
         let mut headers = req
             .headers
             .iter()
             .filter(|h| h.name.eq_ignore_ascii_case("cookie"));
-        let Some(value) = headers
+        let value = headers
             .next()
-            .and_then(|h| std::str::from_utf8(h.value).ok())
-        else {
-            return false;
-        };
+            .and_then(|h| std::str::from_utf8(h.value).ok())?;
         let mut values = value
             .split(';')
             .filter_map(|pair| pair.trim().split_once('='))
             .filter(|(name, _)| *name == self.cookie_name);
-        headers.next().is_none()
-            && values.next().is_some_and(|(_, v)| {
-                constant_time_eq::constant_time_eq(v.as_bytes(), self.session.as_bytes())
-            })
-            && values.next().is_none()
+        let (_, v) = values.next()?;
+        if headers.next().is_some() || values.next().is_some() {
+            return None;
+        }
+        self.sessions
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(k, _)| constant_time_eq::constant_time_eq(k.as_bytes(), v.as_bytes()))
+            .map(|(_, csrf)| csrf.clone())
     }
-    fn route(&self, mut s: &TcpStream, req: &httparse::Request<'_, '_>) -> io::Result<()> {
+    fn authenticated_csrf(&self, req: &httparse::Request<'_, '_>) -> Option<String> {
+        let csrf = self.cookie(req)?;
+        constant_time_eq::constant_time_eq(csrf.as_bytes(), header(req, "X-Tomte-CSRF")?.as_bytes())
+            .then_some(csrf)
+    }
+    fn route(
+        &self,
+        mut s: &TcpStream,
+        req: &httparse::Request<'_, '_>,
+        buffered: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
         let mut hosts = req
             .headers
             .iter()
@@ -269,22 +308,145 @@ impl Server {
             return response(s, "403 Forbidden", "text/plain", b"");
         }
         let path = req.path.unwrap_or("");
-        if path == "/auth/session" {
+        if matches!(path, "/auth/session" | "/auth/logout") {
             if origin != Some(self.origin.as_bytes()) {
                 return response(s, "403 Forbidden", "text/plain", b"");
             }
-            let cookie = match req.method {
-                Some("POST") if self.bearer(req) => self.session.as_str(),
+            let (cookie, csrf) = match req.method {
+                Some("POST") if path == "/auth/logout" => {
+                    let Some(csrf) = self.authenticated_csrf(req) else {
+                        return response(s, "403 Forbidden", "text/plain", b"");
+                    };
+                    self.sessions
+                        .lock()
+                        .map_err(|_| io::ErrorKind::Other)?
+                        .retain(|(_, v)| v != &csrf);
+                    ("; Max-Age=0".into(), String::new())
+                }
+                Some("POST") if self.bearer(req) => {
+                    let pair = (
+                        BrokerToken::generate()?.to_hex(),
+                        BrokerToken::generate()?.to_hex(),
+                    );
+                    let mut sessions = self.sessions.lock().map_err(|_| io::ErrorKind::Other)?;
+                    if sessions.len() >= 64 {
+                        sessions.pop_front();
+                    }
+                    sessions.push_back(pair.clone());
+                    pair
+                }
                 Some("POST") => return response(s, "401 Unauthorized", "text/plain", b""),
-                // Only forget the browser cookie; no execution state can be changed.
-                Some("DELETE") => "; Max-Age=0",
                 _ => return response(s, "405 Method Not Allowed", "text/plain", b""),
             };
             return write!(
                 s,
-                "HTTP/1.1 204 No Content\r\n{SECURITY}Set-Cookie: {}={cookie}; HttpOnly; SameSite=Strict; Path=/\r\n\r\n",
+                "HTTP/1.1 204 No Content\r\n{SECURITY}X-Tomte-CSRF: {csrf}\r\nSet-Cookie: {}={cookie}; HttpOnly; SameSite=Strict; Path=/\r\n\r\n",
                 self.cookie_name
             );
+        }
+        if let Some(action) = path.strip_prefix("/api/").filter(|p| {
+            matches!(
+                *p,
+                "acknowledge" | "resolve" | "clear-cause" | "answer-decision" | "steer"
+            )
+        }) {
+            if req.method != Some("POST") {
+                return response(s, "405 Method Not Allowed", "text/plain", b"");
+            }
+            let Some(csrf) = self
+                .authenticated_csrf(req)
+                .filter(|_| origin == Some(self.origin.as_bytes()))
+            else {
+                return response(s, "403 Forbidden", "text/plain", b"");
+            };
+            // Stable for this session without persisting an authentication credential.
+            let session_id = ring::digest::digest(&ring::digest::SHA256, csrf.as_bytes());
+            let bad = || response(s, "400 Bad Request", "text/plain", b"");
+            let Some(key) = header(req, "Idempotency-Key").filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 80
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) else {
+                return bad();
+            };
+            let Some(len) = header(req, "content-length")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n <= 4096 && *n >= buffered.len())
+            else {
+                return bad();
+            };
+            if req
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                return bad();
+            }
+            let mut body = buffered.to_vec();
+            body.resize(len, 0);
+            let mut rest = body
+                .get_mut(buffered.len()..)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            while !rest.is_empty() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return bad();
+                }
+                s.set_read_timeout(Some(left))?;
+                let n = s.read(rest)?;
+                if n == 0 {
+                    return bad();
+                }
+                rest = rest.get_mut(n..).ok_or(io::ErrorKind::InvalidInput)?;
+            }
+            let Ok(Value::Object(mut fields)) = serde_json::from_slice(&body) else {
+                return bad();
+            };
+            if fields.insert("action".into(), action.into()).is_some() {
+                return bad();
+            }
+            let Some(version) = fields.remove("expected_version").and_then(|v| v.as_i64()) else {
+                return bad();
+            };
+            let fields = Value::Object(fields);
+            let raw = format!("{key} {fields}");
+            if self.scrub(raw.clone())? != raw {
+                return bad();
+            }
+            if tomte_core::record::check_identifier(key).is_err() {
+                return bad();
+            }
+            let Ok(command) = serde_json::from_value::<Action>(fields) else {
+                return bad();
+            };
+            // Deserialization strips controls and redacts the note. Check the exact text
+            // that will enter SQLite, not just the pre-normalization request above.
+            let normalized = json!(command).to_string();
+            if self.scrub(normalized.clone())? != normalized {
+                return bad();
+            }
+            let key = key.to_owned();
+            return match self
+                .journal
+                .ask(move |e| e.store.control(session_id.as_ref(), key, version, command))
+            {
+                Ok((code, data)) => {
+                    let mut value = serde_json::from_str(&data).map_err(io::Error::other)?;
+                    redact_values(&mut value);
+                    response(
+                        s,
+                        if code == 200 {
+                            "200 OK"
+                        } else {
+                            "409 Conflict"
+                        },
+                        "application/json",
+                        self.scrub(value.to_string())?.as_bytes(),
+                    )
+                }
+                Err(crate::Error::Invalid(_)) => bad(),
+                Err(_) => response(s, "503 Unavailable", "text/plain", b""),
+            };
         }
         if req.method != Some("GET") {
             return response(s, "405 Method Not Allowed", "text/plain", b"");
@@ -320,35 +482,63 @@ impl Server {
         }) {
             return response(s, "403 Forbidden", "text/plain", b"");
         }
-        if !self.bearer(req) && !self.cookie(req) {
+        // A tab restoring its session must not combine its token with another tab's cookie.
+        if req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("X-Tomte-CSRF"))
+            && self.authenticated_csrf(req).is_none()
+        {
+            return response(s, "403 Forbidden", "text/plain", b"");
+        }
+        if !self.bearer(req) && self.cookie(req).is_none() {
             return response(s, "401 Unauthorized", "text/plain", b"");
         }
-        let Some((mut id, mut data)) = self.frame() else {
-            return response(s, "503 Unavailable", "text/plain", b"");
-        };
         if path == "/api/snapshot" {
-            return response(s, "200 OK", "application/json", data.as_bytes());
+            return match project(&self.db, self.policy.as_ref()) {
+                Ok(data) => response(
+                    s,
+                    "200 OK",
+                    "application/json",
+                    self.scrub(data)?.as_bytes(),
+                ),
+                Err(_) => response(s, "503 Unavailable", "text/plain", b""),
+            };
         }
         write!(
             s,
             "HTTP/1.1 200 OK\r\n{SECURITY}Content-Type: text/event-stream\r\n\r\n"
         )?;
-        loop {
-            write!(s, "id: {id}\nevent: snapshot\ndata: {data}\n\n")?;
-            loop {
-                if self.stopping.load(Ordering::Acquire) {
-                    return Ok(());
-                }
+        let reset = b"event: reset\ndata: {}\n\n";
+        let Some((epoch, mut cursor)) = header(req, "Last-Event-ID")
+            .and_then(|v| v.split_once(':'))
+            .and_then(|(e, c)| Some((e, c.parse::<u64>().ok()?)))
+        else {
+            return s.write_all(reset);
+        };
+        while !self.stopping.load(Ordering::Acquire) {
+            if !self.bearer(req) && self.cookie(req).is_none() {
+                break;
+            }
+            let Ok(Some(batch)) =
+                Store::open_read_only(&self.db).and_then(|store| store.replay(epoch, cursor))
+            else {
+                return s.write_all(reset);
+            };
+            let full = batch.len() == 256;
+            for (id, topic) in batch {
+                let data = self.scrub(
+                    json!({"topic":tomte_core::record::redact(&topic).text()}).to_string(),
+                )?;
+                write!(s, "id: {epoch}:{id}\nevent: delta\ndata: {data}\n\n")?;
+                cursor = u64::try_from(id).map_err(|_| io::ErrorKind::InvalidData)?;
+            }
+            if !full {
+                s.write_all(b": heartbeat\n\n")?;
                 thread::park_timeout(CADENCE);
-                let Some(next) = self.frame() else {
-                    return Ok(());
-                };
-                if next.0 > id {
-                    (id, data) = next;
-                    break;
-                }
             }
         }
+        Ok(())
     }
 }
 
@@ -360,14 +550,22 @@ mod tests {
     #[test]
     fn a_refused_thread_does_not_kill_accept_and_drop_closes_live_streams() {
         let dir = tempfile::tempdir().unwrap();
-        Store::open(&dir.path().join(crate::engine::DB_FILE)).unwrap();
+        let store = Store::open(&dir.path().join(crate::engine::DB_FILE)).unwrap();
+        let (_, epoch, cursor) = store.shift_snapshot(|_| Ok(())).unwrap();
         let mut first = true;
-        let dashboard = start_with(dir.path(), 0, None, move |worker, conn| {
-            if std::mem::take(&mut first) {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            spawn_client(worker, conn)
-        })
+        let (writer, _) = std::sync::mpsc::channel();
+        let dashboard = start_with(
+            dir.path(),
+            0,
+            None,
+            WriterLog::new(writer),
+            move |worker, conn| {
+                if std::mem::take(&mut first) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                spawn_client(worker, conn)
+            },
+        )
         .unwrap();
         let addr = dashboard.address;
         let mut rejected = TcpStream::connect(addr).unwrap();
@@ -378,7 +576,7 @@ mod tests {
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         write!(
             stream,
-            "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n",
+            "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nLast-Event-ID: {epoch}:{cursor}\r\nAuthorization: Bearer {}\r\n\r\n",
             token.trim()
         )
         .unwrap();
@@ -386,6 +584,10 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, "HTTP/1.1 200 OK\r\n");
+        while line != ": heartbeat\n" {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+        }
         drop(dashboard);
         reader.read_to_end(&mut Vec::new()).unwrap();
         let _rebound = TcpListener::bind(addr).unwrap();

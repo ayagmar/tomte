@@ -8,9 +8,10 @@
 //!
 //! `sandbox-exec` order: open the readiness descriptor, mark every inherited
 //! descriptor above stdio close-on-exec and verify it, enforce Landlock, write
-//! [`READY`] to the readiness descriptor, then exec. The supervisor treats a
-//! Launch as spawned only after reading [`READY`]; end of file before it means
-//! the sandbox never came up.
+//! [`READY`] to the readiness descriptor, then exec. For a steered print-mode
+//! runtime the helper instead starts the child with the brief as stdin and
+//! writes [`BRIEF_DISPATCHED`] only after every byte has left its stdin pipe.
+//! The supervisor requires the marker for that Launch. EOF is not readiness.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -61,6 +62,9 @@ pub const TOKEN_ENV: &str = "TOMTE_BROKER_TOKEN";
 
 /// Written to the readiness descriptor once the sandbox is enforced.
 pub const READY: &[u8] = b"ok\n";
+/// The runtime drained the complete generation brief from its private stdin pipe.
+/// Ordinary pre-exec readiness is deliberately not a dispatch receipt.
+pub(crate) const BRIEF_DISPATCHED: &[u8] = b"brief\n";
 
 /// `O_CLOEXEC` as `/proc/<pid>/fdinfo` reports it in `flags:` (octal).
 const O_CLOEXEC: u32 = 0o2_000_000;
@@ -131,6 +135,8 @@ pub struct SandboxArgs {
     pub read_write: Vec<PathBuf>,
     /// Descriptor number to write [`READY`] to after enforcement.
     pub ready_fd: Option<u32>,
+    /// A private generation brief to hand to the runtime as stdin, after enforcement.
+    pub brief_stdin: Option<PathBuf>,
     /// Export the Launch's broker token (read from its socket directory) to
     /// the command as `TOMTE_BROKER_TOKEN`, so it never appears in the
     /// command line or the journaled manifest.
@@ -149,6 +155,9 @@ impl SandboxArgs {
         if let Some(fd) = self.ready_fd {
             out.push("--ready-fd".into());
             out.push(fd.to_string().into());
+        }
+        if let Some(path) = &self.brief_stdin {
+            out.extend(["--brief-stdin".into(), path.clone().into_os_string()]);
         }
         if self.token_env {
             out.push(TOKEN_ENV_FLAG.into());
@@ -176,6 +185,7 @@ impl SandboxArgs {
             read_only: Vec::new(),
             read_write: Vec::new(),
             ready_fd: None,
+            brief_stdin: None,
             token_env: false,
             runtime_version: None,
             command: Vec::new(),
@@ -199,6 +209,14 @@ impl SandboxArgs {
                             ));
                         }
                     }
+                    continue;
+                }
+                Some("--brief-stdin") => {
+                    let path = args.next().map(PathBuf::from).filter(|p| report_file(p));
+                    if parsed.brief_stdin.is_some() || path.is_none() {
+                        return Err(HelperError::Usage("invalid generation brief".into()));
+                    }
+                    parsed.brief_stdin = path;
                     continue;
                 }
                 Some(TOKEN_ENV_FLAG) => {
@@ -341,37 +359,33 @@ pub fn seal_inherited_fds() -> Result<(), HelperError> {
     Ok(())
 }
 
-/// `sandbox-exec`: seal descriptors, enforce, signal readiness, then replace
-/// this process with the command. Returns only on failure.
-pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
-    let parsed = match SandboxArgs::parse(args) {
-        Ok(parsed) => parsed,
-        Err(err) => return err,
-    };
+/// Ordinary launches exec in place. For a steered print-mode runtime the helper
+/// reports dispatch only after the runtime has read its brief from stdin.
+pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> Result<u8, HelperError> {
+    let parsed = SandboxArgs::parse(args)?;
     // Reopened through /proc before Landlock applies; the new handle is
     // close-on-exec and the inherited number is sealed below.
-    let mut ready = match parsed.ready_fd {
+    let ready = match parsed.ready_fd {
         Some(fd) => match OpenOptions::new()
             .write(true)
             .open(format!("/proc/self/fd/{fd}"))
         {
             Ok(file) => Some(file),
-            Err(err) => return HelperError::Ready(err),
+            Err(err) => return Err(HelperError::Ready(err)),
         },
         None => None,
     };
-    if let Err(err) = seal_inherited_fds().and_then(|()| enforce(&parsed)) {
-        return err;
+    seal_inherited_fds()?;
+    enforce(&parsed)?;
+    if parsed.brief_stdin.is_some() {
+        // Unlike the exec-in-place path this helper waits for the child. Its sealed
+        // inherited descriptors must also be inaccessible via /proc/<parent>/fd.
+        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)
+            .map_err(|e| HelperError::FdLeak(e.to_string()))?;
     }
-    if let (Some(version), Some(program)) = (&parsed.runtime_version, parsed.command.first())
-        && let Err(err) = check_runtime_version(Path::new(program), version)
-    {
-        return err;
-    }
-    if let Some(mut file) = ready.take()
-        && let Err(err) = file.write_all(READY)
-    {
-        return HelperError::Ready(err);
+    if let (Some(version), Some(program)) = (&parsed.runtime_version, parsed.command.first()) {
+        check_runtime_version(Path::new(program), version)?;
     }
     let mut command = parsed.command.into_iter();
     let program = command.next().unwrap_or_default();
@@ -383,10 +397,75 @@ pub fn sandbox_exec(args: impl IntoIterator<Item = OsString>) -> HelperError {
             Ok(token) => {
                 cmd.env(TOKEN_ENV, token.trim());
             }
-            Err(err) => return HelperError::Exec(err),
+            Err(err) => return Err(HelperError::Exec(err)),
         }
     }
-    HelperError::Exec(cmd.exec())
+    if let Some(brief) = parsed.brief_stdin {
+        return dispatch_brief(cmd, &brief, ready);
+    }
+    if let Some(mut file) = ready {
+        file.write_all(READY).map_err(HelperError::Ready)?;
+    }
+    Err(HelperError::Exec(cmd.exec()))
+}
+
+fn dispatch_brief(
+    mut cmd: Command,
+    brief: &Path,
+    ready: Option<std::fs::File>,
+) -> Result<u8, HelperError> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut input = std::fs::File::open(brief).map_err(HelperError::Exec)?;
+    let (reader, mut writer) = std::io::pipe().map_err(HelperError::Exec)?;
+    let mut child = cmd
+        .stdin(reader.try_clone().map_err(HelperError::Exec)?)
+        .spawn()
+        .map_err(HelperError::Exec)?;
+    // Keep a read descriptor solely to measure queued bytes, even if the child
+    // exits. Merely writing into a kernel buffer does not acknowledge delivery.
+    let received = (|| -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, Read};
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + tomte_core::launch::SETUP_TIMEOUT;
+        // One Linux PIPE_BUF write into an empty pipe cannot block. The child
+        // inherits only the read end; the helper never reads from that end.
+        let mut page = [0; 4096];
+        loop {
+            while rustix::io::ioctl_fionread(&reader)? != 0 {
+                if child.try_wait()?.is_some() && rustix::io::ioctl_fionread(&reader)? != 0 {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "runtime did not read its brief",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let n = input.read(&mut page)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(page.get(..n).ok_or(ErrorKind::InvalidData)?)?;
+        }
+        drop(writer); // EOF for runtimes that read their entire prompt before starting work.
+        if let Some(mut file) = ready {
+            file.write_all(BRIEF_DISPATCHED)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = received {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(HelperError::Ready(err));
+    }
+    let status = child.wait().map_err(HelperError::Exec)?;
+    Ok(status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128_i32.saturating_add(sig)))
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(1))
 }
 
 /// `[0-9A-Za-z.+-]+`: what [`SandboxArgs::runtime_version`] may hold.
@@ -493,6 +572,7 @@ pub fn workspace_shell(args: impl IntoIterator<Item = OsString>) -> HelperError 
         read_only,
         read_write,
         ready_fd: None,
+        brief_stdin: None,
         token_env: false,
         runtime_version: None,
         command: Vec::new(),
@@ -557,6 +637,29 @@ pub fn running_as_shell() -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_runtime_exec_never_emits_a_brief_dispatch_receipt() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("brief");
+        std::fs::write(&brief, "fixture").unwrap();
+        let (read, write) = rustix::pipe::pipe().unwrap();
+        let error = dispatch_brief(
+            Command::new(dir.path().join("missing-runtime")),
+            &brief,
+            Some(write.into()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, HelperError::Exec(_)));
+        let mut bytes = Vec::new();
+        std::fs::File::from(read).read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        // Even a successful exec and zero exit code cannot acknowledge unread bytes.
+        let (read, write) = rustix::pipe::pipe().unwrap();
+        assert!(dispatch_brief(Command::new("/usr/bin/true"), &brief, Some(write.into())).is_err());
+        std::fs::File::from(read).read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
     /// Catches the rendered helper arguments drifting from what the parser
     /// accepts, which would make every launch exit with a usage error.
     #[test]
@@ -565,6 +668,7 @@ mod tests {
             read_only: vec!["/usr".into(), "/etc".into()],
             read_write: vec!["/work".into()],
             ready_fd: Some(7),
+            brief_stdin: Some("/run/tomte/test-brief.md".into()),
             token_env: true,
             runtime_version: Some("1.7.0".into()),
             command: vec!["/bin/sh".into(), "-c".into(), "--ro".into()],

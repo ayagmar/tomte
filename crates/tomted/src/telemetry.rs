@@ -198,6 +198,7 @@ pub(crate) struct Monitor {
 }
 impl Monitor {
     pub(crate) fn restore(store: &crate::store::Store) -> Result<Self> {
+        store.invalidate_sample()?;
         Ok(Self {
             last: None,
             high_water: store.host_checkpoint()?,
@@ -222,6 +223,7 @@ impl Engine {
         reading: Result<Reading>,
         clock: impl FnOnce(BootId) -> Result<BootInstant>,
     ) -> Result<()> {
+        self.store.invalidate_sample()?;
         self.monitor.last = None;
         let Reading { at, metrics } = reading?;
         let now = clock(at.boot_id.clone())?;

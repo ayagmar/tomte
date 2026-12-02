@@ -6,7 +6,7 @@
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "node --test tests/*.test.mjs",
-    "build": "vite build",
+    "build": "vite build && node scripts/check-bundle.mjs",
     "check:budget": "node scripts/check-bundle.mjs"
   },
   "dependencies": {"bits-ui": "2.22.0", "svelte": "5.59.2"},

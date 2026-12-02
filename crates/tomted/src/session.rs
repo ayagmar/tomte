@@ -180,7 +180,8 @@ impl Daemon {
     ) -> Result<(RunningLaunch, TapReceiver)> {
         let generation = Generation(1);
         let prepare = |command, extras, brief: &str| {
-            self.sup
+            let prepared = self
+                .sup
                 .prepare(LaunchSpec {
                     launch: launch.clone(),
                     attempt: attempt.clone(),
@@ -190,8 +191,8 @@ impl Daemon {
                     limits: ResourceLimits::default(),
                     extras,
                 })
-                .and_then(|p| p.stage_artifacts(brief.as_bytes()))
-                .map_err(launch_error)
+                .map_err(launch_error)?;
+            self.stage_brief(prepared, attempt, generation, brief)
         };
         let prepared = match runtime {
             crate::config::RuntimeSettings::Claude {
@@ -237,6 +238,26 @@ impl Daemon {
         Ok((running, taps))
     }
 
+    fn stage_brief(
+        &self,
+        p: crate::supervisor::PreparedLaunch,
+        attempt: &AttemptId,
+        generation: Generation,
+        brief: &str,
+    ) -> Result<crate::supervisor::PreparedLaunch> {
+        let attempt = attempt.clone();
+        let original = brief.to_owned();
+        let launch = p.launch().id().clone();
+        let text = self.ask(move |e| {
+            e.store
+                .steering_brief(&attempt, generation.0, &launch, original)
+        })?;
+        match text {
+            Some(steered) => p.stage_steered_brief(steered.as_bytes()),
+            None => p.stage_artifacts(brief.as_bytes()),
+        }
+        .map_err(launch_error)
+    }
     pub(crate) fn prepare_pi(
         &self,
         attempt: &AttemptId,
@@ -275,8 +296,8 @@ impl Daemon {
                 limits: ResourceLimits::default(),
                 extras: plan.extras.clone(),
             })
-            .and_then(|p| p.stage_artifacts(brief.as_bytes()))
             .map_err(launch_error)?;
+        let p = self.stage_brief(p, attempt, generation, brief)?;
         let credential = plan.stage(p.manifest().dirs())?;
         Ok((p, credential))
     }
