@@ -28,6 +28,7 @@ mod closure;
 mod common;
 mod fencing;
 mod lanes;
+mod night_shift;
 mod permits;
 mod pi;
 mod restart;
