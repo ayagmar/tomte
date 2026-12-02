@@ -332,6 +332,16 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         .find_map(|l| l.strip_prefix("X-Tomte-CSRF: "))
         .unwrap();
     assert_ne!(other_csrf, csrf);
+    let mut mismatch = String::new();
+    request(
+        host,
+        "GET",
+        "/api/snapshot",
+        &format!("{session}X-Tomte-CSRF: {other_csrf}\r\n"),
+    )
+    .read_to_string(&mut mismatch)
+    .unwrap();
+    assert!(mismatch.starts_with("HTTP/1.1 403"));
     for (method, headers, code) in [
         (
             "POST",
@@ -368,6 +378,23 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
     let applied = post("acknowledge", "one", ack.clone());
     assert!(applied.contains("acknowledged"), "{applied}");
     assert_eq!(post("acknowledge", "one", ack.clone()), applied);
+    let second_cookie = second
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0;
+    let second_headers =
+        format!("{local}Cookie: {second_cookie}\r\n{origin}X-Tomte-CSRF: {other_csrf}\r\n");
+    let clash = send("POST", "acknowledge", &second_headers, "one", ack.clone());
+    assert!(clash.starts_with("HTTP/1.1 409"));
+    assert!(!clash.contains("acknowledged"));
+    assert_eq!(
+        send("POST", "acknowledge", &second_headers, "one", ack.clone()),
+        clash
+    );
+    assert_eq!(post("acknowledge", "one", ack.clone()), applied);
     assert!(post("acknowledge", "two", ack).starts_with("HTTP/1.1 409"));
     assert!(
         post(
@@ -390,6 +417,27 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         .unwrap(),
         "two"
     );
+    let clear_two =
+        json!({"host":"local","capability":"heavy","cause":"two","expected_version":11});
+    let independent = send(
+        "POST",
+        "clear-cause",
+        &second_headers,
+        "clear-one",
+        clear_two.clone(),
+    );
+    assert!(independent.starts_with("HTTP/1.1 200"));
+    assert!(independent.contains("\"cleared\":\"two\""));
+    assert_eq!(
+        send(
+            "POST",
+            "clear-cause",
+            &second_headers,
+            "clear-one",
+            clear_two
+        ),
+        independent
+    );
     let version: i64 = db
         .query_row(
             "SELECT version FROM steering_targets WHERE attempt_id='att-ui'",
@@ -398,6 +446,18 @@ fn only_authenticated_same_origin_reads_share_the_cli_projection_and_recover_aft
         )
         .unwrap();
     let steer = json!({"attempt":"att-ui","expected_version":version,"next_generation":2,"choice":"explain_blocker","note":"check\nagain"});
+    for credential in [token, csrf, second_cookie.split_once('=').unwrap().1] {
+        let (left, right) = credential.split_at(credential.len() / 2);
+        let mut split = steer.clone();
+        split["note"] = format!("{left}\u{0001}{right}").into();
+        // Do not put the assembled credential in assertion diagnostics.
+        assert!(post("steer", "split-secret", split).starts_with("HTTP/1.1 400"));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM steering", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
     assert!(post("steer", "four", steer).contains("pending"));
     let stored: (String, i64, String) = db
         .query_row("SELECT attempt_id,generation,note FROM steering", [], |r| {

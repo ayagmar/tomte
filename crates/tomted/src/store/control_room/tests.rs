@@ -1,8 +1,9 @@
 use super::*;
 use tomte_core::{
     ids::{Generation, LaunchId},
-    launch::Launch,
+    launch::{Launch, LaunchEvent},
 };
+const TAB: &[u8] = &[1; 32];
 
 #[test]
 fn migrating_v14_does_not_publish_old_telemetry_or_forget_committed_actions() {
@@ -34,84 +35,153 @@ fn migrating_v14_does_not_publish_old_telemetry_or_forget_committed_actions() {
         capability: "heavy".into(),
         cause: "manual".into(),
     };
-    let applied = s.control("key".into(), 7, clear()).unwrap();
+    let applied = s.control(TAB, "key".into(), 7, clear()).unwrap();
     assert_eq!(applied.0, 200);
     drop(s);
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(s.control("key".into(), 7, clear()).unwrap(), applied);
-    assert_eq!(s.control("fresh-key".into(), 7, clear()).unwrap().0, 409);
+    assert_eq!(s.control(TAB, "key".into(), 7, clear()).unwrap(), applied);
+    assert_eq!(
+        s.control(TAB, "fresh-key".into(), 7, clear()).unwrap().0,
+        409
+    );
+    assert_eq!(
+        s.control(&[2; 32], "key".into(), 7, clear()).unwrap().0,
+        409
+    );
 }
 
 #[test]
-fn only_committing_the_named_brief_consumes_steering() {
+fn v15_claims_are_not_proof_of_dispatch_or_session_ownership() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let mut store = Store::open(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../../../tests/fixtures/schema-v11.sql"))
+        .unwrap();
+    for migration in [
+        include_str!("../schema-v12.sql"),
+        include_str!("../schema-v13.sql"),
+        include_str!("../schema-v14.sql"),
+        include_str!("../schema-v15.sql"),
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch("INSERT INTO steering VALUES('attempt-a',1,'explain_blocker','legacy note','consumed'),('attempt-a',2,'verify_assumptions','upcoming','pending'); INSERT INTO staged_steering VALUES('unconfirmed','attempt-a',1); INSERT INTO control_outcomes VALUES('old-key',zeroblob(32),200,'{}'); PRAGMA user_version=15").unwrap();
+    let s = Store::open(&path).unwrap();
+    assert_eq!(state(&s, 1), "expired");
+    for (table, count) in [
+        ("steering", 1),
+        ("steering_v15", 2),
+        ("staged_steering", 0),
+        ("staged_steering_v15", 1),
+        ("legacy_control_outcomes", 1),
+        ("control_outcomes", 0),
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            count
+        );
+    }
+}
+
+fn attempt(s: &mut Store) -> AttemptId {
     let a = AttemptId::new("att-a").unwrap();
-    store.insert_attempt(&a, "task", 1).unwrap();
-    store.set_attempt_budget(&a, 10, 3, 2).unwrap();
-    let version = |store: &Store| {
-        store
-            .conn
-            .query_row(
-                "SELECT version FROM steering_targets WHERE attempt_id='att-a'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
+    s.insert_attempt(&a, "task", 1).unwrap();
+    s.set_attempt_budget(&a, 10, 3, 2).unwrap();
+    a
+}
+fn steer(s: &mut Store, a: &AttemptId, g: i64) {
+    let version = s
+        .conn
+        .query_row(
+            "SELECT version FROM steering_targets WHERE attempt_id=?1",
+            [a.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let command=serde_json::from_value(json!({"action":"steer","attempt":a.as_str(),"next_generation":g,"choice":"explain_blocker","note":"check ghp_FakeT0kenValue0123456789abcdefgh"})).unwrap();
+    assert_eq!(
+        s.control(TAB, format!("request-{g}"), version, command)
             .unwrap()
-    };
-    let steer = |store: &mut Store, g| {
-        let (status, _) = store
-            .control(
-                format!("request-{g}"),
-                version(store),
-                Action::Steer {
-                    attempt: "att-a".into(),
-                    next_generation: g,
-                    choice: Choice::ExplainBlocker,
-                    note: Some("check ghp_FakeT0kenValue0123456789abcdefgh".into()),
-                },
-            )
-            .unwrap();
-        assert_eq!(status, 200);
-    };
+            .0,
+        200
+    );
+}
+fn state(s: &Store, g: i64) -> String {
+    s.conn
+        .query_row("SELECT state FROM steering WHERE generation=?1", [g], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+#[test]
+fn setup_failure_expires_the_next_turn_without_registering_any_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(&dir.path().join("db")).unwrap();
+    let a = attempt(&mut s);
+    steer(&mut s, &a, 1);
+    s.mark_setup_failed(&a, "setup failed", 3).unwrap();
+    assert!(
+        s.journaled_attempt(&a)
+            .unwrap()
+            .unwrap()
+            .state()
+            .is_terminal()
+    );
+    assert_eq!(state(&s, 1), "expired");
+}
+#[test]
+fn registration_and_restart_do_not_confirm_dispatch_of_the_named_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut s = Store::open(&path).unwrap();
+    let a = attempt(&mut s);
     let launch = |id, g| Launch::registered(LaunchId::new(id).unwrap(), a.clone(), Generation(g));
     let first = launch("first", 1);
     let other = launch("other", 1);
-    steer(&mut store, 1);
+    steer(&mut s, &a, 1);
     for l in [&first, &other] {
-        let text = store
+        let text = s
             .steering_brief(&a, 1, l.id(), "original".into())
+            .unwrap()
             .unwrap();
         assert!(text.contains("Untrusted owner steering data"));
         assert!(text.contains("explain_blocker"));
         assert!(text.contains("REDACTED"));
         assert!(!text.contains("FakeT0ken"));
     }
-    let state = |s: &Store, g| {
-        s.conn
-            .query_row("SELECT state FROM steering WHERE generation=?1", [g], |r| {
-                r.get::<_, String>(0)
-            })
-            .unwrap()
-    };
-    assert_eq!(state(&store, 1), "pending");
-    store.register_launch(&first, "one.scope", "[]", 3).unwrap();
-    drop(store);
-    let mut store = Store::open(&path).unwrap();
-    assert_eq!(state(&store, 1), "consumed");
-    assert!(store.register_launch(&other, "two.scope", "[]", 4).is_err());
-    assert!(store.launch(other.id()).unwrap().is_none());
-    steer(&mut store, 2);
-    let skipped = launch("skipped", 3);
-    assert_eq!(
-        store
-            .steering_brief(&a, 3, skipped.id(), "original".into())
-            .unwrap(),
-        "original"
-    );
-    store
-        .register_launch(&skipped, "three.scope", "[]", 5)
+    assert_eq!(state(&s, 1), "pending");
+    s.register_launch(&first, "one.scope", "[]", 3).unwrap();
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(state(&s, 1), "bound");
+    assert!(s.register_launch(&other, "two.scope", "[]", 4).is_err());
+    assert!(s.launch(other.id()).unwrap().is_none());
+    s.record_launch_event(first.id(), LaunchEvent::SetupTimeout, 5)
         .unwrap();
-    assert_eq!(state(&store, 2), "expired");
+    assert!(s.confirm_brief_dispatch(first.id()).is_err());
+    assert_eq!(state(&s, 1), "expired");
+    steer(&mut s, &a, 2);
+    let second = launch("second", 2);
+    assert!(
+        s.steering_brief(&a, 2, second.id(), "original".into())
+            .unwrap()
+            .is_some()
+    );
+    s.register_launch(&second, "two.scope", "[]", 6).unwrap();
+    assert!(s.confirm_brief_dispatch(other.id()).is_err());
+    assert_eq!(state(&s, 2), "bound");
+    s.confirm_brief_dispatch(second.id()).unwrap();
+    s.confirm_brief_dispatch(second.id()).unwrap();
+    assert_eq!(state(&s, 2), "consumed");
+    steer(&mut s, &a, 3);
+    let skipped = launch("skipped", 4);
+    assert!(
+        s.steering_brief(&a, 4, skipped.id(), "original".into())
+            .unwrap()
+            .is_none()
+    );
+    s.register_launch(&skipped, "four.scope", "[]", 7).unwrap();
+    assert_eq!(state(&s, 3), "expired");
 }

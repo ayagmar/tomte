@@ -45,7 +45,10 @@ fn dispatch_with_identity(args: &[OsString], identity: std::io::Result<bool>) ->
     }
     let rest = || args.iter().skip(2).cloned();
     match args.get(1).and_then(|a| a.to_str()) {
-        Some(sandbox::SANDBOX_EXEC) => Some(fail(&sandbox::sandbox_exec(rest()))),
+        Some(sandbox::SANDBOX_EXEC) => Some(match sandbox::sandbox_exec(rest()) {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => fail(&err),
+        }),
         Some(sandbox::LANDLOCK_CHECK) => Some(match sandbox::check_landlock() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => fail(&err),

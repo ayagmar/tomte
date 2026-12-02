@@ -1152,7 +1152,11 @@ impl PreparedLaunch {
     /// Stages this generation's brief and report before durable registration.
     /// A failed write consumes the prepared Launch; it cannot be spawned.
     pub fn stage_artifacts(mut self, brief: &[u8]) -> Result<Self, LaunchError> {
-        self.manifest.stage_artifacts(brief)?;
+        self.manifest.stage_artifacts(brief, false)?;
+        Ok(self)
+    }
+    pub(crate) fn stage_steered_brief(mut self, brief: &[u8]) -> Result<Self, LaunchError> {
+        self.manifest.stage_artifacts(brief, true)?;
         Ok(self)
     }
 
@@ -1227,10 +1231,28 @@ impl PreparedLaunch {
             attach_socket,
             settled: false,
         };
-        match await_ready(ready_read) {
+        let dispatch = running.manifest.brief_stdin.is_some();
+        match await_ready(
+            ready_read,
+            if dispatch {
+                crate::sandbox::BRIEF_DISPATCHED
+            } else {
+                READY
+            },
+        ) {
             // A stop that landed during setup leaves the Launch terminal, so
             // `ScopeSpawned` is refused and the drop tears the scope down.
             Readiness::Ready => {
+                if dispatch {
+                    let writer =
+                        crate::gitbroker::WriterLog::new(journal.ok_or_else(|| {
+                            LaunchError::Unregistered("no steering journal".into())
+                        })?);
+                    let launch = running.launch().id().clone();
+                    writer
+                        .ask(move |e| e.store.confirm_brief_dispatch(&launch))
+                        .map_err(|e| LaunchError::Unregistered(e.to_string()))?;
+                }
                 running.cell.step(LaunchEvent::ScopeSpawned)?;
                 Ok(running)
             }
@@ -1290,14 +1312,14 @@ enum Readiness {
     TimedOut,
 }
 
-fn await_ready(read: OwnedFd) -> Readiness {
+fn await_ready(read: OwnedFd, marker: &'static [u8]) -> Readiness {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut got = Vec::new();
         let _ = File::from(read)
-            .take(READY.len() as u64)
+            .take(marker.len() as u64)
             .read_to_end(&mut got);
-        let _ = tx.send(got == READY);
+        let _ = tx.send(got == marker);
     });
     match rx.recv_timeout(SETUP_TIMEOUT) {
         Ok(true) => Readiness::Ready,

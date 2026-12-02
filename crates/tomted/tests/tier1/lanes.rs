@@ -231,6 +231,24 @@ impl Run {
         }
     }
 }
+#[test]
+fn steered_print_runtime_receives_the_generation_brief_on_stdin() {
+    let script = SCRIPT.replace("cd /work", "grep -q 'receipt-fixture' || exit 47\ncd /work");
+    let run = Run::start(false, &script, Vec::new(), false, |path| {
+        rusqlite::Connection::open(path).unwrap().execute_batch("CREATE TRIGGER fixture_steering AFTER INSERT ON attempts BEGIN INSERT INTO steering(attempt_id,generation,choice,note,state) VALUES(NEW.attempt_id,1,'explain_blocker','receipt-fixture','pending'); END").unwrap();
+    });
+    let db = rusqlite::Connection::open(run.cfg.home.join(tomted::engine::DB_FILE)).unwrap();
+    let (state, launch): (String, String) = db
+        .query_row(
+            "SELECT state,bound_launch FROM steering WHERE attempt_id=?1",
+            [run.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "consumed");
+    assert_eq!(launch, run.report().launches.first().unwrap().id().as_str());
+}
+
 fn policy() -> DraftCiPolicy {
     DraftCiPolicy {
         workflow: "2".into(),

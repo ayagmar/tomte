@@ -66,7 +66,12 @@ interface Room {
     incidents: string[];
     decisions: string[];
   }[];
-  steering: { attempt: string; generation: number; choice: string }[];
+  steering: {
+    attempt: string;
+    generation: number;
+    choice: string;
+    state: 'pending' | 'bound';
+  }[];
 }
 export interface Snapshot {
   epoch: string;

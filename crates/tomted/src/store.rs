@@ -448,6 +448,7 @@ CREATE VIEW confirmed_launch_absence AS
     include_str!("store/schema-v13.sql"),
     include_str!("store/schema-v14.sql"),
     include_str!("store/schema-v15.sql"),
+    include_str!("store/schema-v16.sql"),
 ];
 
 /// The newest schema version this build knows.
@@ -1118,6 +1119,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if index == 11 {
             shift::install_cursor_triggers(&tx)?;
         }
+        if index == 15 {
+            shift::cursor_triggers(&tx, &["steering"])?;
+        }
         if index == 14 {
             shift::cursor_triggers(&tx, &["steering", "host_sample_key", "infra_streak"])?;
         }
@@ -1365,7 +1369,7 @@ mod tests {
     /// schema 3.
     #[test]
     fn schema_2_database_migrates_in_place() {
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.db");
         {

@@ -130,8 +130,8 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Called after journaling the transition, before releasing the writer lock.
-    pub(super) fn receipt_after_transition(
+    /// Expire undeliverable steering and record the receipt under the transition's writer lock.
+    pub(super) fn after_attempt_transition(
         &self,
         id: &AttemptId,
         state: &AttemptState,
@@ -142,6 +142,9 @@ impl Store {
             ids::Oid,
             shift::{ReceiptEvidence, ReceiptState},
         };
+        if state.is_terminal() {
+            self.conn.execute("UPDATE steering SET state='expired' WHERE attempt_id=?1 AND state IN ('pending','bound')",[id.as_str()])?;
+        }
         let final_state = match state {
             AttemptState::Succeeded => ReceiptState::Succeeded,
             AttemptState::Exhausted => ReceiptState::Exhausted,

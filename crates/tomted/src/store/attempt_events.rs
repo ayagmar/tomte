@@ -601,7 +601,7 @@ impl Store {
     pub(super) fn settle_lane_attempt(&self, attempt: &AttemptId, now: u64) -> Result<()> {
         let Some(journaled) = load(&self.conn, attempt)? else {
             let report = crate::status::attempt_report(self, attempt.clone())?;
-            return self.receipt_after_transition(attempt, report.attempt.state(), 0);
+            return self.after_attempt_transition(attempt, report.attempt.state(), 0);
         };
         if !matches!(
             journaled.attempt.state(),
@@ -669,7 +669,7 @@ impl Store {
                     },
                     now,
                 )?;
-                self.receipt_after_transition(attempt, current.state(), seq)?;
+                self.after_attempt_transition(attempt, current.state(), seq)?;
                 seq = seq.saturating_add(1);
             }
         }
@@ -830,7 +830,7 @@ impl Store {
                 state: step.attempt.state().clone(),
             };
             append(&self.conn, attempt, journaled.seq, &record, now)?;
-            self.receipt_after_transition(attempt, step.attempt.state(), journaled.seq)?;
+            self.after_attempt_transition(attempt, step.attempt.state(), journaled.seq)?;
             if !matches!(
                 step.attempt.state(),
                 AttemptState::Active | AttemptState::PreparedForHuman(_)

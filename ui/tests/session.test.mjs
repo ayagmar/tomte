@@ -1,6 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { login, logout, read, mutation } from '../src/session.ts';
+import {
+  login,
+  logout,
+  read,
+  mutation,
+  lockTab,
+  csrfSlot,
+  reauthenticate,
+} from '../src/session.ts';
+
+test('a tab retains its token until revocation and leaves live mode on a shared-cookie mismatch', async (t) => {
+  const values = new Map([[csrfSlot, 'first-tab']]);
+  const storage = {
+    getItem: (k) => values.get(k),
+    removeItem: (k) => values.delete(k),
+  };
+  let finish;
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const pending = lockTab(storage);
+  assert.equal(storage.getItem(csrfSlot), 'first-tab');
+  finish(new Response(null, { status: 503 }));
+  assert.equal((await pending).state, 'retry-lock');
+  assert.equal(storage.getItem(csrfSlot), 'first-tab');
+  const signal = new AbortController().signal;
+  let state = 'live';
+  const submit = mutation('steer', 1, {}, 'first-tab', signal, () => {
+    state = reauthenticate.state;
+  });
+  for (const status of [401, 403]) {
+    state = 'live';
+    const req = submit();
+    finish(new Response(null, { status }));
+    await req;
+    assert.equal(state, 'reauthenticate');
+  }
+  const stale = lockTab(storage);
+  finish(new Response(null, { status: 403 }));
+  assert.equal((await stale).state, 'reauthenticate');
+  assert.equal(storage.getItem(csrfSlot), 'first-tab');
+  const retry = lockTab(storage);
+  finish(new Response(null, { status: 204 }));
+  assert.equal((await retry).state, 'locked');
+  assert.equal(storage.getItem(csrfSlot), undefined);
+});
 
 test('only the exchange carries a bearer, including after a stream reconnect', async (t) => {
   const network = t.mock.method(
@@ -37,6 +87,7 @@ test('only the exchange carries a bearer, including after a stream reconnect', a
     { attempt: 'a', next_generation: 3, choice: 'explain_blocker' },
     'session-csrf',
     signal,
+    () => assert.fail('successful mutation requested reauthentication'),
   );
   await send();
   await send();

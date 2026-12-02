@@ -276,6 +276,7 @@ pub struct IsolationManifest {
     agent_dir: bool,
     shell_targets: Vec<PathBuf>,
     staged_report: Option<PathBuf>,
+    pub(crate) brief_stdin: Option<PathBuf>,
     runtime_version: Option<String>,
     command: Vec<OsString>,
 }
@@ -401,6 +402,7 @@ impl IsolationManifest {
             agent_dir: extras.agent_dir,
             shell_targets,
             staged_report: None,
+            brief_stdin: None,
             runtime_version: extras.runtime_version,
             command,
         })
@@ -426,10 +428,15 @@ impl IsolationManifest {
         &self.dirs
     }
 
-    pub(crate) fn stage_artifacts(&mut self, brief: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn stage_artifacts(
+        &mut self,
+        brief: &[u8],
+        dispatch_stdin: bool,
+    ) -> std::io::Result<()> {
         let names = crate::artifacts::ArtifactNames::new(&self.launch, self.generation);
         names.stage(&self.dirs.sock, brief)?;
         self.staged_report = Some(names.report.into());
+        self.brief_stdin = dispatch_stdin.then(|| Path::new(SOCK_DIR).join(names.brief));
         Ok(())
     }
 
@@ -559,6 +566,7 @@ impl IsolationManifest {
             read_only: self.landlock_read_only(),
             read_write,
             ready_fd,
+            brief_stdin: self.brief_stdin.clone(),
             token_env: self.token_env,
             runtime_version: self.runtime_version.clone(),
             command: self.command.clone(),

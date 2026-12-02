@@ -353,9 +353,14 @@ impl Server {
             if req.method != Some("POST") {
                 return response(s, "405 Method Not Allowed", "text/plain", b"");
             }
-            if origin != Some(self.origin.as_bytes()) || self.authenticated_csrf(req).is_none() {
+            let Some(csrf) = self
+                .authenticated_csrf(req)
+                .filter(|_| origin == Some(self.origin.as_bytes()))
+            else {
                 return response(s, "403 Forbidden", "text/plain", b"");
-            }
+            };
+            // Stable for this session without persisting an authentication credential.
+            let session_id = ring::digest::digest(&ring::digest::SHA256, csrf.as_bytes());
             let bad = || response(s, "400 Bad Request", "text/plain", b"");
             let Some(key) = header(req, "Idempotency-Key").filter(|k| {
                 !k.is_empty()
@@ -414,10 +419,16 @@ impl Server {
             let Ok(command) = serde_json::from_value::<Action>(fields) else {
                 return bad();
             };
+            // Deserialization strips controls and redacts the note. Check the exact text
+            // that will enter SQLite, not just the pre-normalization request above.
+            let normalized = json!(command).to_string();
+            if self.scrub(normalized.clone())? != normalized {
+                return bad();
+            }
             let key = key.to_owned();
             return match self
                 .journal
-                .ask(move |e| e.store.control(key, version, command))
+                .ask(move |e| e.store.control(session_id.as_ref(), key, version, command))
             {
                 Ok((code, data)) => {
                     let mut value = serde_json::from_str(&data).map_err(io::Error::other)?;
@@ -469,6 +480,15 @@ impl Server {
             h.name.eq_ignore_ascii_case("sec-fetch-site")
                 && !matches!(h.value, b"same-origin" | b"none")
         }) {
+            return response(s, "403 Forbidden", "text/plain", b"");
+        }
+        // A tab restoring its session must not combine its token with another tab's cookie.
+        if req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("X-Tomte-CSRF"))
+            && self.authenticated_csrf(req).is_none()
+        {
             return response(s, "403 Forbidden", "text/plain", b"");
         }
         if !self.bearer(req) && self.cookie(req).is_none() {

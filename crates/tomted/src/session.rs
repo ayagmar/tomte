@@ -246,13 +246,17 @@ impl Daemon {
         brief: &str,
     ) -> Result<crate::supervisor::PreparedLaunch> {
         let attempt = attempt.clone();
-        let brief = brief.to_owned();
+        let original = brief.to_owned();
         let launch = p.launch().id().clone();
         let text = self.ask(move |e| {
             e.store
-                .steering_brief(&attempt, generation.0, &launch, brief)
+                .steering_brief(&attempt, generation.0, &launch, original)
         })?;
-        p.stage_artifacts(text.as_bytes()).map_err(launch_error)
+        match text {
+            Some(steered) => p.stage_steered_brief(steered.as_bytes()),
+            None => p.stage_artifacts(brief.as_bytes()),
+        }
+        .map_err(launch_error)
     }
     pub(crate) fn prepare_pi(
         &self,

@@ -1,6 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { login, logout, read, mutation, type Action } from './session';
+  import {
+    login,
+    lockTab,
+    csrfSlot,
+    authMismatch,
+    reauthenticate,
+    read,
+    mutation,
+    type Action,
+  } from './session';
   import { Button } from 'bits-ui';
   import {
     invalidation,
@@ -15,9 +24,16 @@
     queued,
     type Snapshot,
   } from './projection';
+  type Connection =
+    | 'locked'
+    | 'connecting'
+    | 'live'
+    | 'retrying'
+    | 'locking'
+    | 'retry-lock'
+    | 'reauthenticate';
   let token = $state(''),
-    csrf = '',
-    connection = $state('locked'),
+    connection = $state<Connection>('locked'),
     message = $state('');
   let rows = $state<Snapshot>(),
     received = $state(0),
@@ -25,20 +41,21 @@
     selected = $state('');
   let session: AbortController | undefined;
   let busy = $state(false);
-  function close() {
+  function disconnect() {
     session?.abort();
     session = undefined;
     rows = undefined;
-    csrf = '';
     token = '';
     busy = false;
     message = '';
-    connection = 'locked';
-    sessionStorage.removeItem('tomte.csrf');
+  }
+  function requireLogin() {
+    disconnect();
+    connection = reauthenticate.state;
+    message = reauthenticate.message;
   }
   onMount(() => {
-    csrf = sessionStorage.getItem('tomte.csrf') ?? '';
-    if (csrf) void observe(begin());
+    if (sessionStorage.getItem(csrfSlot)) void observe(begin());
     const timer = setInterval(() => (tick = performance.now()), 500);
     return () => {
       session?.abort();
@@ -53,15 +70,12 @@
     return session;
   }
   async function lock() {
-    const exchange = logout(csrf);
-    close();
+    if (connection === 'locking') return;
+    disconnect();
     connection = 'locking';
-    try {
-      if (!(await exchange).ok) throw Error();
-    } catch {
-      message = 'Cookie could not be cleared. Restart the daemon to revoke it.';
-    }
-    connection = 'locked';
+    const outcome = await lockTab(sessionStorage);
+    connection = outcome.state;
+    message = outcome.message;
   }
   async function signIn(e: SubmitEvent) {
     e.preventDefault();
@@ -70,11 +84,14 @@
     token = '';
     try {
       const r = await exchange;
-      csrf = r.headers.get('X-Tomte-CSRF') ?? '';
+      if (controller.signal.aborted) return;
+      const csrf = r.headers.get('X-Tomte-CSRF') ?? '';
       if (!r.ok || !csrf) throw Error();
-      sessionStorage.setItem('tomte.csrf', csrf);
+      sessionStorage.setItem(csrfSlot, csrf);
     } catch {
-      close();
+      if (controller.signal.aborted) return;
+      disconnect();
+      connection = 'locked';
       message = 'Sign-in failed. Check the current dashboard.token.';
       return;
     }
@@ -84,9 +101,14 @@
     const signal = controller.signal;
     while (!signal.aborted) {
       try {
-        const r = await read('/api/snapshot', signal);
-        if (r.status === 401) {
-          if (!signal.aborted) close();
+        const csrf = sessionStorage.getItem(csrfSlot) ?? '';
+        if (!csrf) {
+          requireLogin();
+          return;
+        }
+        const r = await read('/api/snapshot', signal, undefined, csrf);
+        if (authMismatch(r.status)) {
+          if (!signal.aborted) requireLogin();
           return;
         }
         if (!r.ok) throw Error();
@@ -95,7 +117,11 @@
         rows = next;
         received = tick = performance.now();
         connection = 'live';
-        const stream = await read('/api/events', signal, watermark(next));
+        const stream = await read('/api/events', signal, watermark(next), csrf);
+        if (authMismatch(stream.status)) {
+          if (!signal.aborted) requireLogin();
+          return;
+        }
         if (!stream.ok || !stream.body) throw Error();
         await invalidation(stream.body, next);
       } catch {
@@ -114,7 +140,14 @@
     const signal = session.signal;
     busy = true;
     message = '';
-    const submit = mutation(action, version, fields, csrf, signal);
+    const submit = mutation(
+      action,
+      version,
+      fields,
+      sessionStorage.getItem(csrfSlot) ?? '',
+      signal,
+      requireLogin,
+    );
     try {
       let response;
       try {
@@ -123,12 +156,12 @@
         if (signal.aborted) return;
         response = await submit();
       }
-      if (!signal.aborted)
-        message = response.ok
-          ? 'Recorded.'
-          : response.status === 409
-            ? 'Refused. Check the current state before trying again.'
-            : 'Request refused. Sign in again if your session expired.';
+      if (signal.aborted) return;
+      message = response.ok
+        ? 'Recorded.'
+        : response.status === 409
+          ? 'Refused. Check the current state before trying again.'
+          : 'Request refused. Sign in again if your session expired.';
     } catch {
       if (!signal.aborted)
         message = 'Outcome unknown. Check the current state.';
@@ -145,7 +178,9 @@
 
 <header><strong>Tomte</strong><span>Local control room</span></header>
 <main>
-  {#if connection === 'locked'}<h1>Open the control room</h1>
+  {#if connection === 'locked' || connection === 'reauthenticate'}<h1>
+      Open the control room
+    </h1>
     <form onsubmit={signIn}>
       <label
         >Token from <code>dashboard.token</code>
@@ -159,7 +194,9 @@
     </form>
   {:else}<div class="heading">
       <h1>Control room</h1>
-      <Button.Root onclick={lock} disabled={connection === 'locking'}
+      <Button.Root
+        onclick={lock}
+        disabled={connection === 'locking' || connection === 'connecting'}
         >Lock dashboard</Button.Root
       >
     </div>
@@ -260,6 +297,11 @@
           {a.task} / {a.id} · {a.state} · workers {a.workers.join(', ') ||
             'unassigned'}
         </p>
+        {#each room.steering.filter((p) => p.attempt === a.id && p.state === 'bound') as turn}<p
+          >
+            {turn.choice} bound to generation {turn.generation}; waiting for
+            runtime dispatch.
+          </p>{/each}
         {#if queued(room, a)}<p>
             {queued(room, a)?.choice} queued for generation {a.generation}.
           </p>

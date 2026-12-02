@@ -477,8 +477,11 @@ Schema v14 freezes both Dual seat launch IDs and causal operation IDs in the rou
 |---|---|---|
 | Absent | Owner submits a typed choice for the observed attempt version and next generation, before the attempt is terminal | `Pending`, unique for this attempt and generation |
 | Pending | Daemon prepares a private brief for the exact attempt and generation | Still `Pending`; bind the staged brief to its Launch ID. Failed preparation or refused registration does not consume the request. |
-| Pending | The bound Launch registers | `Consumed` in the registration transaction. A competing staged Launch cannot subsequently publish that steering. |
+| Pending | The Launch with the staged brief registers | `Bound` to this Launch ID. A competing staged Launch cannot register the same steering. |
+| Bound | Sandbox helper confirms that the runtime drained the entire private generation brief from its stdin pipe | `Consumed` once for the exact bound Launch. A successful exec, buffered but unread bytes, agent output and restart adoption are not delivery receipts. |
+| Bound | Bound Launch terminates without a journaled dispatch receipt, or a later generation registers | `Expired`; no automatic replay |
+| Pending or Bound | The Attempt becomes terminal | `Expired` in the terminal transition transaction, even without a successor Launch |
 | Pending | A different brief registers for that generation, or a later generation registers | `Expired` in the registration transaction |
 | Consumed or Expired | Another submission or delivery for that turn | Refused |
 
-The brief labels the optional Class-2 note as untrusted owner data. Steering does not change admission, permits, the Launch manifest, evidence or landing. The dashboard's five write routes use version checks and durable replay keys on the journal writer; replaying a successful request does not emit another transition.
+The brief labels the optional Class-2 note as untrusted owner data. The dashboard checks credentials against the final normalized note before submitting it to the writer. A crash between dispatch and recording its receipt does not prove delivery or authorize a duplicate; the binding remains until authoritative termination or supersession. Steering does not change admission, permits, the Launch manifest, evidence or landing. The dashboard's five write routes use version checks and durable session-scoped replay keys on the journal writer; replaying a successful request does not emit another transition.
